@@ -18,6 +18,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+try:
+    from shared_account_protocol import SharedAccountProtocol, PROTOCOL as OWNER_PROTOCOL
+except ModuleNotFoundError:
+    from live_guard.shared_account_protocol import SharedAccountProtocol, PROTOCOL as OWNER_PROTOCOL
+
 
 SCHEMA = "account-inventory-status-v3"
 ASSETS = ("BTC", "ETH")
@@ -94,7 +99,7 @@ def ownership_from_documents(
     return result
 
 
-class UnifiedInventoryLedger:
+class UnifiedInventoryLedger(SharedAccountProtocol):
     """SQLite-backed ownership, confirmation, lease, and order audit store."""
 
     def __init__(self, directory: Path):
@@ -235,6 +240,7 @@ class UnifiedInventoryLedger:
                 connection.execute(
                     "ALTER TABLE events ADD COLUMN delivered_at REAL"
                 )
+            self._initialize_shared_protocol(connection)
 
     @staticmethod
     def _stability_sha256(
@@ -442,6 +448,29 @@ class UnifiedInventoryLedger:
                 (account_fingerprint,),
             )
             assets: dict[str, Any] = {}
+            ownership, registered_records = self._merge_registered_ownership(
+                connection, ownership, account_fingerprint, now,
+            )
+            # Unknown/stale registered owners retain their last trusted quantity.
+            # They must never become candidates for account-wide residual exits.
+            ack_sources_healthy = bool(sources_healthy and all(row["fresh"] for row in registered_records))
+            sources_healthy = bool(sources_healthy and all(
+                row["fresh"] and not row["in_flight"] for row in registered_records
+            ))
+            connection.execute(
+                "INSERT OR REPLACE INTO shared_capabilities(consumer,account_fingerprint,generation,observed_at) VALUES(?,?,?,?)",
+                ("guard", account_fingerprint, "guard-shared-owner-v1", now),
+            )
+            for quote in ("FDUSD",):
+                balance = balances.get(quote)
+                if balance is not None and all(key in balance for key in ("free", "total")):
+                    connection.execute(
+                        "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                        ("quote_snapshot:" + quote, json.dumps({
+                            "free": str(decimal(balance["free"])),
+                            "total": str(decimal(balance["total"])), "observed_at": now,
+                        }, sort_keys=True)),
+                    )
             total_orders = sum(int(value) for value in open_order_counts.values())
             healthy = bool(sources_healthy and total_orders == 0)
             for asset in ASSETS:
@@ -673,6 +702,10 @@ class UnifiedInventoryLedger:
             jobs = [dict(row) for row in connection.execute(
                 "SELECT * FROM liquidation_jobs ORDER BY created_at DESC LIMIT 20"
             )]
+            registered_acks = self._ack_registered_owners(
+                connection, registered_records, account_fingerprint, now,
+                ack_sources_healthy and all(decimal(row["ownership_deficit"]) == 0 for row in assets.values()),
+            )
         payload = {
             "schema": SCHEMA, "generated_at": now,
             "account_fingerprint": account_fingerprint,
@@ -681,6 +714,8 @@ class UnifiedInventoryLedger:
             "active_order_count": total_orders,
             "evidence_sha256": evidence_sha256,
             "assets": assets, "leases": leases, "liquidation_jobs": jobs,
+            "registered_owner_protocol": OWNER_PROTOCOL,
+            "registered_owners": registered_acks,
             "healthy": bool(
                 sources_healthy and total_orders == 0
                 and all(decimal(row["ownership_deficit"]) == 0 for row in assets.values())
@@ -727,9 +762,15 @@ class UnifiedInventoryLedger:
                 "SELECT owner_key,quantity,evidence_sha256,updated_at "
                 "FROM owners WHERE asset=?", (asset,),
             ).fetchall()
+            settled_registered = connection.execute(
+                "SELECT owner_key,quantity FROM registered_base_balances WHERE asset=?", (asset,),
+            ).fetchall()
         if not rows:
             raise RuntimeError(f"shared ownership evidence is missing for {asset}")
         owners = {str(row["owner_key"]): decimal(row["quantity"]) for row in rows}
+        # The reconciled cache can lag a just-verified partial fill. Registered
+        # balances are updated in the same transaction as fill deduplication.
+        owners.update({str(row["owner_key"]): decimal(row["quantity"]) for row in settled_registered})
         owned_total = sum(owners.values(), ZERO)
         if owned_total > exchange_total + tolerance:
             raise RuntimeError(

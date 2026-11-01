@@ -40,7 +40,12 @@ class BinanceExchange(ExchangePyBase):
                  trading_pairs: Optional[List[str]] = None,
                  trading_required: bool = True,
                  domain: str = CONSTANTS.DEFAULT_DOMAIN,
+                 self_trade_prevention_mode: Optional[str] = None,
                  ):
+        if self_trade_prevention_mode not in (None, "EXPIRE_TAKER"):
+            raise ValueError("Opt-in STP must preserve other strategies' maker orders")
+        self._self_trade_prevention_mode = self_trade_prevention_mode
+        self._allowed_stp_modes = {}
         self.api_key = binance_api_key
         self.secret_key = binance_api_secret
         self._domain = domain
@@ -186,6 +191,11 @@ class BinanceExchange(ExchangePyBase):
                       "quantity": amount_str,
                       "type": type_str,
                       "newClientOrderId": order_id}
+        stp_mode = kwargs.get("self_trade_prevention_mode", self._self_trade_prevention_mode)
+        if stp_mode is not None:
+            if stp_mode != "EXPIRE_TAKER" or stp_mode not in self._allowed_stp_modes.get(trading_pair, ()):
+                raise ValueError("Requested STP mode is not verified for this trading pair")
+            api_params["selfTradePreventionMode"] = stp_mode
         if order_type is OrderType.LIMIT or order_type is OrderType.LIMIT_MAKER:
             price_str = f"{price:f}"
             api_params["price"] = price_str
@@ -262,6 +272,7 @@ class BinanceExchange(ExchangePyBase):
                     base=rule["baseAsset"],
                     quote=rule["quoteAsset"],
                 )
+                self._allowed_stp_modes[trading_pair] = tuple(rule.get("allowedSelfTradePreventionModes", ()))
                 filters = rule.get("filters")
                 price_filter = [f for f in filters if f.get("filterType") == "PRICE_FILTER"][0]
                 lot_size_filter = [f for f in filters if f.get("filterType") == "LOT_SIZE"][0]

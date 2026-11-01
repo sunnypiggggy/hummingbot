@@ -866,6 +866,8 @@ class Guard(DcaReentryMixin):
             for related in related_pairs:
                 orders = self.emergency_exchange.open_orders(related)
                 if orders:
+                    if self.inventory_ledger.has_registered_pair(related):
+                        raise RuntimeError(f"shared {related} orders prevent unattributed cleanup; no cross-strategy cancellation")
                     self.emergency_exchange.cancel_all_orders(related)
                     return
             job_id, client_order_id = liquidation_identity(
@@ -999,6 +1001,8 @@ class Guard(DcaReentryMixin):
         self.state["account_inventory"] = {
             "healthy": status["healthy"], "evidence_sha256": evidence,
             "status_path": str(self.inventory_ledger.status_path),
+            "registered_owner_protocol": status.get("registered_owner_protocol"),
+            "registered_owners": status.get("registered_owners", {}),
         }
         for asset, row in status["assets"].items():
             row["runtime"] = runtime

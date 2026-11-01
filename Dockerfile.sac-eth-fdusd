@@ -1,0 +1,33 @@
+# Independent, stopped-by-default ETH-FDUSD service. No production secrets/state.
+FROM hummingbot/hummingbot:version-2.16.0@sha256:e222f070d42814013fb5ea7fe537926f790b259512950369da1e15a69dcbd38f
+
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN /opt/conda/envs/hummingbot/bin/python -m venv --system-site-packages /opt/sac-venv
+COPY docker/sac-cpu-requirements.lock /tmp/sac-cpu-requirements.lock
+RUN --mount=type=bind,source=results/backtests/eth_fdusd_sac_200_20261031/container_acceptance/wheels,target=/sac-wheels,readonly \
+    /opt/sac-venv/bin/python -m pip install --no-cache-dir --no-deps --no-index --require-hashes --find-links=/sac-wheels -r /sac-wheels/requirements.hashed.lock \
+    && /opt/sac-venv/bin/python -c "import torch,stable_baselines3; assert torch.version.cuda is None; assert stable_baselines3.__version__ == '2.9.0'"
+
+WORKDIR /opt/sac-app
+COPY sac_runtime/ /opt/sac-app/sac_runtime/
+COPY live_guard/account_inventory.py live_guard/shared_account_protocol.py live_guard/runtime_endpoints.py /opt/sac-app/live_guard/
+COPY hummingbot/connector/exchange/binance/binance_exchange.py /home/hummingbot/hummingbot/connector/exchange/binance/binance_exchange.py
+COPY conf/sac_eth_fdusd.json /etc/sac/config.json
+RUN groupadd --gid 10001 sac \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin sac \
+    && mkdir -p /var/lib/sac /etc/sac/model \
+    && chown -R 10001:10001 /var/lib/sac
+ENV PATH="/opt/sac-venv/bin:${PATH}" \
+    PYTHONPATH="/opt/sac-app:/home/hummingbot" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1
+USER 10001:10001
+EXPOSE 8780
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/opt/sac-venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8780/health', timeout=3).read()"]
+ENTRYPOINT ["/opt/sac-venv/bin/python", "-m", "sac_runtime.service"]
+CMD ["--config", "/etc/sac/config.json", "--state-dir", "/var/lib/sac", "--host", "0.0.0.0", "--port", "8780"]

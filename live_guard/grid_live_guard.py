@@ -1348,6 +1348,8 @@ class Guard:
             ) if ledger else nullcontext()
             with lease:
                 if ledger:
+                    if ledger.has_registered_pair(pair) and self.emergency_exchange.open_orders(pair):
+                        raise RuntimeError(f"shared {pair} still has orders; Grid protective exit pending")
                     job = ledger.start_job(
                         job_id=digest, asset=base_asset,
                         scope=f"grid:{portfolio.bot_name}", pair=pair,
@@ -1597,6 +1599,50 @@ class Guard:
                 names.append(name)
         return sorted(set(names))
 
+    def _cancel_grid_pair_orders(self, key: str, pair: str, orders: list[dict]) -> list[dict]:
+        """Shared pairs never use DELETE openOrders or CID-prefix ownership."""
+        ledger = getattr(self, "inventory_ledger", None)
+        if ledger is None or not ledger.has_registered_pair(pair):
+            if orders:
+                self.emergency_exchange.cancel_all_orders(pair)
+            return []
+        expected_owner = "grid:" + PORTFOLIOS[key].bot_name
+        ours, foreign = [], []
+        for order in orders:
+            client_id = str(order.get("clientOrderId") or "")
+            owner = ledger.order_owner(client_id, pair) if client_id else None
+            if owner == expected_owner:
+                ours.append(client_id)
+            elif owner:
+                foreign.append(order)
+            else:
+                # A legacy Grid Order row is authoritative ownership evidence;
+                # the actual exchange order, not the old terminal flag, decides
+                # whether that same owned CID still needs cancellation.
+                database = self.database(PORTFOLIOS[key].bot_name)
+                row = None
+                if database is not None and client_id:
+                    connection = sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True, timeout=1)
+                    try:
+                        row = connection.execute(
+                            'SELECT config_file_path,strategy,market,symbol FROM "Order" WHERE id=?', (client_id,),
+                        ).fetchone()
+                    finally:
+                        connection.close()
+                if row and (Path(str(row[0])).name == database.with_suffix(".yml").name
+                            and str(row[1]) == "walk_forward_portfolio_grid_live"
+                            and str(row[2]) == "binance" and str(row[3]) == pair):
+                    ours.append(client_id)
+                else:
+                    raise RuntimeError(f"shared {pair} order ownership unknown; pair cancellation prohibited")
+        for client_id in ours:
+            # This method is deliberately not cancel_all_orders: a timeout
+            # remains pending and never authorizes touching a foreign order.
+            self.emergency_exchange._signed(
+                "DELETE", "/api/v3/order", {"symbol": pair.replace("-", ""), "origClientOrderId": client_id},
+            )
+        return foreign
+
     def _secure_stop(self, key: str) -> dict:
         if self.emergency_exchange is None or self.emergency_docker is None:
             raise RuntimeError("independent emergency clients are unavailable")
@@ -1623,25 +1669,36 @@ class Guard:
                 })
             except Exception as exc:
                 result["graceful_stops"].append({"name": candidate, "error": repr(exc)})
+        ledger = getattr(self, "inventory_ledger", None)
+        shared_pair = bool(ledger and any(ledger.has_registered_pair(pair) for pair in portfolio.pairs))
+        if shared_pair:
+            # Stop this writer before inspecting a shared order book. Unknown
+            # or foreign orders must not keep the failing Grid process active.
+            for instance in sorted(instances):
+                result["container_stops"].append({"name": instance, "response": self.emergency_docker.stop(instance)})
         for pair in portfolio.pairs:
             orders = self.emergency_exchange.open_orders(pair)
             result["exchange_cancellations"][pair] = [
                 str(item.get("clientOrderId") or item.get("orderId")) for item in orders
             ]
-            if orders:
-                self.emergency_exchange.cancel_all_orders(pair)
-        for instance in sorted(instances):
+            self._cancel_grid_pair_orders(key, pair, orders)
+        for instance in ([] if shared_pair else sorted(instances)):
             result["container_stops"].append({
                 "name": instance,
                 "response": self.emergency_docker.stop(instance),
             })
         for pair in portfolio.pairs:
             remaining = self.emergency_exchange.open_orders(pair)
+            if ledger and ledger.has_registered_pair(pair):
+                foreign = self._cancel_grid_pair_orders(key, pair, remaining)
+                if foreign:
+                    raise RuntimeError(f"shared {pair} has other-strategy orders; protection exit remains pending")
+                remaining = self.emergency_exchange.open_orders(pair)
             for _ in range(5):
                 if not remaining:
                     break
                 time.sleep(1)
-                self.emergency_exchange.cancel_all_orders(pair)
+                self._cancel_grid_pair_orders(key, pair, remaining)
                 remaining = self.emergency_exchange.open_orders(pair)
             if remaining:
                 raise RuntimeError(f"active exchange orders remain for {pair}: {remaining}")

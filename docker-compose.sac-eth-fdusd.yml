@@ -1,0 +1,39 @@
+name: sac-eth-fdusd-local
+services:
+  sac-eth-fdusd:
+    platform: linux/amd64
+    image: hummingbot/sac-eth-fdusd:local
+    build:
+      context: .
+      dockerfile: Dockerfile.sac-eth-fdusd
+    restart: "no"
+    read_only: true
+    init: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 2.0
+    mem_limit: 2g
+    pids_limit: 256
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    volumes:
+      - type: bind
+        source: ./conf/sac_eth_fdusd.json
+        target: /etc/sac/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - sac-state:/var/lib/sac
+      - type: bind
+        source: ./results/backtests/eth_fdusd_sac_200_20261031/runtime_bundle
+        target: /etc/sac/model
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [sac-local]
+volumes:
+  sac-state:
+networks:
+  sac-local:
+    internal: true

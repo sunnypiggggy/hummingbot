@@ -1,3 +1,4 @@
 *.yml
 *.json
+!sac_eth_fdusd.json
 .password_verification

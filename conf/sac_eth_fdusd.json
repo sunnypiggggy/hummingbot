@@ -1,0 +1,21 @@
+{
+  "mode": "STOPPED",
+  "owner": "sac:eth-fdusd-200",
+  "symbol": "ETHFDUSD",
+  "pair": "ETH-FDUSD",
+  "initial_capital": "200",
+  "max_weight": "0.95",
+  "cash_floor": "0.05",
+  "rebalance_band": "0.025",
+  "drawdown_limit": "0.10",
+  "reprice_seconds": 30,
+  "market_max_age": 5,
+  "fee_max_age": 300,
+  "acknowledgement_max_age": 60,
+  "model_manifest": "/etc/sac/model/manifest.json",
+  "account_fingerprint": null,
+  "shared_inventory_dir": null,
+  "secret_file": null,
+  "allow_live": false,
+  "public_api_base": "https://api.binance.com"
+}

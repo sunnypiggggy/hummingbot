@@ -12,11 +12,13 @@ from contextlib import closing
 import hashlib
 import json
 import logging
+import marshal
 import os
 import signal
 import sqlite3
 import tempfile
 import time
+import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -164,6 +166,10 @@ class LivePortfolioGridConfig(StrategyV2ConfigBase):
     technical_model_sha256: str = ""
     technical_feature_sha256: str = ""
     risk_auto_reentry_enabled: bool = False
+    # Disabled until the shared account's Guard and every FDUSD BUY consumer
+    # have been upgraded together. This is not an authorization to trade.
+    shared_account_protocol_enabled: bool = False
+    shared_account_inventory_directory: str = "/state/account-inventory"
 
     @field_validator("trading_pairs", mode="before")
     @classmethod
@@ -251,6 +257,121 @@ class LivePortfolioGridConfig(StrategyV2ConfigBase):
 
 
 class LivePortfolioGrid(StrategyV2Base):
+    _SHARED_OWNER = "grid:grid-live-fdusd-400"
+
+    def _shared_funding(self):
+        if not getattr(self.config, "shared_account_protocol_enabled", False):
+            return None
+        if self.config.quote_asset != "FDUSD":
+            raise RuntimeError("shared funding hooks only support FDUSD")
+        from live_guard.account_inventory import UnifiedInventoryLedger, api_key_fingerprint
+        shared = getattr(self, "_shared_funding_ledger", None)
+        if shared is None:
+            shared = UnifiedInventoryLedger(Path(self.config.shared_account_inventory_directory))
+            self._shared_funding_ledger = shared
+        key = getattr(self.connector, "api_key", "")
+        if not key or shared.bound_account_fingerprint() != api_key_fingerprint(key):
+            raise RuntimeError("Grid shared funding account is not reconciled")
+        if not shared.allocation(self._SHARED_OWNER):
+            # A cutover with old live orders needs explicit reconciliation;
+            # do not claim that this code has reserved those old orders.
+            if not getattr(self, "startup_reconcile_complete", False):
+                raise RuntimeError("Grid shared funding awaits startup reconciliation")
+            amount = self.config.reserve_quote + sum((row.quote for row in self.ledgers.values()), Decimal("0"))
+            shared.register_allocation(
+                self._SHARED_OWNER, "FDUSD", amount,
+                "grid-fdusd-initial-v1:" + api_key_fingerprint(key), api_key_fingerprint(key),
+            )
+        cash = self.config.reserve_quote + sum((row.quote for row in self.ledgers.values()), Decimal("0"))
+        if abs(Decimal(shared.allocation(self._SHARED_OWNER)["cash"]) - cash) > Decimal("1e-12"):
+            raise RuntimeError("Grid cash ledger awaits shared fill reconciliation")
+        # Bind the heartbeat to executable code actually loaded in this
+        # process, in addition to the source artifact hash on disk.
+        hook_bytes = b"".join(marshal.dumps(getattr(type(self), method).__code__) for method in (
+            "buy", "sell", "did_fill_order", "_forget_order", "_shared_funding",
+        ))
+        shared.heartbeat_capability(
+            "grid-fdusd", api_key_fingerprint(key), self.loaded_source_sha256,
+            proof={"protocol": "registered-owner-v1", "enabled": True,
+                   "process_identity": f"{os.getpid()}:{self.loaded_at}",
+                   "hook_sha256": hashlib.sha256(hook_bytes).hexdigest(),
+                   "loaded_source_sha256": self.loaded_source_sha256},
+        )
+        return shared
+
+    def buy(self, connector_name, trading_pair, amount, order_type, price=Decimal("NaN"), **kwargs):
+        shared = self._shared_funding()
+        if shared is None:
+            return super().buy(connector_name, trading_pair, amount, order_type, price, **kwargs)
+        if order_type == OrderType.MARKET:
+            # A base-quantity MARKET BUY has no maximum quote spend. Do not
+            # let a gap consume another registered strategy's quote capital.
+            raise RuntimeError("shared funding requires a bounded-price Grid BUY; MARKET reentry is blocked")
+        reference = Decimal(str(price))
+        if not reference.is_finite() or reference <= 0:
+            reference = self.reference_price(trading_pair)
+        # The reserve is a maximum spend; actual quote fees settle separately.
+        maximum = Decimal(str(amount)) * reference * (Decimal("1") + max(self.config.fee_rate, self.config.taker_fee_rate))
+        intent_id = "grid-buy:" + uuid.uuid4().hex
+        shared.reserve_quote(self._SHARED_OWNER, intent_id, maximum, base_asset=trading_pair.split("-")[0])
+        self._shared_pending_buy_intent = (trading_pair, intent_id)
+        try:
+            order_id = str(super().buy(connector_name, trading_pair, amount, order_type, price, **kwargs))
+            if not order_id:
+                raise RuntimeError("Grid BUY returned no order identity")
+            shared.attach_reservation_order(self._SHARED_OWNER, intent_id, order_id)
+            shared.record_owned_order(self._SHARED_OWNER, order_id, trading_pair, "BUY")
+            return order_id
+        finally:
+            # An exception may be an accepted-but-unknown order. Keep its
+            # durable reserve until exchange reconciliation resolves it.
+            self._shared_pending_buy_intent = None
+
+    def sell(self, connector_name, trading_pair, amount, order_type, price=Decimal("NaN"), **kwargs):
+        shared = self._shared_funding()
+        order_id = str(super().sell(connector_name, trading_pair, amount, order_type, price, **kwargs))
+        if shared is not None:
+            shared.record_owned_order(self._SHARED_OWNER, order_id, trading_pair, "SELL")
+        return order_id
+
+    async def _settle_shared_terminal_orders(self, shared) -> None:
+        """Release only after terminal REST state and every real fill agree.
+
+        This is a GET-only reconciliation path. Missing tracker history after
+        restart keeps the durable reserve and requires accounting recovery.
+        """
+        for reservation in shared.terminal_quote_reservations(self._SHARED_OWNER):
+            order_id = reservation.get("client_order_id")
+            tracked = self.connector._order_tracker.all_fillable_orders.get(order_id)
+            if tracked is None:
+                continue
+            symbol = await self.connector.exchange_symbol_associated_to_pair(trading_pair=tracked.trading_pair)
+            raw = await self.connector._api_get(
+                path_url="/order", params={"symbol": symbol, "origClientOrderId": order_id}, is_auth_required=True,
+            )
+            if raw.get("status") not in {"CANCELED", "FILLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}:
+                continue
+            trades = await self.connector._api_get(
+                path_url="/myTrades", params={"symbol": symbol, "orderId": raw["orderId"]}, is_auth_required=True,
+            )
+            if sum((Decimal(str(row["qty"])) for row in trades), Decimal("0")) != Decimal(str(raw["executedQty"])):
+                continue
+            if all(shared.has_settled_trade(self._SHARED_OWNER, tracked.trading_pair + ":" + str(row["id"])) for row in trades):
+                shared.release_reservation(self._SHARED_OWNER, reservation["intent_id"])
+
+    def _schedule_shared_terminal_reconciliation(self, shared) -> None:
+        if time.time() < getattr(self, "_shared_terminal_next_poll", 0):
+            return
+        pending = getattr(self, "_shared_terminal_task", None)
+        if pending is None or pending.done():
+            if pending is not None:
+                try:
+                    pending.result()
+                except Exception as exc:
+                    self.logger().warning("Shared terminal reconciliation remains pending: %s", exc)
+            self._shared_terminal_task = asyncio.ensure_future(self._settle_shared_terminal_orders(shared))
+            self._shared_terminal_next_poll = time.time() + 10
+
     def __init__(self, connectors: Dict[str, ConnectorBase], config: LivePortfolioGridConfig):
         super().__init__(connectors, config)
         self.config = config
@@ -368,6 +489,14 @@ class LivePortfolioGrid(StrategyV2Base):
     def on_tick(self):
         if getattr(self, "_is_stop_triggered", False):
             return
+        if getattr(self.config, "shared_account_protocol_enabled", False) and getattr(self, "startup_reconcile_complete", False):
+            try:
+                shared = self._shared_funding()
+                self._schedule_shared_terminal_reconciliation(shared)
+            except Exception as exc:
+                self.state_invalid_reason = "shared_funding_unavailable: " + str(exc)
+                self.cancel_owned_buy_orders()
+                return
         try:
             from scripts.management_trading_snapshot import publish_grid
             publish_grid(self)
@@ -2921,6 +3050,12 @@ class LivePortfolioGrid(StrategyV2Base):
         return now - self.first_cycle_failure_at >= self.config.fail_closed_seconds
 
     def _forget_order(self, order_id: str) -> None:
+        if getattr(self.config, "shared_account_protocol_enabled", False):
+            shared = self._shared_funding()
+            shared.mark_owned_order_terminal(self._SHARED_OWNER, str(order_id))
+            reservation = shared.reservation_for_order(self._SHARED_OWNER, str(order_id))
+            if reservation:
+                shared.mark_reservation_terminal(self._SHARED_OWNER, reservation["intent_id"])
         if hasattr(self, "ordinary_order_intents"):
             self.ordinary_order_intents.pop(str(order_id), None)
         self.buy_order_ids.discard(order_id)
@@ -2935,6 +3070,13 @@ class LivePortfolioGrid(StrategyV2Base):
         ledger = self.ledgers.get(event.trading_pair)
         if ledger is None:
             return
+        shared_terminal_fill = False
+        if getattr(self.config, "shared_account_protocol_enabled", False):
+            shared = self._shared_funding()
+            known = shared.known_order(self._SHARED_OWNER, str(event.order_id))
+            if known and known["pair"] == event.trading_pair:
+                ledger.open_order_ids.add(event.order_id)
+                shared_terminal_fill = bool(known["terminal"])
         if event.order_id not in ledger.open_order_ids:
             # A fill can race the next tick after an ID was lost. Verify durable
             # ownership before processing it; never lose the fill or book a foreign order.
@@ -2998,6 +3140,24 @@ class LivePortfolioGrid(StrategyV2Base):
                 base_fee += event.amount * percent
         base_fee_quote = min(fee, base_fee * event.price)
         accounting_quote_fee = max(fee - base_fee_quote, Decimal("0"))
+        if getattr(self.config, "shared_account_protocol_enabled", False):
+            shared = self._shared_funding()
+            reservation = shared.reservation_for_order(self._SHARED_OWNER, str(event.order_id))
+            pending = getattr(self, "_shared_pending_buy_intent", None)
+            intent_id = reservation.get("intent_id") or (
+                pending[1] if pending and pending[0] == event.trading_pair else "sell:" + str(event.order_id)
+            )
+            trade_id = str(getattr(event, "exchange_trade_id", "") or "")
+            if not trade_id:
+                raise RuntimeError("shared funding requires exchange trade identity")
+            quote_delta = event.price * event.amount * (Decimal("-1") if side.upper() == "BUY" else Decimal("1")) - accounting_quote_fee
+            if not shared.settle_fill(
+                self._SHARED_OWNER, intent_id, event.trading_pair + ":" + trade_id,
+                quote_delta, accounting_quote_fee,
+            ):
+                if shared_terminal_fill:
+                    ledger.open_order_ids.discard(event.order_id)
+                return  # Already accounted by the shared durable trade cursor.
         ledger.apply_fill(side, event.price, event.amount, accounting_quote_fee)
         if base_fee_quote > 0:
             # A BUY fee deducted from returns reduces received base, not the
@@ -3049,6 +3209,8 @@ class LivePortfolioGrid(StrategyV2Base):
                 "signal_to_fill_seconds": self.current_timestamp - float(state.get("triggered_at") or self.current_timestamp),
             }
         self.notify(f"{event.trade_type.name} {event.amount:.8f} {event.trading_pair} at {event.price:.8f}")
+        if shared_terminal_fill:
+            ledger.open_order_ids.discard(event.order_id)
 
     def did_cancel_order(self, event: OrderCancelledEvent):
         self._mark_reentry_terminal(event.order_id, "CANCELLED")
