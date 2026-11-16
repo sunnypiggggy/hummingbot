@@ -1027,15 +1027,27 @@ class UnifiedInventoryLedger(SharedAccountProtocol):
 
     def record_event_once(
         self, event_id: str, kind: str, payload: Mapping[str, Any],
-        *, now: float | None = None,
+        *, now: float | None = None, expected_job: Mapping[str, Any] | None = None,
+        expected_attempts: list[dict[str, Any]] | None = None,
     ) -> bool:
         now = time.time() if now is None else now
+        encoded = json.dumps(dict(payload), sort_keys=True, default=str)
         with self._connection() as connection:
+            if expected_job is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                job = connection.execute("SELECT * FROM liquidation_jobs WHERE job_id=?", (expected_job["job_id"],)).fetchone()
+                attempts = connection.execute("SELECT * FROM liquidation_attempts WHERE job_id=? ORDER BY sequence",
+                                              (expected_job["job_id"],)).fetchall()
+                if job is None or dict(job) != dict(expected_job) or [dict(row) for row in attempts] != expected_attempts:
+                    raise RuntimeError("inventory reconciliation evidence changed before journal commit")
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO events"
                 "(event_id,kind,payload,delivered,delivered_at,created_at) VALUES(?,?,?,1,?,?)",
-                (event_id, kind, json.dumps(dict(payload), sort_keys=True, default=str), now, now),
+                (event_id, kind, encoded, now, now),
             )
+            row = connection.execute("SELECT kind,payload FROM events WHERE event_id=?", (event_id,)).fetchone()
+            if row["kind"] != kind or row["payload"] != encoded:
+                raise RuntimeError("immutable inventory event evidence changed")
         return cursor.rowcount == 1
 
     def stage_event(

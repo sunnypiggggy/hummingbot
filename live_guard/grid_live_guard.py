@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import sys
 import time
 from contextlib import nullcontext
+from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
@@ -43,9 +45,9 @@ from risk_recovery import (
     classify_integrity_failure,
 )
 try:
-    from grid_fill_reconciliation import flatten_candidates, read_grid_accounting_view
+    from grid_fill_reconciliation import flatten_candidates, native_flatten_candidates, native_intent_bindings, read_grid_accounting_view
 except ModuleNotFoundError:
-    from live_guard.grid_fill_reconciliation import flatten_candidates, read_grid_accounting_view
+    from live_guard.grid_fill_reconciliation import flatten_candidates, native_flatten_candidates, native_intent_bindings, read_grid_accounting_view
 try:
     from account_inventory import (
         SCHEMA as INVENTORY_STATUS_SCHEMA,
@@ -1210,17 +1212,21 @@ class Guard:
         if not runtime_path.exists():
             raise RuntimeError("Grid runtime ledger is unavailable")
         runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+        accounting_runtime = runtime
         if int(runtime.get("schema_version", 0)) < 12:
             raise RuntimeError("Grid runtime ledger schema is unsupported")
         runtime_ledgers = runtime.get("ledgers", {})
         if set(runtime_ledgers) != set(portfolio.pairs):
             raise RuntimeError("Grid runtime ledger pair set mismatch")
         accounting_receipt = {"status": "unchanged"}
-        if flatten_candidates(runtime):
+        native_candidates = native_flatten_candidates(runtime)
+        if flatten_candidates(runtime) or native_candidates:
             if self.emergency_docker is None:
                 raise RuntimeError("Grid flatten accounting requires stopped-writer evidence")
             running = self.emergency_docker.matching_containers(portfolio.bot_name)
             stopped_observed_at = time.time()
+            if native_candidates and not running:
+                self._verify_native_exit_orders(native_candidates, runtime, now=stopped_observed_at)
             accounting_runtime, accounting_receipt = read_grid_accounting_view(
                 runtime, database, stopped=not running, runtime_path=runtime_path,
             )
@@ -1261,6 +1267,10 @@ class Guard:
                 "runtime_schema_version": int(runtime.get("schema_version", 0)),
             }
         observed_at = time.time()
+        self._capture_runtime_risk_evidence(
+            portfolio.bot_name, runtime, accounting_runtime, accounting_receipt,
+            observed_at, runtime_path,
+        )
         return {
             "pnl": str(pnl),
             "pairs": pairs,
@@ -1280,6 +1290,123 @@ class Guard:
                 }.items() if isinstance(recovery, dict)
             },
         }
+
+    def _capture_runtime_risk_evidence(
+        self, bot_name: str, runtime: dict, accounting_runtime: dict,
+        accounting_receipt: dict, observed_at: float, runtime_path: Path,
+    ) -> None:
+        """Capture display evidence without changing the financial snapshot."""
+        captures = getattr(self, "_runtime_risk_captures", {})
+        self._runtime_risk_captures = captures
+        try:
+            try:
+                orders = json.loads(runtime_path.with_name(
+                    "grid_exchange_order_snapshot.json",
+                ).read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                orders = {}
+            risk = {key: deepcopy(accounting_runtime.get(key)) for key in (
+                "loaded_source_sha256", "continuous_risk_states", "continuous_risk",
+                "portfolio_recovery", "pair_recovery", "flatten_intents",
+                "exit_fill_receipts", "pending_flatten", "flatten_order_ids",
+            )}
+            risk["ledgers"] = {
+                pair: {key: deepcopy(row.get(key)) for key in ("halted", "base", "open_order_ids")}
+                for pair, row in accounting_runtime["ledgers"].items()
+            }
+            evidence = {
+                "schema": "grid-guard-runtime-risk-evidence-v1", "bot": bot_name,
+                "runtime_schema_version": runtime.get("schema_version"),
+                "runtime_sha256": canonical_sha256(runtime),
+                "accounting_view_sha256": canonical_sha256(accounting_runtime),
+                "source_time": runtime.get("updated_at"), "observed_at": observed_at,
+                "flatten_fill_reconciliation": deepcopy(accounting_receipt),
+                "risk": risk, "exchange_order_snapshot": deepcopy(orders),
+            }
+            evidence["evidence_sha256"] = canonical_sha256(evidence)
+            captures[bot_name] = evidence
+        except Exception:
+            # Missing display evidence must not change protection execution.
+            captures.pop(bot_name, None)
+
+    def _bind_runtime_risk_evidence(self, bot_name: str, bot: dict, snapshot: dict) -> None:
+        evidence = getattr(self, "_runtime_risk_captures", {}).get(bot_name)
+        if (isinstance(evidence, dict)
+                and evidence.get("runtime_sha256") == snapshot.get("runtime_state_sha256")
+                and evidence.get("observed_at") == snapshot.get("observed_at")):
+            bot["runtime_risk_evidence"] = deepcopy(evidence)
+        else:
+            bot.pop("runtime_risk_evidence", None)
+
+    def _verify_native_exit_orders(self, candidates: dict, runtime: dict, *, now=None) -> None:
+        """A stopped producer's old saved balance cannot authorize another SELL."""
+        if self.emergency_exchange is None:
+            raise RuntimeError("native Grid exit verification client unavailable")
+        clock = time.time() if now is None else now
+        try:
+            bindings = native_intent_bindings(runtime, now=clock)
+            if candidates != native_flatten_candidates(runtime):
+                raise ValueError("native exit candidate scope mismatch")
+        except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+            raise RuntimeError("native Grid exit intent requires original-episode reconciliation") from exc
+        for pair, intent in candidates.items():
+            bound = bindings[pair]
+            order_id = str(intent.get("order_id") or "")
+            if not order_id:
+                raise RuntimeError("native Grid exit submission is unknown; manual order reconciliation required")
+            response = self.emergency_exchange.order_by_client_id(pair, order_id)
+            if (not isinstance(response, dict) or response.get("symbol") != pair.replace("-", "")
+                    or str(response.get("clientOrderId")) != order_id
+                    or response.get("side") != "SELL" or response.get("type") != "MARKET"
+                    or response.get("status") not in {
+                        "FILLED", "CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"}):
+                raise RuntimeError("native Grid exit original order is not verified terminal")
+            expected_exchange = intent.get("exchange_order_id")
+            if not response.get("orderId") or expected_exchange and str(response.get("orderId")) != str(expected_exchange):
+                raise RuntimeError("native Grid exit exchange identity mismatch")
+            fills = response.get("fills") or []
+            if not isinstance(fills, list) or any(not isinstance(row, dict) for row in fills):
+                raise RuntimeError("native Grid exit fills are malformed")
+            trade_ids = [str(row.get("tradeId") or "") for row in fills]
+            applied = [str(value) for value in intent.get("applied_trade_ids", [])]
+            try:
+                amount = Decimal(str(response["executedQty"]))
+                requested = Decimal(str(response["origQty"]))
+                accounted = Decimal(str(intent.get("applied_amount", "0")))
+                fill_amount = sum((Decimal(str(row["qty"])) for row in fills), Decimal(0))
+                created = Decimal(str(response["time"])) / 1000
+                terminal = Decimal(str(response["updateTime"])) / 1000
+                valid = (all(value.is_finite() for value in (amount, requested, accounted, fill_amount, created, terminal))
+                         and 0 <= amount <= requested <= bound["requested"] and requested > 0
+                         and amount == accounted == fill_amount
+                         and created > 0 and created + 1 >= bound["submitted"]
+                         and terminal >= created and terminal <= Decimal(str(clock)) + 5
+                         and (response["status"] != "FILLED" or amount == requested)
+                         and len(set(trade_ids)) == len(trade_ids) and all(trade_ids)
+                         and len(applied) == len(set(applied)) and set(trade_ids) == set(applied))
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                valid = False
+            if not valid:
+                raise RuntimeError("native Grid exit fills require durable producer accounting before compensation")
+            for fill in fills:
+                key = hashlib.sha256(json.dumps({
+                    "pair": pair, "order_id": order_id, "trade_id": str(fill["tradeId"]),
+                }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                marker = runtime.get("exit_fill_receipts", {}).get(key, {})
+                try:
+                    numeric = [Decimal(str(fill[name])) for name in ("qty", "price", "commission")]
+                    same = (all(value.is_finite() for value in numeric)
+                            and numeric[0] > 0 and numeric[1] > 0 and numeric[2] >= 0
+                            and fill.get("commissionAsset") == pair.rsplit("-", 1)[1]
+                            and all(marker.get(key) == value for key, value in (
+                                ("pair", pair), ("order_id", order_id), ("trade_id", str(fill["tradeId"])), ("side", "SELL")))
+                            and Decimal(str(marker["amount"])) == Decimal(str(fill["qty"]))
+                            and Decimal(str(marker["price"])) == Decimal(str(fill["price"]))
+                            and Decimal(str(marker["fee_quote"])) == Decimal(str(fill["commission"])))
+                except (KeyError, TypeError, ValueError, ArithmeticError):
+                    same = False
+                if not same:
+                    raise RuntimeError("native Grid exit original fill and financial checkpoint disagree")
 
     @staticmethod
     def _emergency_fill_metrics(pair: str, side: str, response: dict) -> Dict[str, Any]:
@@ -1918,6 +2045,7 @@ class Guard:
                         "drawdown_pct": str(drawdown),
                     })
                     bot["latest"] = snapshot
+                    self._bind_runtime_risk_evidence(portfolio.bot_name, bot, snapshot)
                 continue
             snapshot = self.snapshot(key)
             if snapshot is None:
@@ -1938,6 +2066,7 @@ class Guard:
             })
             bot["peak_equity"] = str(peak)
             bot["latest"] = snapshot
+            self._bind_runtime_risk_evidence(portfolio.bot_name, bot, snapshot)
             if key == "FDUSD":
                 self.state["effective_order_status"] = self._effective_order_status(snapshot)
                 try:

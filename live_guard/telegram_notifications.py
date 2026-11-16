@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -49,6 +50,7 @@ MECHANISMS = (
     "portfolio_drawdown_breaker",
     "position_protection",
     "capital_budget_gate",
+    "cumulative_risk_budget",
 )
 LIFECYCLE_TRANSITIONS = {
     "TRIGGERED", "EXITING", "EXIT_COMPLETE", "COOLDOWN", "REENTRY",
@@ -73,7 +75,7 @@ INVENTORY_TRANSITIONS = {
     "INVENTORY_LIQUIDATION_FEE_RECONCILED",
 }
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-MOBILE_CARD_SIZE = (1440, 3200)
+MOBILE_CARD_SIZE = (1600, 2000)
 
 
 def sha256_file(path: Path) -> str:
@@ -484,6 +486,7 @@ MECHANISM_EXPLANATIONS = {
     "portfolio_drawdown_breaker": "同一策略的 BTC/ETH 组合权益回撤达到组合保护条件",
     "position_protection": "机器人归属持仓达到止损或异常持仓保护条件",
     "capital_budget_gate": "可用 USDT 低于计划资金预算；该机制仅告警，不改变 BUY/SELL 权限",
+    "cumulative_risk_budget": "跨重入、重启和模型切换的累计回撤或亏损达到风险预算",
     "infrastructure_integrity_breaker": "模型、合同、行情、API 或数据完整性检查失败",
     "parameter_update": "逐交易对 Grid 参数或订单构建校验失败",
 }
@@ -561,6 +564,8 @@ def explain_event(event: Mapping[str, Any]) -> str:
                 )
             else:
                 impact = "后续受限方向停止创建新交易，直至宏观租约结束或撤销"
+        elif mechanism == "cumulative_risk_budget":
+            impact = "后续停止新增普通订单并核验、退出归属库存；退出完成后保持锁存，须人工复核风险预算"
         elif mechanism == "infrastructure_integrity_breaker":
             impact = "后续停止新增风险并退出归属库存，退出完成后保持 LATCHED 等待人工处理"
         else:
@@ -784,21 +789,6 @@ def format_event(event: Mapping[str, Any]) -> str:
                 f"- 7d：`{_number(profit.get('seven_day_mtm_quote'))}`",
                 f"- 累计：`{_number(profit.get('all_time_mtm_quote'))} {quote}`",
             ))
-            transport = item.get("runtime_transport", {})
-            if str(item.get("strategy", "")).lower() == "grid" and isinstance(
-                transport, Mapping
-            ):
-                lines.append(
-                    "- Guard只读连接自动恢复（4h）："
-                    f"`{int(transport.get('recovered_episodes', 0) or 0)} 次`"
-                    "，交易权限未受影响"
-                )
-                lines.append(
-                    "- 成交同步延迟（4h）："
-                    f"`{int(transport.get('trade_sync_recovered', 0) or 0)} 次`，"
-                    f"最长 `{float(transport.get('trade_sync_longest_recovery_seconds', 0) or 0):.1f}s`，"
-                    f"当前未决 `{int(transport.get('trade_sync_pending', 0) or 0)}`"
-                )
         lines.extend(("", "_不同报价币种不折算、不合并；详见四张单机器人 PNG。_"))
         return MARKDOWN_MESSAGE_PREFIX + "\n".join(lines)[:4096]
     if event.get("mechanism") == "parameter_update":
@@ -860,7 +850,9 @@ def format_event(event: Mapping[str, Any]) -> str:
             f"剩余 Dust：{details.get('remaining_dust_base')} {base_asset} / "
             f"约 {details.get('remaining_dust_quote', '-')} {quote_asset}"
         )
-    if details.get("auto_reentry_enabled") is not None:
+    if event.get("mechanism") == "cumulative_risk_budget":
+        lines.append("恢复条件：完成归属库存退出并人工复核累计风险预算；没有自动恢复倒计时。")
+    elif details.get("auto_reentry_enabled") is not None:
         if details.get("auto_reentry_enabled"):
             cycles = int(details.get("healthy_cycles_required") or 3)
             lines.append(
@@ -1211,7 +1203,8 @@ class TelegramOutbox:
                 ))
                 for number, attachment in enumerate(event.get("attachments", []), 1):
                     path = Path(str(attachment["path"]))
-                    caption = str(attachment.get("caption") or f"{event.get('pair') or event.get('bot')} 附件 {number}")
+                    raw_caption = attachment.get("caption")
+                    caption = str(raw_caption) if raw_caption is not None else f"{event.get('pair') or event.get('bot')} 附件 {number}"
                     added += int(self.enqueue(
                         event_id=event_id, kind=str(attachment.get("kind", "document")),
                         text=caption, file_path=path,
@@ -1491,7 +1484,9 @@ def phase_display(value: Any) -> str:
 
 def gate_state_display(value: Any) -> str:
     text = str(value or "UNKNOWN").upper()
-    return GATE_STATE_DISPLAY.get(text, str(value or "未知"))
+    extra = {"DATA_UNAVAILABLE": "数据不可用", "BREACHED": "累计预算触发",
+             "OBSERVE": "仅观测", "ALERT_ONLY": "仅告警", "OK": "正常"}
+    return GATE_STATE_DISPLAY.get(text, PHASE_DISPLAY.get(text, extra.get(text, str(value or "未知"))))
 
 
 def gate_reason_display(value: Any) -> str:
@@ -1538,229 +1533,285 @@ def _line(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int],
         y = top + 30 + int(grid / 4 * (bottom - top - 60))
         draw.line((left + 30, y, right - 30, y), fill="#e5e7eb", width=2)
     draw.line(points, fill=color, width=5, joint="curve")
-    draw.text((left + 30, top + 35), f"高 {high:,.4f}", fill="#64748b", font=report_font(26))
-    draw.text((left + 30, bottom - 70), f"低 {low:,.4f}", fill="#64748b", font=report_font(26))
+    draw.text((left + 30, top + 35), f"高 {high:,.4f}", fill="#64748b", font=report_font(30))
+    draw.text((left + 30, bottom - 70), f"低 {low:,.4f}", fill="#64748b", font=report_font(30))
+
+
+def profit_card_blocker_text(status: Mapping[str, Any]) -> str:
+    """One current restriction sentence; full diagnostic gates stay in JSON."""
+    gates = status.get("gate_statuses")
+    gates = gates if isinstance(gates, list) else []
+    by_id = {row.get("mechanism"): row for row in gates if isinstance(row, Mapping)}
+    blockers = status.get("blockers")
+    if not isinstance(blockers, list):
+        blockers = [row for row in gates
+                    if isinstance(row, Mapping) and row.get("enabled") and row.get("applicable")
+                    and (row.get("buy_enabled") is not True or row.get("sell_enabled") is not True
+                         or row.get("health") != "HEALTHY")]
+    # evaluate_status.blockers is a short identity/reason list. Resolve the
+    # canonical gate before classifying a trusted Risk-Off as missing data.
+    blockers = [{**by_id.get(row.get("mechanism"), {}), **row}
+                for row in blockers if isinstance(row, Mapping)]
+    phase = str(status.get("phase") or "UNKNOWN")
+    recovery = status.get("recovery") or {}
+    active = str(recovery.get("mechanism") or "") if isinstance(recovery, Mapping) else ""
+    names = {row.get("mechanism") for row in blockers if isinstance(row, Mapping)}
+    phase_reasons = {"EXITING": "正在退出持仓", "COOLDOWN": "退出后冷却中",
+                     "REENTRY": "等待恢复核验", "LATCHED": "等待人工核验"}
+    reasons = []
+    for row in blockers:
+        if not isinstance(row, Mapping):
+            continue
+        mechanism = str(row.get("mechanism") or "")
+        if mechanism == "recovery_phase_gate" and active in names:
+            continue  # The same exit episode already has its current reason.
+        raw = str(row.get("reason") or "").strip()
+        if mechanism in {"strategy_loss_breaker", "strategy_drawdown_breaker", "portfolio_loss_breaker",
+                         "portfolio_drawdown_breaker", "position_protection"}:
+            reason = {"strategy_loss_breaker": "亏损保护后暂停交易", "strategy_drawdown_breaker": "回撤保护后暂停交易",
+                      "portfolio_loss_breaker": "组合亏损后暂停交易", "portfolio_drawdown_breaker": "组合回撤后暂停交易",
+                      "position_protection": "持仓保护处理中"}[mechanism]
+        elif mechanism == "recovery_phase_gate":
+            reason = phase_reasons.get(phase, "恢复状态待核验")
+        elif mechanism == "cumulative_risk_budget":
+            reason = ("累计风险资料待核验" if row.get("state") == "DATA_UNAVAILABLE"
+                      else "累计风险限制，等待人工复核")
+        elif mechanism == "v22_weekly_buy_gate":
+            reason = "当前模型限制新买入" if row.get("health") == "HEALTHY" else "模型数据待核验"
+        elif mechanism == "fomc_gate":
+            reason = "宏观时段暂停交易" if row.get("health") == "HEALTHY" else "宏观数据待核验"
+        elif mechanism == "exit_execution_gate":
+            reason = "保护性退出待核验"
+        else:
+            reason = gate_reason_display(raw) if raw else "当前交易资料待核验"
+            if reason == raw and not any("\u4e00" <= character <= "\u9fff" for character in reason):
+                reason = "当前交易资料待核验"
+        if reason and reason not in reasons:
+            reasons.append(reason)
+    if not reasons and status.get("trade_mode") == "STOPPED":
+        reasons.append("机器人当前未运行")
+    if not reasons and status.get("system_health") in {"FAILED", "UNKNOWN"}:
+        reasons.append("当前数据待核验")
+    return "；".join(reasons)
+
+
+def _profit_wrapped_lines(draw, text: Any, font, width: int) -> list[str]:
+    """Wrap CJK and long identifiers by measured glyph width without clipping."""
+    lines = []
+    for paragraph in str(text).split("\n"):
+        line = ""
+        for character in paragraph:
+            if line and draw.textbbox((0, 0), line + character, font=font)[2] > width:
+                lines.append(line)
+                line = character
+            else:
+                line += character
+        lines.append(line)
+    return lines
+
+
+def _profit_absolute(value: Any, suffix: str = "", *, places: int = 4) -> str:
+    try:
+        number = Decimal(str(value))
+        if not number.is_finite():
+            return "无可信数据"
+        if places == 8 and 0 < number < Decimal("0.00000001"):
+            return "<0.00000001" + suffix
+        return f"{number:,.{places}f}" + suffix
+    except (InvalidOperation, ValueError, TypeError):
+        return "无可信数据"
+
+
+def _profit_time(value: Any) -> str:
+    if not value:
+        return "无可信时间"
+    try:
+        observed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if observed.tzinfo is not None:
+            observed = observed.astimezone(SHANGHAI)
+        return observed.strftime("%Y-%m-%d %H:%M")
+    except (ValueError, TypeError, OverflowError):
+        return str(value)
 
 
 def render_mobile_profit_card(report: Mapping[str, Any], output: Path) -> None:
-    """Render one strategy/pair card; never combine Grid and DCA equity."""
-    image = Image.new("RGB", MOBILE_CARD_SIZE, "#f5f7fa")
-    draw = ImageDraw.Draw(image)
-    quote_asset = str(report.get("quote_asset") or "")
-    title = f"{str(report.get('strategy', '')).upper()} {report.get('pair')} 策略归属MTM"
-    draw.text((70, 55), title, fill="#172033", font=report_font(52, bold=True))
-    draw.text((70, 130), f"北京时间：{report.get('generated_at_bjt', '-')}  数据年龄：{report.get('data_age_seconds', '-')}秒",
-              fill="#64748b", font=report_font(28))
-    status = report.get("trading_status", {})
-    system_health = str(status.get("system_health") or "UNKNOWN")
+    """Draw one concise, native-resolution card; diagnostics remain archived."""
+    _require_pillow()
+    width, minimum_height = MOBILE_CARD_SIZE
+    margin, inner, gap = 72, width - 144, 28
+    scratch = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    commands = []
+    fonts = {size: report_font(size) for size in (30, 32, 34, 40)}
+    bold = {size: report_font(size, bold=True) for size in (36, 46, 56)}
+
+    def text(value, x, y, *, font=None, color="#334155", available=inner, step=46):
+        font = font or fonts[32]
+        lines = _profit_wrapped_lines(scratch, value, font, available)
+        for line in lines:
+            commands.append(("text", (x, y), line, color, font))
+            y += step
+        return y
+
+    def panel(left, top, right, bottom, fill="#ffffff", outline="#dce3ea"):
+        commands.append(("panel", (left, top, right, bottom), fill, outline))
+
+    quote = str(report.get("quote_asset") or "无可信币种")
+    y = text(f"{str(report.get('strategy', '')).upper()} · {report.get('pair', '无可信交易对')}",
+             margin, 42, font=bold[56], step=76)
+    y = text(f"北京时间 {_profit_time(report.get('generated_at_bjt'))}", margin, y + 8,
+             font=fonts[30], color="#64748b", step=44)
+    try:
+        age = Decimal(str(report.get("data_age_seconds")))
+        age_text = f"{age:.1f} 秒" if age.is_finite() and age >= 0 else "无可信数据"
+    except (InvalidOperation, ValueError, TypeError):
+        age_text = "无可信数据"
+    y = text(f"源数据年龄：{age_text}", margin, y,
+             font=fonts[30], color="#64748b", step=44)
+    status = report.get("trading_status") or {}
+    status = status if isinstance(status, Mapping) else {}
+    health = str(status.get("system_health") or "UNKNOWN")
     trade_mode = str(status.get("trade_mode") or "UNKNOWN")
-    trading_normal = status.get("trading_normal") is True
-    active_runtime = report.get("active_runtime", {})
-    order_build_state = str(
-        active_runtime.get("order_build_state") if isinstance(active_runtime, Mapping) else ""
-    ).upper()
-    if system_health == "FAILED":
-        status_color, status_fill = "#b91c1c", "#fef2f2"
-    elif system_health == "DEGRADED":
-        status_color, status_fill = "#b45309", "#fff7ed"
-    elif trading_normal:
-        status_color, status_fill = "#15803d", "#f0fdf4"
-    else:
-        status_color, status_fill = "#a16207", "#fefce8"
-    draw.rounded_rectangle((70, 180, 1370, 370), radius=18, fill=status_fill,
-                           outline=status_color, width=3)
-    permissions = status.get("final_permissions", {})
-    if order_build_state == "HEALTHY_DEFERRED":
-        trade_text = "正常交易（部分Maker层等待安全盘口）"
-    elif order_build_state == "MAKER_WAIT":
-        trade_text = "Maker挂单等待中"
-    else:
-        trade_text = "正常交易" if trading_normal else trade_mode_display(trade_mode)
-    draw.text((105, 205), f"系统：{system_health_display(system_health)}   交易状态：{trade_text}",
-              fill=status_color, font=report_font(36, bold=True))
-    draw.text(
-        (105, 262),
-        f"最终权限：BUY={'放行' if permissions.get('buy_enabled') else '阻止'} / "
-        f"SELL={'放行' if permissions.get('sell_enabled') else '阻止'}   "
-        f"阶段：{phase_display(status.get('phase'))}",
-        fill="#334155", font=report_font(28),
-    )
-    generation = str(status.get("runtime_generation") or "-")
-    release = str(status.get("release_sha256") or "-")
-    cutover_phase = str(status.get("cutover_phase") or "-")
-    cutover_label = (
-        "候选预热中，当前模型继续交易"
-        if cutover_phase == "PREWARMING_CURRENT_MODEL_ACTIVE" else
-        "候选已热切换，当前模型继续交易"
-        if cutover_phase == "WARM_ACTIVE_PENDING_FOLD" else
-        "模型周平稳切换，交易权限未变化"
-        if cutover_phase == "FOLD_HANDOVER_STABLE" else
-        "已生效" if cutover_phase == "ACTIVE" else cutover_phase
-    )
-    draw.text(
-        (105, 315),
-        f"运行代次：{generation[:12]}  发布版本：{release[:12]}  "
-        f"模型周：{status.get('model_week', '-')}  切换状态：{cutover_label}",
-        fill="#64748b", font=report_font(23),
-    )
-    windows = report.get("profit", {})
-    cards = [
-        ("最近4小时", windows.get("four_hour_mtm_quote")),
-        ("最近24小时", windows.get("twenty_four_hour_mtm_quote")),
-        ("最近7天", windows.get("seven_day_mtm_quote")),
-        ("上线以来", windows.get("all_time_mtm_quote")),
-    ]
-    for index, (label, value) in enumerate(cards):
-        left = 70 + (index % 2) * 650
-        top = 410 + (index // 2) * 170
-        draw.rounded_rectangle((left, top, left + 600, top + 150), radius=18,
-                               fill="#ffffff", outline="#dce3ea", width=2)
-        draw.text((left + 28, top + 20), label, fill="#64748b", font=report_font(28))
-        try:
-            non_negative = value is not None and float(value) >= 0
-            color = "#15803d" if non_negative else "#b91c1c"
-        except (TypeError, ValueError):
-            color = "#64748b"
-        draw.text((left + 28, top + 68), _number(value, f" {report.get('quote_asset', '')}"),
-                  fill=color, font=report_font(38, bold=True))
+    normal = status.get("trading_normal") is True and health == "HEALTHY" and trade_mode == "NORMAL"
+    trade_text = "正常交易" if normal else trade_mode_display(trade_mode)
+    if trade_mode == "UNKNOWN" or (trade_mode == "NORMAL" and health == "UNKNOWN"):
+        trade_text = "数据不可用"
+    elif trade_mode == "NORMAL" and not normal:
+        trade_text = "交易异常"
+    color = "#b91c1c" if health == "FAILED" else "#15803d" if normal else "#b45309"
+    fill = "#fef2f2" if health == "FAILED" else "#f0fdf4" if normal else "#fff7ed"
+    box_top = y + 20
+    status_commands = len(commands)
+    y = text(trade_text, margin + 28, box_top + 22, font=bold[46], color=color,
+             available=inner - 56, step=64)
+    permissions = status.get("final_permissions") or {}
+    long_only = str(report.get("strategy", "")).lower() == "dca" and (
+        report.get("long_only_enabled") is True or status.get("long_only_enabled") is True
+        or any(isinstance(row, Mapping) and row.get("mechanism") == "strategy_mode_gate"
+               and row.get("state") == "LONG_ONLY" and row.get("enabled") and row.get("applicable")
+               for row in status.get("gate_statuses", [])))
+    def permission(key):
+        value = permissions.get(key)
+        return "允许" if value is True else "暂停" if value is False else "未知"
+    ordinary_sell = "不创建" if long_only else permission("sell_enabled")
+    y = text(f"普通订单  BUY {permission('buy_enabled')}   /   SELL {ordinary_sell}",
+             margin + 28, y + 3, font=fonts[34], available=inner - 56, step=48)
+    restriction = profit_card_blocker_text(status)
+    if restriction:
+        y = text(restriction, margin + 28, y + 10, font=fonts[32], color=color,
+                 available=inner - 56, step=46)
+    protective = status.get("protective_exit")
+    if isinstance(protective, Mapping) and protective.get("required") is True:
+        y = text("保护性退出：处理中", margin + 28, y + 5,
+                 font=fonts[30], available=inner - 56, step=44)
+    elif long_only and permissions.get("sell_enabled") is True:
+        y = text("保护性卖出：权限保留", margin + 28, y + 5,
+                 font=fonts[30], available=inner - 56, step=44)
+    commands.insert(status_commands, ("panel", (margin, box_top, width - margin, y + 24), fill, color))
+    y += 56
+    profits = report.get("profit") or {}
+    cell_width = (inner - gap) // 2
+    windows = [("最近4小时", profits.get("four_hour_mtm_quote")), ("最近24小时", profits.get("twenty_four_hour_mtm_quote")),
+               ("最近7天", profits.get("seven_day_mtm_quote")), ("上线以来", profits.get("all_time_mtm_quote"))]
+    for offset in (0, 2):
+        row_end = y
+        for index, (label, value) in enumerate(windows[offset:offset + 2]):
+            left = margin + index * (cell_width + gap)
+            value_text = _number(value, " " + quote)
+            marker = len(commands)
+            end = text(label, left + 26, y + 18, font=fonts[30], color="#64748b", available=cell_width - 52, step=44)
+            try:
+                amount = Decimal(str(value))
+                value_color = "#15803d" if amount.is_finite() and amount >= 0 else "#b91c1c" if amount.is_finite() else "#64748b"
+            except (InvalidOperation, ValueError, TypeError):
+                value_color = "#64748b"
+            end = text(value_text, left + 26, end + 8, font=bold[46], color=value_color,
+                       available=cell_width - 52, step=62)
+            commands.insert(marker, ("panel", (left, y, left + cell_width, end + 20), "#ffffff", "#dce3ea"))
+            row_end = max(row_end, end + 20)
+        y = row_end + gap
     metrics = [
-        ("当前权益", _number(report.get("equity"), f" {report.get('quote_asset', '')}")),
-        ("峰值权益", _number(report.get("peak_equity"), f" {report.get('quote_asset', '')}")),
-        ("峰值回撤", _number(report.get("drawdown_pct"), "%")),
-        ("归属基础币", str(report.get("owned_base") or "无可信数据")),
-        ("归属库存MTM", _number(
-            report.get("owned_inventory_mtm_quote"), f" {quote_asset}",
-        )),
-        ("可成交风险敞口", _number(
-            report.get("tradable_risk_exposure_quote"), f" {quote_asset}",
-        )),
-        ("普通成交 / 风险退出", (
-            f"{int(report.get('ordinary_trade_count') or 0)} / "
-            f"{int(report.get('risk_exit_trades') or 0)}"
-        )),
-        ("费用", _number(report.get("fees_quote"), f" {report.get('quote_asset', '')}")),
-        ("买/卖成交", f"{report.get('buys', '-')} / {report.get('sells', '-') }"),
-        ("恢复状态", phase_display(report.get("phase"))),
-        ("活动订单/执行器", _runtime_summary(report.get("active_runtime", {}))),
+        ("当前权益", _profit_absolute(report.get("equity"), " " + quote)),
+        ("归属现金", _profit_absolute(report.get("cash_balance_quote"), " " + quote)),
+        ("归属持仓", _profit_absolute(report.get("owned_base"), " " + str(report.get("pair", "")).split("-", 1)[0], places=8)),
+        ("归属库存市值", _profit_absolute(report.get("owned_inventory_mtm_quote"), " " + quote)),
+        ("可成交持仓市值", _profit_absolute(report.get("tradable_risk_exposure_quote"), " " + quote)),
+        ("费用", _profit_absolute(report.get("fees_quote"), " " + quote)),
+        ("当前回撤", _profit_absolute(report.get("drawdown_pct"), "%")),
     ]
-    order_runtime = report.get("active_runtime", {})
-    if report.get("strategy") == "grid" and isinstance(order_runtime, Mapping):
-        metrics.append((
-            "挂单执行",
-            f"{order_runtime.get('order_build_state', 'UNKNOWN')} "
-            f"B{order_runtime.get('actual_buy_layers', '-')}/"
-            f"{order_runtime.get('expected_buy_layers', '-')} "
-            f"S{order_runtime.get('actual_sell_layers', '-')}/"
-            f"{order_runtime.get('expected_sell_layers', '-')} "
-            f"延{order_runtime.get('maker_deferred_layers', 0)}/"
-            f"穿{order_runtime.get('maker_rejection_count', 0)}/"
-            f"{float(order_runtime.get('maker_longest_recovery_seconds') or 0):.1f}s",
-        ))
-    grid_parameters = report.get("grid_parameters")
-    if isinstance(grid_parameters, Mapping) and grid_parameters:
-        profile_labels = {
-            "medium_sideways": "中短横盘",
-            "long_volatility": "长期波动",
-            "legacy_shared": "原固定参数",
-            "configured_shared": "原固定参数",
-        }
-        profile = profile_labels.get(
-            str(grid_parameters.get("profile")), str(grid_parameters.get("profile") or "未知")
-        )
-        try:
-            range_pct = float(grid_parameters.get("grid_range")) * 100.0
-            minimum = float(grid_parameters.get("minimum_order_quote"))
-            parameter_value = (
-                f"{profile} {range_pct:.2f}%/{grid_parameters.get('grid_levels', '-')}格 "
-                f"B{grid_parameters.get('effective_buy_layers', '-')}/"
-                f"S{grid_parameters.get('effective_sell_layers', '-')} ≥{minimum:g} "
-                f"#{str(grid_parameters.get('parameter_sha256') or '-')[:8]}"
-            )
-        except (TypeError, ValueError):
-            parameter_value = "无可信逐交易对参数"
-        metrics.append(("Grid参数", parameter_value))
-    metrics.append(dust_metric(report.get("pair"), report.get("unattributed_dust")))
-    runtime_health = report.get("runtime_health", {})
-    if isinstance(runtime_health, Mapping):
-        current_error = str(runtime_health.get("current_error") or "无")
-        recovered_error = str(runtime_health.get("last_recovered_error") or "无")
-        recovered_at = runtime_health.get("last_recovered_at")
-        totals = int(runtime_health.get("source_error_total") or 0) + int(
-            runtime_health.get("integrity_error_total") or 0
-        )
-        metrics.extend([
-            ("当前错误", current_error[:28]),
-            ("历史恢复", (
-                f"{recovered_error[:18]} / {recovered_at or '-'} / 累计{totals}"
-                if recovered_error != "无" else f"无 / 累计{totals}"
-            )),
-            ("GET读取韧性", (
-                f"重试{int(runtime_health.get('read_retry_attempts') or 0)} / "
-                f"换池{int(runtime_health.get('pool_replacements') or 0)} / "
-                f"最长{float(runtime_health.get('longest_read_recovery_seconds') or 0):.2f}秒"
-            )),
-        ])
-    top = 790
-    draw.rounded_rectangle((70, top, 1370, top + 450), radius=18,
-                           fill="#ffffff", outline="#dce3ea", width=2)
-    for index, (label, value) in enumerate(metrics):
-        x = 105 + (index % 2) * 650
-        y = top + 28 + (index // 2) * 58
-        draw.text((x, y), f"{label}：{value}", fill="#334155", font=report_font(24))
-    draw.text((70, 1270), "全部有效门控", fill="#172033", font=report_font(34, bold=True))
-    table_top = 1320
-    draw.rounded_rectangle((70, table_top, 1370, table_top + 650), radius=18,
-                           fill="#ffffff", outline="#dce3ea", width=2)
-    headers = (("机制", 90), ("开关", 390), ("状态", 520),
-               ("BUY", 720), ("SELL", 840), ("原因", 970))
-    for label, x in headers:
-        draw.text((x, table_top + 16), label, fill="#172033",
-                  font=report_font(24, bold=True))
-    draw.line((85, table_top + 55, 1355, table_top + 55), fill="#cbd5e1", width=2)
-    for index, row in enumerate(status.get("gate_statuses", [])[:13]):
-        y = table_top + 65 + index * 45
-        if index % 2:
-            draw.rectangle((82, y - 5, 1358, y + 43), fill="#f8fafc")
-        blocked = (
-            row.get("health") != "HEALTHY"
-            or row.get("buy_enabled") is False or row.get("sell_enabled") is False
-        )
-        color = "#b91c1c" if row.get("health") == "FAILED" else (
-            "#a16207" if blocked else "#166534"
-        )
-        draw.text((90, y), str(row.get("label") or row.get("mechanism"))[:15],
-                  fill="#334155", font=report_font(22))
-        switch = "N/A" if not row.get("applicable") else (
-            "开" if row.get("enabled") else "关"
-        )
-        draw.text((390, y), switch, fill="#334155", font=report_font(22))
-        draw.text((520, y), gate_state_display(row.get("state"))[:14],
-                  fill=color, font=report_font(22, bold=True))
-        draw.text((720, y), "放行" if row.get("buy_enabled") is True else
-                  "阻止" if row.get("buy_enabled") is False else "N/A",
-                  fill=color, font=report_font(22))
-        draw.text((840, y), "放行" if row.get("sell_enabled") is True else
-                  "阻止" if row.get("sell_enabled") is False else "N/A",
-                  fill=color, font=report_font(22))
-        draw.text((970, y), gate_reason_display(row.get("reason"))[:30],
-                  fill="#475569", font=report_font(20))
-    draw.text((70, 2020), "单机器人连续权益", fill="#172033", font=report_font(34, bold=True))
-    _line(draw, (70, 2070, 1370, 2430), [float(x) for x in report.get("equity_series", [])], "#2563eb")
-    draw.text((70, 2470), "单机器人回撤（%）", fill="#172033", font=report_font(34, bold=True))
-    _line(draw, (70, 2520, 1370, 2820), [float(x) for x in report.get("drawdown_series", [])], "#dc2626")
-    warnings = report.get("warnings", [])
-    warning = "；".join(str(item) for item in warnings) if warnings else "数据完整；未跨策略合并权益。"
-    sources = " / ".join(str(value) for value in report.get("data_sources", []))
-    source_text = f"数据源：{sources or '无可信数据源'}"
-    for index, line in enumerate((source_text[:70], source_text[70:140])):
-        if line:
-            draw.text((70, 2860 + index * 36), line, fill="#64748b",
-                      font=report_font(23))
-    for index, line in enumerate((warning[:68], warning[68:136])):
-        if line:
-            draw.text((70, 2940 + index * 36), line,
-                      fill="#b45309" if warnings else "#64748b",
-                      font=report_font(24))
+    for offset in range(0, len(metrics), 2):
+        row_end = y
+        for index, (label, value) in enumerate(metrics[offset:offset + 2]):
+            left = margin + index * (cell_width + gap)
+            end = text(f"{label}  {value}", left, y, font=fonts[32], available=cell_width, step=46)
+            row_end = max(row_end, end)
+        y = row_end + 12
+    y += 20
+    gates = status.get("gate_statuses", [])
+    gates = [row for row in gates if isinstance(row, Mapping)] if isinstance(gates, list) else []
+    if gates:
+        y = text("完整机制状态", margin, y, font=bold[36], step=56)
+        table_top, marker = y, len(commands)
+        columns = [(margin + 24, 414), (margin + 464, 124), (margin + 614, 374),
+                   (margin + 1012, 176), (margin + 1214, 194)]
+        for (x, available), label in zip(columns, ("机制", "开关", "状态", "BUY", "SELL")):
+            text(label, x, y + 18, font=bold[36], available=available, step=48)
+        y += 78
+        short_states = {"ALERT_ONLY": "仅告警", "LONG_ONLY": "只做多", "BILATERAL": "双向",
+                        "DATA_UNAVAILABLE": "数据不可用", "EXPECTED_EMPTY": "预期无挂单"}
+        for index, row in enumerate(gates):
+            applicable, enabled = row.get("applicable"), row.get("enabled")
+            switch = "不适用" if applicable is False else "开启" if enabled is True else "关闭" if enabled is False else "未知"
+            state = str(row.get("state") or "UNKNOWN")
+            values = [str(row.get("label") or row.get("mechanism") or "未知"), switch,
+                      short_states.get(state, gate_state_display(state))]
+            for key in ("buy_enabled", "sell_enabled"):
+                value = row.get(key)
+                values.append("允许" if value is True else "暂停" if value is False else "N/A" if applicable is False else "未知")
+            wrapped = [_profit_wrapped_lines(scratch, value, fonts[32], available)
+                       for value, (_, available) in zip(values, columns)]
+            height = max(len(lines) for lines in wrapped) * 44 + 28
+            panel(margin + 10, y, width - margin - 10, y + height,
+                  fill="#f8fafc" if index % 2 else "#ffffff", outline="#edf1f5")
+            effective = enabled is True and applicable is True
+            state_color = ("#64748b" if not effective or state == "ALERT_ONLY" else
+                           "#b91c1c" if row.get("health") == "FAILED" else
+                           "#b45309" if row.get("buy_enabled") is False or row.get("sell_enabled") is False else "#166534")
+            for column, ((x, _), lines) in enumerate(zip(columns, wrapped)):
+                value_color = state_color if column == 2 else "#334155"
+                if column in {3, 4}:
+                    permission = row.get("buy_enabled" if column == 3 else "sell_enabled")
+                    value_color = "#166534" if permission is True else "#b45309" if permission is False else "#64748b"
+                for line_index, line in enumerate(lines):
+                    commands.append(("text", (x, y + 12 + line_index * 44), line, value_color, fonts[32]))
+            y += height
+        commands.insert(marker, ("panel", (margin, table_top, width - margin, y + 10), "#ffffff", "#dce3ea"))
+        y += 42
+    # Charts stay separate and small; values are the existing robot-owned series.
+    chart_boxes = []
+    for title, key, chart_color in (("归属权益 · " + quote, "equity_series", "#2563eb"),
+                                    ("回撤 · %", "drawdown_series", "#dc2626")):
+        y = text(title, margin, y, font=bold[36], step=54)
+        chart_boxes.append(((margin, y + 6, width - margin, y + 256), key, chart_color))
+        y += 286
+    image = Image.new("RGB", (width, max(minimum_height, y + 40)), "#f5f7fa")
+    draw = ImageDraw.Draw(image)
+    for command in commands:
+        if command[0] == "panel":
+            _, box, panel_fill, outline = command
+            draw.rounded_rectangle(box, radius=20, fill=panel_fill, outline=outline, width=2)
+        else:
+            _, point, value, text_color, font = command
+            draw.text(point, value, fill=text_color, font=font)
+    for box, key, chart_color in chart_boxes:
+        values = []
+        for value in report.get(key, []):
+            try:
+                number = float(value)
+                if math.isfinite(number):
+                    values.append(number)
+            except (ValueError, TypeError, OverflowError):
+                pass
+        _line(draw, box, values, chart_color)
     output.parent.mkdir(parents=True, exist_ok=True)
     image.save(output, "PNG", optimize=True)
 

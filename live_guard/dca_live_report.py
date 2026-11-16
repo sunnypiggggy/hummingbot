@@ -15,6 +15,7 @@ import signal
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -1243,6 +1244,140 @@ class UnifiedTelegramReporting:
             breaker_rows=self._breaker_rows, reported_cutover_phase=self._reported_cutover_phase,
         )
 
+    @staticmethod
+    def _captured_grid_risk_export(
+        guard: dict, inventory: dict, now: datetime, *, validation_now: float | None = None,
+    ) -> dict:
+        """Validate one Guard observation; never replace its original source time."""
+        def numeric(value: Any) -> Decimal:
+            if value is None or isinstance(value, bool):
+                raise ValueError("missing numeric evidence")
+            result = Decimal(str(value))
+            if not result.is_finite():
+                raise ValueError("nonfinite evidence")
+            return result
+
+        clock = now.timestamp() if validation_now is None else validation_now
+
+        def fresh(value: Any, seconds: int = 90) -> Decimal:
+            result = numeric(value)
+            if result <= 0 or not -5 <= numeric(clock) - result <= seconds:
+                raise ValueError("stale evidence")
+            return result
+
+        def digest(value: Any) -> str:
+            return hashlib.sha256(json.dumps(
+                value, sort_keys=True, separators=(",", ":"), default=str,
+            ).encode()).hexdigest()
+
+        def valid_hash(value: Any) -> bool:
+            return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+        bot_name = "grid-live-fdusd-400"
+        pairs = {"BTC-FDUSD", "ETH-FDUSD"}
+        bot = guard["bots"][bot_name]
+        latest = bot["latest"]
+        captured = bot["runtime_risk_evidence"]
+        if (captured.get("schema") != "grid-guard-runtime-risk-evidence-v1"
+                or captured.get("bot") != bot_name
+                or type(captured.get("runtime_schema_version")) is not int
+                or captured["runtime_schema_version"] < 12
+                or captured.get("evidence_sha256") != digest({
+                    key: value for key, value in captured.items() if key != "evidence_sha256"
+                })):
+            raise ValueError("invalid captured risk evidence")
+        fresh(guard["last_success_at"])
+        observed = fresh(latest["observed_at"])
+        if fresh(captured["observed_at"]) != observed:
+            raise ValueError("captured observation mismatch")
+        raw_digest = captured["runtime_sha256"]
+        view_digest = captured["accounting_view_sha256"]
+        if (not valid_hash(raw_digest) or not valid_hash(view_digest)
+                or raw_digest != latest["runtime_state_sha256"]
+                or captured["flatten_fill_reconciliation"] != latest["flatten_fill_reconciliation"]):
+            raise ValueError("captured source mismatch")
+        receipt = captured["flatten_fill_reconciliation"]
+        if (receipt.get("status") not in {"unchanged", "applied"}
+                or receipt.get("raw_sha256", raw_digest) != raw_digest
+                or (receipt["status"] == "unchanged" and view_digest != raw_digest)
+                or (receipt["status"] == "applied" and receipt.get("view_sha256") != view_digest)):
+            raise ValueError("accounting view mismatch")
+        fresh(inventory["generated_at"])
+        running = inventory["runtime"]["robots"][bot_name]["running"]
+        if type(running) is not bool or inventory.get("sources_healthy") is not True:
+            raise ValueError("runtime liveness unavailable")
+        source_time = numeric(captured["source_time"])
+        if source_time <= 0 or numeric(clock) - source_time < -5:
+            raise ValueError("invalid original source time")
+        if running:
+            fresh(source_time)
+        risk = captured["risk"]
+        if (not isinstance(risk.get("continuous_risk"), dict)
+                or risk["continuous_risk"].get("mode") not in {"off", "observe", "enforce"}
+                or not isinstance(risk.get("portfolio_recovery"), dict)
+                or not isinstance(risk.get("pair_recovery"), dict)
+                or set(risk["pair_recovery"]) != pairs or set(risk["ledgers"]) != pairs):
+            raise ValueError("captured runtime scope unavailable")
+        for pair in pairs:
+            if not isinstance(risk["pair_recovery"][pair], dict):
+                raise ValueError("captured pair recovery unavailable")
+            asset = inventory["assets"][pair.split("-")[0]]
+            quantities = [numeric(value) for value in (
+                risk["ledgers"][pair]["base"], latest["pairs"][pair]["owned_base"],
+                asset["owners"]["grid:" + bot_name],
+            )]
+            if min(quantities) < 0 or len(set(quantities)) != 1 or numeric(asset["ownership_deficit"]) != 0:
+                raise ValueError("captured owner mismatch")
+        orders = captured["exchange_order_snapshot"]
+        if (not isinstance(orders, dict) or orders.get("schema") != "grid-exchange-orders-v1"
+                or not inventory.get("account_fingerprint")
+                or orders.get("account_fingerprint") != inventory["account_fingerprint"]
+                or set(orders["pairs"]) != pairs):
+            raise ValueError("captured order source unavailable")
+        for pair in pairs:
+            sampled_at = numeric(orders["pairs"][pair]["sampled_at"])
+            # The risk contract has a 90-second observation window. Order
+            # execution/review consumers separately retain their 30-second gate.
+            if sampled_at <= 0 or sampled_at - numeric(clock) > 5:
+                raise ValueError("captured order source time invalid")
+            if not isinstance(orders["pairs"][pair]["orders"], list):
+                raise ValueError("captured order evidence malformed")
+        grid = deepcopy(risk)
+        grid.update({key: deepcopy(captured[key]) for key in (
+            "bot", "runtime_sha256", "source_time", "exchange_order_snapshot",
+            "runtime_schema_version", "accounting_view_sha256", "flatten_fill_reconciliation",
+        )})
+        grid["guard_observed_at"] = captured["observed_at"]
+        grid["evidence_sha256"] = captured["evidence_sha256"]
+        return {"schema": "runtime-risk-review-v1", "generated_at": now.astimezone(timezone.utc).isoformat(), "grid": grid}
+
+    def _export_guard_contracts(self, now: datetime) -> None:
+        contract_dir = self.output / "guard_contracts"
+        contract_dir.mkdir(parents=True, exist_ok=True)
+        # Both exported documents must share this single parsed Guard object.
+        guard = self._load(self.grid_state / "guard_state.json")
+        inventory = self._load(self.inventory_status_path)
+        try:
+            runtime = self._captured_grid_risk_export(guard, inventory, now, validation_now=time.time())
+        except Exception:
+            runtime = {"schema": "runtime-risk-review-v1", "generated_at": now.astimezone(timezone.utc).isoformat(),
+                       "grid": {}, "unavailable": True}
+            logging.getLogger(__name__).warning("Management captured runtime risk export unavailable")
+        sources = (
+            ("runtime_risk.json", runtime), ("grid_guard_state.json", guard),
+            ("dca_guard_state.json", self._load(self.dca_state / "guard_state.json")),
+            ("account_inventory_status.json", inventory),
+        )
+        for name, value in sources:
+            try:
+                if not isinstance(value, dict):
+                    raise ValueError("invalid contract")
+                temporary = contract_dir / (name + ".tmp")
+                temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+                os.replace(temporary, contract_dir / name)
+            except Exception:
+                logging.getLogger(__name__).warning("Management contract export unavailable: %s", name)
+
     def update_snapshots(self, report: Mapping[str, Any], now: datetime) -> list[dict[str, Any]]:
         robots = [*self._grid_cards(now), *self._dca_cards(report, now)]
         for item in robots:
@@ -1268,22 +1403,7 @@ class UnifiedTelegramReporting:
         os.replace(temporary, self.output / "trading_status.json")
         # Directory-mounted exports follow atomic replacements; single-file bind
         # mounts pin an obsolete inode. Preserve original source timestamps.
-        contract_dir = self.output / "guard_contracts"
-        contract_dir.mkdir(parents=True, exist_ok=True)
-        for name, source in (
-            ("grid_guard_state.json", self.grid_state / "guard_state.json"),
-            ("dca_guard_state.json", self.dca_state / "guard_state.json"),
-            ("account_inventory_status.json", self.inventory_status_path),
-        ):
-            try:
-                value = json.loads(source.read_text(encoding="utf-8"))
-                if not isinstance(value, dict):
-                    raise ValueError("invalid contract")
-                temp = contract_dir / (name + ".tmp")
-                temp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-                os.replace(temp, contract_dir / name)
-            except Exception:
-                logging.getLogger(__name__).warning("Management contract export unavailable: %s", name)
+        self._export_guard_contracts(now)
         try:
             try:
                 from management_trading import publish
@@ -1306,8 +1426,7 @@ class UnifiedTelegramReporting:
                 f"{slot[11:13]}_{item['strategy']}_{item['pair'].replace('-', '').lower()}.png"
             )
             render_mobile_profit_card(item, path)
-            attachments.append({"path": str(path), "kind": "photo",
-                                "caption": f"{item['strategy'].upper()} {item['pair']}｜单机器人收益"})
+            attachments.append({"path": str(path), "kind": "document", "caption": ""})
         event = build_event(
             source="dca-live-report", strategy="grid+dca", bot="4 robots",
             pair="BTC-FDUSD,ETH-FDUSD,BTC-USDT,ETH-USDT",

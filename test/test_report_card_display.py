@@ -108,6 +108,17 @@ def test_dca_quiet_database_budget_alert_and_long_only_keep_protective_sell(repo
     assert card["quote_asset"] == "USDT"
 
 
+def test_dca_card_uses_report_owned_cash_without_a_recovery_offset_or_default(reporting):
+    reporting.report["bots"][0]["profit"]["cash_balance_quote"] = "174.12345678"
+    before = deepcopy(reporting.report)
+    card, = reporting.instance._dca_cards(reporting.report, NOW)
+    assert card["cash_balance_quote"] == "174.12345678"
+    assert reporting.report == before
+    del reporting.report["bots"][0]["profit"]["cash_balance_quote"]
+    card, = reporting.instance._dca_cards(reporting.report, NOW)
+    assert "cash_balance_quote" not in card
+
+
 def test_dca_inventory_observations_stay_separate_for_owner_dust_and_gate(reporting):
     dust = deepcopy(reporting.inventory)
     dust["assets"]["BTC"].update(inventory_phase="DUST", estimated_notional="2", unattributed=".00002")

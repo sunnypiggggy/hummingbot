@@ -526,7 +526,9 @@ def test_canonical_wal_reads_on_worker_close_before_market_and_publish(tmp_path,
             assert row["history"]["price_observed_at"] == observed
         assert len(broker.snapshots[0]) > 1024 and len(broker.snapshots[0]) <= 65536
         assert all(thread != threading.get_ident() for thread in reader_threads)
-        assert len(reader_threads) == 2
+        # Current canonical funds, existing 12h MTM and independent 7d equity
+        # each close their read-only snapshot before network publication.
+        assert len(reader_threads) == 3
         assert all(query.startswith(("BEGIN", "SELECT")) for query in queries)
         assert price_requests == [pair for _,pair,_,_ in ROBOTS]
     finally:

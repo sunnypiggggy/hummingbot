@@ -519,6 +519,7 @@ class Scheduler:
             scripts / "ethbtc_forced_exit_contract.py",
         )
         shutil.copy2("/app/risk_recovery.py", scripts / "risk_recovery.py")
+        shutil.copy2("/app/continuous_risk_budget.py", scripts / "continuous_risk_budget.py")
         shutil.copy2("/app/telegram_notifications.py", scripts / "telegram_notifications.py")
         shutil.copy2("/app/runtime_endpoints.py", scripts / "runtime_endpoints.py")
 

@@ -25,6 +25,9 @@ class DManMakerV3MacroConfig(_DManMakerV2Config):
     macro_sell_enabled: bool = Field(
         default=True, json_schema_extra={"is_updatable": True}
     )
+    continuous_entry_enabled: bool = Field(
+        default=True, json_schema_extra={"is_updatable": True}
+    )
     long_only_enabled: bool = Field(
         default=False, json_schema_extra={"is_updatable": True}
     )
@@ -156,6 +159,10 @@ class DManMakerV3Macro(_DManMakerV2):
         )
 
     def creation_side_enabled(self, side: TradeType) -> bool:
+        # Missing cumulative evidence restricts new risk, not existing positions.
+        # Only the existing macro/risk gates may request an early protective stop.
+        if not getattr(self.config, "continuous_entry_enabled", True):
+            return False
         if side == TradeType.BUY:
             return self.macro_buy_enabled
         if side == TradeType.SELL:
@@ -294,6 +301,11 @@ class DManMakerV3Macro(_DManMakerV2):
             self._sell_trend_metrics = {"error": str(exc)}
 
     def update_config(self, new_config: DManMakerV3MacroConfig):
+        if "continuous_entry_enabled" not in new_config.model_fields_set:
+            # Older macro writers do not own the cumulative creation gate.
+            new_config = new_config.model_copy(update={
+                "continuous_entry_enabled": self.config.continuous_entry_enabled,
+            })
         if new_config.total_amount_quote > Decimal("190"):
             raise ValueError("macro update cannot increase the 190 USDT cap")
         if new_config.stop_loss != Decimal("0.05"):
@@ -363,6 +375,9 @@ class DManMakerV3Macro(_DManMakerV2):
         return {
             "macro_buy_enabled": self.macro_buy_enabled,
             "macro_sell_enabled": self.config.macro_sell_enabled,
+            "continuous_entry_enabled": getattr(self.config, "continuous_entry_enabled", True),
+            "continuous_gate_observed_at": now,
+            "macro_decision_id": getattr(self.config, "macro_decision_id", ""),
             "long_only_enabled": self.config.long_only_enabled,
             "strategy_mode": "LONG_ONLY" if self.config.long_only_enabled else "BILATERAL",
             "sell_creation_enabled": self.sell_creation_enabled,

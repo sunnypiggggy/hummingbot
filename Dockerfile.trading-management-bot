@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk 
 COPY management_bot/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 COPY management_bot/ /app/management_bot/
+COPY scripts/continuous_risk_budget.py /app/continuous_risk_budget.py
 
 RUN groupadd --gid 10001 management-bot \
     && useradd --system --uid 10001 --gid 10001 --create-home management-bot \

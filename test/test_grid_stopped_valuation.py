@@ -93,8 +93,11 @@ class GridStoppedValuationTest(unittest.TestCase):
         self.assertEqual(4, guard.price.call_count)
         self.assertEqual(source, self.runtime_path.read_bytes())
         self.assertEqual(database, self.database.read_bytes())
-        self.assertEqual({k: v for k, v in original_bot.items() if k != "latest"},
-                         {k: v for k, v in guard.state["bots"][BOT].items() if k != "latest"})
+        self.assertEqual({k: v for k, v in original_bot.items() if k not in {"latest", "runtime_risk_evidence"}},
+                         {k: v for k, v in guard.state["bots"][BOT].items() if k not in {"latest", "runtime_risk_evidence"}})
+        proof = guard.state["bots"][BOT]["runtime_risk_evidence"]
+        self.assertEqual(latest["runtime_state_sha256"], proof["runtime_sha256"])
+        self.assertEqual(latest["observed_at"], proof["observed_at"])
         guard._effective_order_status.assert_not_called()
         guard._monitor_order_execution.assert_not_called()
         guard._stuck_recoverable_exit.assert_not_called()

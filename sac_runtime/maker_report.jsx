@@ -1,0 +1,40 @@
+import React,{useState} from "react";
+import {DataComponent,DataTable,Dropdown,EvidenceChart,ReportSection,RichNarrative,useDataApp} from "../../data-app-public.jsx";
+import "./maker-report.css";
+
+const pct=v=>typeof v==="number"?(v>0?"+":"")+(v*100).toFixed(2)+"%":"无有效样本";
+const rate=v=>typeof v==="number"?(v*100).toFixed(1)+"%":"无有效样本";
+const dd=v=>typeof v==="number"?Math.abs(v*100).toFixed(2)+"%":"—";
+const money=v=>typeof v==="number"?v.toFixed(2):"—";
+const seconds=v=>typeof v==="number"?v.toFixed(1)+"秒":"未成交";
+const ORDER=["primary","participation_low","participation_high","offset_1bps","offset_5bps","latency_1000ms","reprice_60s"];
+const metricColumns=[{field:"net_return",label:"模拟收益",renderCell:pct},{field:"max_drawdown",label:"小时回撤",renderCell:dd},{field:"event_max_drawdown",label:"事件回撤",renderCell:dd},{field:"intent_count",label:"可执行意图"},{field:"complete_intent_rate_at_24h",label:"意图完整率",renderCell:rate},{field:"decision_notional_fill_rate_at_24h",label:"金额完成率",renderCell:rate}];
+function wide(history,reference,field){const map=new Map();[...history,...reference].forEach(r=>{if(!map.has(r.timestamp))map.set(r.timestamp,{timestamp:r.timestamp});map.get(r.timestamp)[r.series]=r[field]});return [...map.values()].sort((a,b)=>a.timestamp.localeCompare(b.timestamp));}
+
+export function ReportContent(){
+ const {appTitle,reviewedPeriodRows}=useDataApp(),q=id=>reviewedPeriodRows(id,{period:"history"});
+ const annual=q("annual_scenarios").sort((a,b)=>ORDER.indexOf(a.scenario_id)-ORDER.indexOf(b.scenario_id)),real=q("real_book_samples"),pooled=q("pooled_sample_execution")[0],reference=q("reference_summary")[0];
+ const [selected,setSelected]=useState("primary"),primary=annual.find(r=>r.scenario_id==="primary"),current=annual.find(r=>r.scenario_id===selected);
+ if(!primary||!current||!pooled||!reference)return <article className="report-content maker-report"><h1>报告证据不可用</h1><p>缺少所选情景或对照数据，不能显示收益及成交率。</p></article>;
+ const labels=Object.fromEntries(annual.map(r=>[r.scenario_id,r.label])),curve=q("equity_history").filter(r=>r.case_id===current.case_id),oldCurve=q("reference_history");
+ const series=["Maker条件模拟(%)","旧即时成交对照(%)"],colors={"Maker条件模拟(%)":"#2563eb","旧即时成交对照(%)":"#b45309"};
+ return <article className="report-content maker-report">
+  <header className="report-hero"><h1>{appTitle}</h1><p>固定原ETH-USDT SAC · seed 3 · ETH-FDUSD独立200 FDUSD · 不重训 · 无10%保护 · 仅模拟</p></header>
+  <ReportSection id="mk-summary" title="主要结论" queryId="annual_scenarios" sourceRows={annual}>
+   <RichNarrative id="mk-lede" value={"全年主情景中，按过去成交价生成代理挂价、严格穿价后最多分配1%合格成交量，模拟收益 **"+pct(primary.net_return)+"**，小时最大回撤 **"+dd(primary.max_drawdown)+"**，事件最大回撤 **"+dd(primary.event_max_drawdown)+"**。24小时意图完整率 **"+rate(primary.complete_intent_rate_at_24h)+"**，金额完成率 **"+rate(primary.decision_notional_fill_rate_at_24h)+"**。\n\n全年缺少实际买一/卖一和排队证据，以上是**条件模拟**。真实盘口证据来自12个分散单日，单列在下方；不能把代理报价结果直接称为已验证的真实maker年收益。"}/>
+  </ReportSection>
+  <DataComponent id="mk-annual" title="原365天：七种固定成交条件全部列出" queryId="annual_scenarios" sourceRows={annual} displayRows={annual} kind="table"><DataTable rows={annual} rowKey="case_id" searchable={false} caption="UTC [2025-10-23,2026-10-23)，各200 FDUSD；假设maker费0，按模拟限价成交，不再叠加taker滑点。参与率是分配比例假设，不是实测成交概率。" columns={[{field:"label",label:"条件"},...metricColumns]}/></DataComponent>
+  <ReportSection id="mk-fill-definition" title="成交率按每日意图计算，撤改不刷分母" queryId="annual_scenarios" sourceRows={annual}><RichNarrative id="mk-rate-explanation" value={"每天只生成一次固定数量调仓意图。‘意图完整率’要求在下一次日线判断前完成计划数量；‘金额完成率’按决策参考价汇总实际成交数量，部分成交会计入。低于调仓带宽或最小订单的跳过不算成功。30秒重挂产生的子单数另列，不用子单数量替代策略成交率。\n\n未成交余量仍属于未完成，不用K线触价假装全部成交。没有可执行意图的样本显示‘无有效样本’，不显示100%。"}/></ReportSection>
+  <div className="mk-controls"><Dropdown label="曲线和资金明细的条件" showLabel value={selected} choices={ORDER} choiceLabels={labels} onChange={setSelected}/></div>
+  <EvidenceChart id="mk-return" title="条件模拟账本与旧即时成交对照的收益路径" queryId="equity_history" sourceRows={[...curve,...oldCurve]} rows={wide(curve,oldCurve,"return_pct")} height={340} spec={{type:"line",x:"timestamp",y:series[0],fields:series,stackable:false,valueDecimals:2,yLabel:"累计收益（%）",colors}}/>
+  <EvidenceChart id="mk-dd" title="保留相同小时估值口径比较回撤" queryId="equity_history" sourceRows={[...curve,...oldCurve]} rows={wide(curve,oldCurve,"drawdown_pct")} height={300} spec={{type:"line",x:"timestamp",y:series[0],fields:series,stackable:false,valueDecimals:2,yLabel:"小时高点回撤（%）",colors}}/>
+  <p className="mk-note">曲线按每日末展示，回撤高点按全部小时记录计算；表格中的最大回撤使用全年全部小时点，可能大于图中日末可见的最深回撤。</p>
+  <ReportSection id="mk-reference" title="旧+32.47%只作为即时成交对照" queryId="reference_summary" sourceRows={[reference]}><RichNarrative id="mk-reference-copy" value={"旧对照收益"+pct(reference.net_return)+"、回撤"+dd(reference.max_drawdown)+"，使用相同原模型和200本金，假设00UTC卖、01UTC买全额成交，并保留0.02%不利滑点。两者的手续费假设均为0，差异来自旧不利滑点与新限价、等待、部分成交及各自持仓反馈，不能归因为节省手续费。"}/></ReportSection>
+  <DataComponent id="mk-wallet" title="选中情景：资金、订单及未成交部分" queryId="annual_scenarios" sourceRows={[current]} displayRows={[current]} kind="table"><DataTable rows={[current]} rowKey="case_id" searchable={false} caption="净值含未卖出的ETH市值，期末未强制清仓，可实现净清算值尚未验证。累计未完成金额是逐日意图残量的决策价金额，不是期末钱包余额。首笔等待仅统计有成交的意图；期末未终态订单不视为已撤销。" columns={[{field:"final_equity",label:"期末FDUSD估值",renderCell:money},{field:"final_cash",label:"现金FDUSD",renderCell:money},{field:"final_eth",label:"归属ETH",renderCell:v=>v.toFixed(6)},{field:"orders",label:"重挂子单数"},{field:"post_only_rejections",label:"post-only拒绝"},{field:"unfilled_decision_notional_at_24h",label:"累计未完成金额",renderCell:money},{field:"median_first_fill_wait_seconds",label:"允许执行至首笔等待中位数",renderCell:seconds},{field:"first_fill_wait_censored_intents",label:"无首笔成交意图"},{field:"active_orders_at_period_end_censored",label:"期末未终态挂单"}]}/></DataComponent>
+  <ReportSection id="mk-residual" title="未完整不等于整笔没有成交" queryId="annual_scenarios" sourceRows={[current]}><RichNarrative id="mk-residual-copy" value={"选中情景中，"+current.incomplete_intents_24h+"个意图未在24小时内完全完成；其中"+current.reference_residual_under5_intents+"个的残量按决策参考价不足5 FDUSD，"+current.reference_residual_at_least5_intents+"个达到或超过5 FDUSD。金额完成率与完整意图率一起看，才能区分小残量和大额未成交。这是残量大小分解，不单凭金额推断排队或最小订单是唯一原因。"}/></ReportSection>
+  <ReportSection id="mk-real-summary" title="真实盘口回放：只有实际触发的意图才有成交样本" queryId="pooled_sample_execution" sourceRows={[pooled]}><RichNarrative id="mk-real-copy" value={"12个单日各自从200 FDUSD现金启动，共出现 **"+pooled.eligible_intents+"** 个可执行意图，"+pooled.any_fill_intents+"个有模拟成交；其中"+pooled.sample_days_without_eligible_intents+"天没有可执行意图。按全部有效意图合并分母，24小时完整率为 **"+rate(pooled.complete_rate_24h)+"**，金额完成率为 **"+rate(pooled.decision_notional_fill_rate_24h)+"**。\n\n这些日样本使用真实买一/卖一和逐笔成交，仍使用严格穿价及1%分配假设，FIFO排队位置未知。各日不连续，不拼成年收益；日内没有第二次模型判断，通常只能提供买入样本，卖出阶段不能凭这张表宣称已经校准。"}/></ReportSection>
+  <DataComponent id="mk-real" title="12个真实盘口单日逐一对比" queryId="real_book_samples" sourceRows={real} displayRows={real} kind="table"><DataTable rows={real} rowKey="case_id" searchable={false} caption="每月1日由数据可用性预先确定，各日独立。买一回撤按实际观测BBO估值，仍不是已成交清算。无意图不等于成交失败或成功，日收益不年化。" columns={[{field:"date",label:"UTC日期"},...metricColumns.filter(c=>c.field!=="event_max_drawdown"),{field:"bbo_bid_max_drawdown",label:"买一估值回撤",renderCell:dd},{field:"fills",label:"模拟成交笔数"}]}/></DataComponent>
+  <ReportSection id="mk-method" title="哪些已核验，哪些仍是假设" queryId="audit_evidence" sourceRows={q("audit_evidence")}><RichNarrative id="mk-method-copy" value={"已核验：原模型哈希及学习计数不变；自身现金/ETH逐笔账本、完整小时估值、13项因果输入；订单激活延迟、post-only检查、取消期间部分成交、确认后按余量重挂；没有10%退出或锁定，没有借用其他机器人库存。\n\n全年代理报价只使用已经到达的成交打印生成，新单不能吃生成报价的同一笔成交。同价触及不会直接成交，必须有随后正确方向主动单穿过挂价，并满足分配量与数量步长。真实盘口样本按接收顺序回放，不把后到的历史打印填给此前尚未激活订单。\n\n仍未验证：真实FIFO队列位置、自己订单对市场的影响、共享账户其他机器人造成的STP、账户有效maker费率及全年真实挂单成交率。手续费0是本轮研究条件。本轮没有调用私有账户、下单或部署接口。"}/></ReportSection>
+  <DataComponent id="mk-audit" title="两类模拟均有独立回读证据" queryId="audit_evidence" sourceRows={q("audit_evidence")} displayRows={q("audit_evidence")} kind="table"><DataTable rows={q("audit_evidence")} rowKey="scope" searchable={false} columns={[{field:"scope",label:"范围",renderCell:v=>v==="annual_proxy"?"全年条件模拟":"真实盘口单日样本"},{field:"accounts",label:"独立账户"},{field:"passed",label:"独立核验",renderCell:v=>v?"通过":"未完成"}]}/></DataComponent>
+ </article>;
+}

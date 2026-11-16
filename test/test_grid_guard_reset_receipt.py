@@ -114,8 +114,11 @@ class GridGuardResetReceiptTest(unittest.TestCase):
         self.assertNotEqual(first["equity"], latest["equity"])
         self.assertEqual("170.8", latest["pairs"]["BTC-FDUSD"]["quote_balance"])
         self.assertEqual("0.2", latest["pairs"]["BTC-FDUSD"]["fees_quote"])
-        self.assertEqual({k: v for k, v in before.items() if k != "latest"},
-                         {k: v for k, v in self.bot.items() if k != "latest"})
+        self.assertEqual({k: v for k, v in before.items() if k not in {"latest", "runtime_risk_evidence"}},
+                         {k: v for k, v in self.bot.items() if k not in {"latest", "runtime_risk_evidence"}})
+        proof = self.bot["runtime_risk_evidence"]
+        self.assertEqual(latest["runtime_state_sha256"], proof["runtime_sha256"])
+        self.assertEqual(latest["observed_at"], proof["observed_at"])
         self.assertEqual(source, self.runtime_path.read_bytes())
         self.assertEqual(database, self.database.read_bytes())
         self.assertEqual("920", self.guard.state["combined_peak_equity"])

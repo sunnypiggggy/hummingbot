@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -69,6 +70,10 @@ def runtime(tmp_path, monkeypatch):
     ))
     clock = [NOW.timestamp()]
     monkeypatch.setattr(notifications, "time", SimpleNamespace(time=lambda: clock[0], sleep=lambda _: None))
+    # The repository and flat image imports may coexist during joint collection.
+    # Freeze the module that actually defines this report instance's outbox.
+    active_notifications = sys.modules[report_module.TelegramOutbox.__module__]
+    monkeypatch.setattr(active_notifications, "time", SimpleNamespace(time=lambda: clock[0], sleep=lambda _: None))
 
     def render(item, path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,7 +243,7 @@ def test_transport_retry_survives_restart_without_regenerating_same_slot(runtime
     assert runtime.renderer.call_count == 4 and len(profit_events(restarted)) == 1
     assert restarted.outbox.connection.execute(
         "SELECT kind,status,attempts FROM outbox ORDER BY id"
-    ).fetchall() == [("message", "sent", 1), *[("photo", "sent", 0)] * 4]
+    ).fetchall() == [("message", "sent", 1), *[("document", "sent", 0)] * 4]
 
 
 def test_existing_sent_slot_is_preserved_without_replay(runtime):

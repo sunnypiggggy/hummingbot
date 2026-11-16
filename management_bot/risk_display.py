@@ -10,9 +10,9 @@ class RichText(str):
 RULES = {
     "v22_weekly_buy_gate": ("v22模型判断当前不适合新增买入", "等待本交易对模型恢复放行，并通过其他风控门及重入检查"),
     "fomc_gate": ("宏观事件限制窗口正在生效", "等待已批准限制窗口结束，并确认宏观状态更新正常"),
-    "strategy_loss_breaker": ("本机器人累计亏损达到保护阈值", "完成归属库存退出、冷却及健康检查后，等待其他门放行再重入"),
-    "strategy_drawdown_breaker": ("本机器人权益从峰值回撤达到保护阈值", "完成归属库存退出、冷却及健康检查后，等待其他门放行再重入"),
-    "portfolio_loss_breaker": ("本策略组合亏损达到保护阈值", "组合相关机器人全部完成退出、冷却及恢复检查"),
+    "strategy_loss_breaker": ("本机器人本轮亏损达到保护阈值", "完成归属库存退出、冷却及健康检查后，等待其他门放行再重入"),
+    "strategy_drawdown_breaker": ("本机器人本轮权益从峰值回撤达到保护阈值", "完成归属库存退出、冷却及健康检查后，等待其他门放行再重入"),
+    "portfolio_loss_breaker": ("本策略组合本轮亏损达到保护阈值", "组合相关机器人全部完成退出、冷却及恢复检查"),
     "portfolio_drawdown_breaker": ("本策略组合权益回撤达到保护阈值", "组合相关机器人全部完成退出、冷却及恢复检查"),
     "position_protection": ("持仓触发止损或持仓期限保护", "保护性退出完成、冷却结束且其余门放行后恢复"),
     "inventory_ownership_gate": ("库存归属或账户余额核对尚未通过", "等待新鲜账本与交易所余额核对一致、归属缺口归零"),
@@ -20,6 +20,8 @@ RULES = {
     "controller_application_gate": ("控制器尚未确认应用最新交易权限", "等待控制器同步成功并复核实际权限"),
     "order_execution_gate": ("挂单执行或订单核对尚未完成", "完成撤单及订单核对，确认挂单恢复正常"),
     "recovery_phase_gate": ("机器人正在退出、冷却或等待重入", "完成当前恢复阶段，且所有生效门共同放行"),
+    "cumulative_risk_budget": ("跨重入累计风险预算已触发", "核清历史净值、成交和费用，并完成人工风险预算复核；冷却结束不会自动解除"),
+    "exit_execution_gate": ("保护性退出仍受阻，剩余归属仓位尚未核清", "核清原订单终态、成交和剩余归属库存后继续保护性退出；不得重复出售"),
 }
 
 
@@ -33,6 +35,14 @@ def explanation(gate, robot, reason_cn):
     mechanism = gate.get("mechanism", "")
     cause, condition = RULES.get(mechanism, ("该项风控检查未通过，具体原因尚未提供中文说明", "等待权威风控状态确认该门恢复放行"))
     raw = str(gate.get("reason") or "")
+    if mechanism == "cumulative_risk_budget":
+        if gate.get("state") == "DATA_UNAVAILABLE":
+            return ("累计风险历史锚点或核验证据不可用",
+                    "补齐可信历史和资金划拨证据并完成人工预算复核；不得用当前净值归零替代",
+                    "等待人工预算复核，时间未定")
+        return cause, condition, "等待人工预算复核，无自动解除时间"
+    if mechanism == "exit_execution_gate":
+        return cause, condition, "退出核验尚未完成，无法预计恢复时间"
     translated = reason_cn(raw)
     if translated != raw and translated and raw not in {"unknown", "healthy"}:
         cause = translated
@@ -103,6 +113,9 @@ def render_risk(robots, age, state_cn, reason_cn, *, detail=False, page=0):
                   f"{'✅' if normal else '🔴'} {status}",
                   f"BUY {permission(perms.get('buy_enabled'))}｜SELL {permission(perms.get('sell_enabled'))}",
                   f"阶段：{escape(state_cn(robot.get('phase')))}"]
+        protective = robot.get("protective_exit")
+        if isinstance(protective, dict) and protective.get("required") is True:
+            lines += ["保护性退出：待完成；须先核验原订单、成交和归属库存"]
         gates = [g for g in robot.get("gate_statuses", []) if isinstance(g, dict) and g.get("applicable", True)]
         blocked = [g for g in gates if attention(g)]
         if robot.get("process_running") is False:

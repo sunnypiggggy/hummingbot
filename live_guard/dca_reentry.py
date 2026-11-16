@@ -46,6 +46,16 @@ WAIT_REASONS = {
 }
 
 
+def effective_recovery_scope(state):
+    """Stronger recovery constraints do not replace the economic exit identity."""
+    return state.get("recovery_constraints", {}).get("scope") or state.get("scope", "")
+
+
+def _compatible_portfolio_recovery(peers):
+    return (len({p.get("mechanism") for p in peers}) == 1
+            or any(p.get("recovery_constraints", {}).get("scope") == "portfolio" for p in peers))
+
+
 class DcaReentryMixin:
     def _aborted_reentry_job_accounted(self, bot_name, job):
         """An aborted, terminal and fully journaled old BUY is not a new intent."""
@@ -94,10 +104,10 @@ class DcaReentryMixin:
         """Regroup stale markers only before any leg has an economic intent."""
         names = [spec.bot_name for spec in LIVE_PAIRS.values()]
         peers = [self.state["bots"].get(name, {}).get("recovery", {}) for name in names]
-        if not all(p.get("phase") == REENTRY and p.get("scope") == "portfolio"
+        if not all(p.get("phase") == REENTRY and effective_recovery_scope(p) == "portfolio"
                    for p in peers):
             return None
-        if len({p.get("mechanism") for p in peers}) != 1:
+        if not _compatible_portfolio_recovery(peers):
             return None
         if len({p.get("reentry_batch") for p in peers}) <= 1:
             return None
@@ -137,11 +147,11 @@ class DcaReentryMixin:
         if state.get("reentry_batch"):
             return state["reentry_batch"]
         names = [bot_name]
-        if state.get("scope") == "portfolio":
+        if effective_recovery_scope(state) == "portfolio":
             names = [spec.bot_name for spec in LIVE_PAIRS.values()]
             peers = [self.state["bots"].get(name, {}).get("recovery", {}) for name in names]
-            if any(p.get("scope") != "portfolio" or p.get("phase") != REENTRY
-                   or p.get("mechanism") != state.get("mechanism") for p in peers):
+            if any(effective_recovery_scope(p) != "portfolio" or p.get("phase") != REENTRY
+                   for p in peers) or not _compatible_portfolio_recovery(peers):
                 return None
             # Legacy episodes can have slightly different per-leg trigger times.
             # Never attach a new leg to an already assigned (possibly older) batch.
@@ -171,7 +181,7 @@ class DcaReentryMixin:
                         recovery=state)
 
     def _reentry_permitted(self, state, macro, technical, portfolio_all_gates):
-        cohort = state.get("scope") == "portfolio" or state.get("reentry_cohort")
+        cohort = effective_recovery_scope(state) == "portfolio" or state.get("reentry_cohort")
         if cohort:
             batch = self._reconcile_empty_reentry_cohort()
             if batch:
@@ -499,11 +509,11 @@ class DcaReentryMixin:
         states = {name: normalize_state(self.state["bots"].get(name, {}).get("recovery"))
                   for name in snapshots}
         for name, state in states.items():
-            if state["scope"] != "portfolio" and not state.get("reentry_cohort"):
+            if effective_recovery_scope(state) != "portfolio" and not state.get("reentry_cohort"):
                 candidates.append([name])
         if all(name in states for name in portfolio):
             peers = [states[n] for n in portfolio]
-            if (all(s["scope"] == "portfolio" or s.get("reentry_cohort") for s in peers)
+            if (all(effective_recovery_scope(s) == "portfolio" or s.get("reentry_cohort") for s in peers)
                     and len({s.get("reentry_batch") for s in peers}) == 1
                     and peers[0].get("reentry_batch")):
                 candidates.append(portfolio)
@@ -549,7 +559,7 @@ class DcaReentryMixin:
         if previous.get("reentry") or previous.get("reentry_filled"):
             replacement["reentry"] = deepcopy(previous.get("reentry", {}))
             replacement["reentry_batch"] = previous.get("reentry_batch")
-            replacement["reentry_cohort"] = bool(previous.get("reentry_cohort") or previous.get("scope") == "portfolio")
+            replacement["reentry_cohort"] = bool(previous.get("reentry_cohort") or effective_recovery_scope(previous) == "portfolio")
             replacement["reentry_abort_pending"] = True
             replacement["legacy_reentry_pending"] = bool(previous.get("reentry_filled") and not previous.get("reentry"))
 

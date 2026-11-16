@@ -5,8 +5,11 @@ its original observation points; this module never publishes or trades.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+import hashlib
+import json
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -23,6 +26,23 @@ except ModuleNotFoundError:
 MAX_DATA_AGE_SECONDS = 900
 MAX_GUARD_STATUS_AGE_SECONDS = 90
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def runtime_risk_review_export(runtime, exchange_orders, *, generated_at, bot):
+    """Export original risk evidence; a fresh export never refreshes its source."""
+    runtime = runtime if isinstance(runtime, Mapping) else {}
+    ledgers = runtime.get("ledgers")
+    ledgers = ledgers if isinstance(ledgers, Mapping) else {}
+    grid = {key: deepcopy(runtime.get(key)) for key in (
+        "loaded_source_sha256", "continuous_risk_states", "continuous_risk", "portfolio_recovery",
+        "pair_recovery", "flatten_intents", "exit_fill_receipts", "pending_flatten", "flatten_order_ids",
+    )}
+    grid.update(bot=bot, source_time=runtime.get("updated_at"),
+        runtime_sha256=hashlib.sha256(json.dumps(runtime, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest(),
+        ledgers={pair: {key: deepcopy(row.get(key)) for key in ("halted", "base", "open_order_ids")}
+                 for pair, row in ledgers.items() if isinstance(row, Mapping)},
+        exchange_order_snapshot=deepcopy(exchange_orders) if isinstance(exchange_orders, Mapping) else {})
+    return {"schema": "runtime-risk-review-v1", "generated_at": generated_at, "grid": grid}
 
 
 def dust_usdt_text(dust: Mapping[str, Any]) -> str:
@@ -126,6 +146,90 @@ def breaker_rows(mechanisms: Mapping[str, Any], recovery: Mapping[str, Any]) -> 
             source="risk_recovery",
         ))
     return rows
+
+
+def risk_execution_display(
+    continuous: Mapping[str, Any], pair: str, recovery: Mapping[str, Any], *, now: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read current economic-risk decisions without granting an exit permission.
+
+    Ordinary BUY/SELL and protective liquidation are different contracts. The
+    latter remains subject to live ownership, order and balance verification.
+    Old documents without these optional fields retain their original output.
+    """
+    rows, metadata = [], {}
+    if not isinstance(continuous, Mapping):
+        continuous = {"mode": "invalid"}
+    mode = str(continuous.get("mode") or "off")
+    if mode != "off":
+        pairs = continuous.get("pairs")
+        scoped = [pairs.get(pair) if isinstance(pairs, Mapping) else None, continuous.get("portfolio")]
+        decisions = [row for row in scoped if isinstance(row, Mapping)]
+        enforced = mode != "observe"
+        def available(row):
+            return (isinstance(row, Mapping) and row.get("source_valid") is True
+                    and row.get("status") in {"HEALTHY", "BREACHED"})
+        unavailable = mode not in {"observe", "enforce"} or not all(available(row) for row in scoped)
+        allowed = not enforced or (not unavailable and all(
+            row.get("ordinary_entry_allowed") is True and row.get("latched") is False
+            and row.get("status") == "HEALTHY" for row in decisions))
+        latched = any(row.get("latched") is True for row in decisions)
+        reason = next((str(row.get("reason")) for row in decisions
+                       if row.get("ordinary_entry_allowed") is not True and row.get("reason")),
+                      "累计风险历史锚点或核验证据缺失" if unavailable else "累计风险预算未触发")
+        rows.append(gate_row(
+            "cumulative_risk_budget", state="OBSERVE" if not enforced else (
+                "DATA_UNAVAILABLE" if unavailable else "LATCHED" if latched else "ALLOW" if allowed else "BLOCK"),
+            buy_enabled=allowed, sell_enabled=allowed,
+            health="FAILED" if enforced and unavailable else "HEALTHY",
+            reason=reason, source="continuous_risk_budget",
+        ))
+        metadata["continuous_risk"] = dict(continuous)
+        metadata["protective_exit"] = {
+            "ordinary_permissions_are_separate": True,
+            "required": enforced and any(available(row) and row.get("latched") is True
+                                         and row.get("protective_exit_required") is True for row in decisions),
+            "authorization": "requires_current_owned_inventory_and_native_order_verification",
+        }
+    progress = recovery.get("exit_progress")
+    if (not isinstance(progress, Mapping) and str(recovery.get("phase")) == "EXITING"
+            and recovery.get("ownership_reconciliation_pending") is True):
+        # A pre-upgrade Guard already knows the exit is blocked. Do not invent
+        # a precise progress clock from the trigger, or hide that current fault.
+        rows.append(gate_row(
+            "exit_execution_gate", state="BLOCKED_RECONCILIATION", buy_enabled=False, sell_enabled=False,
+            health="FAILED", reason="保护性退出未完成，原订单、成交或归属库存仍待核验",
+            source="legacy_exit_reconciliation_state",
+        ))
+        metadata["exit_progress"] = {"status": "blocked", "elapsed_seconds": None,
+            "episode_triggered_at": recovery.get("triggered_at"), "manual_action_required": True}
+        metadata["protective_exit"] = {"ordinary_permissions_are_separate": True, "required": True,
+            "authorization": "requires_current_owned_inventory_and_native_order_verification"}
+    if isinstance(progress, Mapping) and str(recovery.get("phase")) == "EXITING":
+        try:
+            bound = Decimal(str(progress.get("episode_triggered_at"))) == Decimal(str(recovery.get("triggered_at")))
+            since = float(progress.get("blocked_since") or progress.get("last_progress_at"))
+            elapsed = max(0.0, now - since)
+            bound = bound and since > 0 and since <= now and Decimal(str(since)).is_finite()
+        except (TypeError, ValueError, InvalidOperation, OverflowError):
+            bound, elapsed = False, 0.0
+        if bound:
+            failed = progress.get("critical") is True or elapsed >= 60
+            stalled = failed or elapsed >= 10
+            rows.append(gate_row(
+                "exit_execution_gate", state="BLOCKED_RECONCILIATION" if stalled else "PENDING",
+                buy_enabled=not stalled, sell_enabled=not stalled,
+                health="FAILED" if failed else "DEGRADED" if stalled else "HEALTHY",
+                reason=str(progress.get("reason") or "正在核验原订单、成交和剩余归属库存"),
+                source="exit_progress_supervisor",
+            ))
+            metadata["exit_progress"] = {**dict(progress), "elapsed_seconds": elapsed}
+            metadata["protective_exit"] = {
+                "ordinary_permissions_are_separate": True,
+                "required": True,
+                "authorization": "requires_current_owned_inventory_and_native_order_verification",
+            }
+    return rows, metadata
 
 
 def build_dca_cards(
@@ -257,6 +361,10 @@ def build_dca_cards(
                 source="dca_controller",
             ),
         ]
+        risk_rows, risk_metadata = risk_execution_display(
+            guard.get("continuous_risk", {}), pair, recovery, now=now.timestamp(),
+        )
+        gates.extend(risk_rows)
         trading_status = evaluate_status(
             process_running=process_running, phase=phase, gates=gates,
             generated_at=now.astimezone(SHANGHAI).isoformat(), strategy="dca",
@@ -270,6 +378,7 @@ def build_dca_cards(
             "mechanism", "phase", "cooldown_until", "healthy_cycles",
             "exit_completed_at", "reentry_block_reason",
         ) if key in recovery}
+        trading_status.update(risk_metadata)
         base_asset = pair.split("-", 1)[0]
         asset_status = inventory_status.get("assets", {}).get(base_asset, {})
         owner_key = f"dca:{bot['bot_name']}"
@@ -352,6 +461,8 @@ def build_dca_cards(
             },
             "trading_status": trading_status,
         }
+        if "cash_balance_quote" in bot.get("profit", {}):
+            item["cash_balance_quote"] = bot["profit"]["cash_balance_quote"]
         output.append(item)
     return output
 
@@ -521,6 +632,10 @@ def build_grid_cards(
                 else "runtime_gate_state_mismatch", source="grid_runtime",
             ),
         ]
+        risk_rows, risk_metadata = risk_execution_display(
+            runtime.get("continuous_risk", {}), pair, recovery, now=observed_at,
+        )
+        gates.extend(risk_rows)
         trading_status = evaluate_status(
             process_running=process_running, phase=phase, gates=gates,
             generated_at=now.astimezone(SHANGHAI).isoformat(), strategy="grid",
@@ -534,6 +649,7 @@ def build_grid_cards(
             "mechanism", "phase", "cooldown_until", "healthy_cycles",
             "exit_completed_at", "reentry_block_reason",
         ) if key in recovery}
+        trading_status.update(risk_metadata)
         item = {
             "strategy": "grid", "bot": bot_name, "pair": pair,
             "quote_asset": "FDUSD", "generated_at_bjt": now.astimezone(SHANGHAI).isoformat(),

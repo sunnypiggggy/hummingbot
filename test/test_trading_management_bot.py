@@ -526,6 +526,15 @@ class TelegramFlowTests(TestCase):
         guard.write_text(json.dumps({"last_success_at": time.time(), "phase": "ACTIVE"}), encoding="utf-8")
         inventory = root / "inventory.json"
         inventory.write_text(json.dumps({"healthy": True, "generated_at": time.time()}), encoding="utf-8")
+        reports_root = root / "reports"
+        runtime_dir = reports_root / "guard_contracts"
+        runtime_dir.mkdir(parents=True)
+        (runtime_dir / "runtime_risk.json").write_text(json.dumps({
+            "schema": "runtime-risk-review-v1", "generated_at": time.time(), "grid": {
+                "bot": "grid", "continuous_risk": {"mode": "off"},
+                "portfolio_recovery": {"phase": "ACTIVE"}, "pair_recovery": {},
+            },
+        }), encoding="utf-8")
         settings = Settings(
             token_file=token,
             admin_user_id=7,
@@ -547,6 +556,7 @@ class TelegramFlowTests(TestCase):
             model_approval_enabled=model_approval_enabled,
             bots={"grid": {"bot_name": "grid", "script": "grid", "conf": "grid"}},
             stocks_paper_trading_enabled=paper_enabled,
+            reports_root=reports_root,
         )
         bot = TradingManagementBot(settings)
         bot.telegram = FakeTelegram()

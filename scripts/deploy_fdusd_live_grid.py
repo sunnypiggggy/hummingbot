@@ -380,6 +380,8 @@ def main() -> int:
                  scripts_dir / "grid_xgboost_risk_gate.py")
     shutil.copy2(Path(__file__).with_name("risk_recovery.py"),
                  scripts_dir / "risk_recovery.py")
+    shutil.copy2(Path(__file__).with_name("continuous_risk_budget.py"),
+                 scripts_dir / "continuous_risk_budget.py")
     config_path = configs_dir / PORTFOLIOS["FDUSD"].config_name
     config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     atomic_json(args.state_dir / "capital_reservations.json", {

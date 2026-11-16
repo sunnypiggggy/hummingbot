@@ -1,0 +1,13 @@
+.report-page{--data-app-layout-intent:authored-report;--data-app-content-width:1200px}
+.stability-report{max-width:none;margin:0;padding:8px 0 48px}
+.stability-report .report-hero{margin-bottom:24px}
+.stability-report .report-hero h1{font-size:30px;line-height:1.35}
+.stability-report .report-hero p{font-size:14px;line-height:1.65;color:var(--muted-text,#64748b)}
+.stability-report .stability-controls{display:flex;flex-wrap:wrap;gap:20px;margin:24px 0 16px}
+.stability-report .stability-chart-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;min-width:0}
+.stability-report .stability-chart-grid>*{min-width:0}
+.stability-report table{font-variant-numeric:tabular-nums}
+.stability-report td,.stability-report th{white-space:nowrap}
+.stability-report details{margin:24px 0}
+@media(max-width:950px){.stability-report .stability-chart-grid{grid-template-columns:1fr}}
+@media(max-width:700px){.stability-report .report-hero h1{font-size:25px}.stability-report{padding-bottom:40px}}

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
 
@@ -195,8 +197,9 @@ class StocksClient(JsonClient):
 
 
 class ContractReader:
-    def __init__(self, grid_path: Path, dca_path: Path, inventory_path: Path):
+    def __init__(self, grid_path: Path, dca_path: Path, inventory_path: Path, runtime_risk_path: Path | None = None):
         self.paths = {"grid": grid_path, "dca": dca_path, "inventory": inventory_path}
+        self.runtime_risk_path = runtime_risk_path
 
     @staticmethod
     def _read(path: Path) -> tuple[dict, Optional[str]]:
@@ -207,7 +210,9 @@ class ContractReader:
             return {}, f"{path.name}: {type(exc).__name__}"
 
     def snapshot(self) -> dict:
-        result: dict[str, Any] = {"generated_at": time.time(), "sources": {}, "errors": []}
+        result: dict[str, Any] = {"generated_at": time.time(), "sources": {}, "errors": [],
+                                  "errors_by_source": {"runtime_risk": []},
+                                  "runtime_risk_required": self.runtime_risk_path is not None}
         for name, path in self.paths.items():
             value, error = self._read(path)
             result["sources"][name] = value
@@ -225,24 +230,145 @@ class ContractReader:
                         raise ValueError("stale")
                 except (TypeError, ValueError, OverflowError):
                     result["errors"].append(f"{name}：时间缺失、过期或异常")
+        if self.runtime_risk_path is not None:
+            value, error = self._read(self.runtime_risk_path)
+            result["sources"]["runtime_risk"] = value
+            if error or not self._valid_runtime_export(value):
+                result["errors_by_source"]["runtime_risk"].append("Grid运行风险导出缺失、过期或异常")
         return result
 
     @staticmethod
+    def errors_for_strategy(snapshot: dict, strategy: str) -> list:
+        """Only this explicitly Grid-only source is exempt for DCA.
+
+        Existing shared errors and unknown source categories stay blocking.
+        Error-message text is never used to decide its scope.
+        """
+        common = snapshot.get("errors", [])
+        scoped = snapshot.get("errors_by_source", {})
+        if not isinstance(common, list) or not isinstance(scoped, dict):
+            return ["风控错误证据结构异常"]
+        result = list(common)
+        for source, errors in scoped.items():
+            if not isinstance(errors, list) or any(not isinstance(error, str) for error in errors):
+                result.append("风控错误来源结构异常")
+            elif not (strategy == "dca" and source == "runtime_risk"):
+                result.extend(errors)
+        return result
+
+    @staticmethod
+    def _valid_runtime_export(value: Any) -> bool:
+        try:
+            grid = value["grid"]
+            continuous = grid["continuous_risk"]
+            stamp = value["generated_at"]
+            try:
+                timestamp = float(stamp)
+            except (TypeError, ValueError):
+                timestamp = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+            return (value.get("schema") == "runtime-risk-review-v1"
+                    and -5 <= time.time() - timestamp <= 180
+                    and isinstance(grid, dict) and bool(grid.get("bot"))
+                    and isinstance(continuous, dict) and continuous.get("mode") in {"off", "observe", "enforce"}
+                    and isinstance(grid.get("portfolio_recovery"), dict)
+                    and isinstance(grid.get("pair_recovery"), dict))
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            return False
+
+    @staticmethod
     def resume_allowed(strategy: str, snapshot: dict) -> tuple[bool, str]:
-        source = snapshot.get("sources", {}).get(strategy, {})
-        if not source:
+        sources = snapshot.get("sources") if isinstance(snapshot, dict) else None
+        source = sources.get(strategy) if isinstance(sources, dict) else None
+        if not isinstance(source, dict) or not source:
             return False, "风控合同不可用"
-        last_success = float(source.get("last_success_at", 0) or 0)
-        if last_success and time.time() - last_success > 180:
+        try:
+            age = time.time() - float(source["last_success_at"])
+            valid_time = -5 <= age <= 180
+        except (KeyError, ValueError, TypeError, OverflowError):
+            valid_time = False
+        if not valid_time or ContractReader.errors_for_strategy(snapshot, strategy):
             return False, "风控合同已过期"
-        text = json.dumps(source, ensure_ascii=False, default=str).lower()
-        for token, reason in (
-            ('"latched"', "存在锁存故障"),
-            ('"fail_closed"', "存在完整性 Fail-Closed"),
-            ('"ownership_deficit"', "库存归属存在缺口"),
-        ):
-            if token in text:
-                return False, reason
+        bots = source.get("bots", {})
+        if not isinstance(bots, dict) or any(not isinstance(row, dict) for row in bots.values()):
+            return False, "风控合同结构异常"
+        current = [source, *bots.values()]
+        runtime = sources.get("runtime_risk", {})
+        grid = runtime.get("grid", {}) if isinstance(runtime, dict) else None
+        if strategy == "grid" and (snapshot.get("runtime_risk_required") or "runtime_risk" in sources):
+            if not ContractReader._valid_runtime_export(runtime):
+                return False, "运行风险证据缺失、过期或异常"
+            try:
+                bot = grid["bot"]
+                latest = bots[bot]["latest"]
+                age = time.time() - float(latest["observed_at"])
+                digest = grid["runtime_sha256"]
+                inventory = sources["inventory"]
+                running = inventory["runtime"]["robots"][bot]["running"]
+                source_stamp = float(grid["source_time"])
+                source_age = time.time() - source_stamp
+                inventory_age = time.time() - float(inventory["generated_at"])
+                if (not -5 <= age <= 90 or not isinstance(digest, str)
+                        or re.fullmatch("[0-9a-f]{64}", digest) is None
+                        or latest["runtime_state_sha256"] != digest or type(running) is not bool
+                        or source_stamp <= 0 or not -5 <= source_age or (running and source_age > 90)
+                        or not -5 <= inventory_age <= 90 or inventory.get("sources_healthy") is not True):
+                    raise ValueError("runtime observation mismatch")
+                expected = {"BTC-FDUSD", "ETH-FDUSD"}
+                if set(grid["ledgers"]) != expected or set(grid["pair_recovery"]) != expected:
+                    raise ValueError("runtime scope mismatch")
+                for pair in expected:
+                    values = (grid["ledgers"][pair]["base"], latest["pairs"][pair]["owned_base"],
+                              inventory["assets"][pair.split("-")[0]]["owners"]["grid:" + bot])
+                    quantities = [Decimal(str(value)) for value in values if not isinstance(value, bool)]
+                    if (len(quantities) != 3 or any(not q.is_finite() or q < 0 for q in quantities)
+                            or len(set(quantities)) != 1):
+                        raise ValueError("runtime owner mismatch")
+            except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError, OverflowError):
+                return False, "运行来源或归属证据不一致"
+        if strategy == "grid" and not isinstance(grid, dict):
+            return False, "运行风险证据异常"
+        if strategy == "grid" and grid:
+            if not isinstance(grid.get("pair_recovery"), dict) or not isinstance(grid.get("portfolio_recovery"), dict):
+                return False, "运行风险证据异常"
+            current += [grid["portfolio_recovery"], *grid["pair_recovery"].values()]
+        for row in current:
+            if not isinstance(row, dict) or not isinstance(row.get("recovery", {}), dict):
+                return False, "风控合同结构异常"
+            phase = str(row.get("recovery", {}).get("phase", row.get("phase", ""))).upper()
+            if row.get("tripped") is True or row.get("latched") is True or phase == "LATCHED":
+                return False, "存在锁存故障"
+            if row.get("fail_closed") is True or phase == "FAIL_CLOSED":
+                return False, "存在完整性 Fail-Closed"
+            if phase in {"EXITING", "COOLDOWN", "REENTRY"}:
+                return False, "退出或恢复阶段尚未完成"
+        continuous = grid.get("continuous_risk", {}) if strategy == "grid" and grid else source.get("continuous_risk", {})
+        if not isinstance(continuous, dict) or (continuous and continuous.get("mode") not in {"off", "observe", "enforce"}):
+            return False, "累计风险预算证据异常"
+        if continuous.get("mode") == "enforce":
+            currency = "FDUSD" if strategy == "grid" else "USDT"
+            pairs = continuous.get("pairs")
+            if not isinstance(pairs, dict) or set(pairs) != {"BTC-" + currency, "ETH-" + currency}:
+                return False, "累计风险预算证据不完整"
+            decisions = [continuous.get("portfolio"), *pairs.values()]
+            if any(not isinstance(row, dict) or row.get("source_valid") is not True
+                   or row.get("status") != "HEALTHY" or row.get("latched") is not False
+                   or row.get("ordinary_entry_allowed") is not True for row in decisions):
+                return False, "累计风险预算需要人工复核"
+        inventory = sources.get("inventory", {})
+        assets = inventory.get("assets", {}) if isinstance(inventory, dict) else None
+        if not isinstance(assets, dict):
+            return False, "库存归属证据异常"
+        for row in [source, *assets.values()]:
+            if not isinstance(row, dict) or "ownership_deficit" not in row:
+                continue
+            try:
+                deficit = Decimal(str(row["ownership_deficit"]))
+                if not deficit.is_finite() or deficit < 0:
+                    raise ValueError("invalid deficit")
+                if deficit > 0:
+                    return False, "库存归属存在缺口"
+            except (ValueError, ArithmeticError):
+                return False, "库存归属证据异常"
         return True, "当前合同未发现恢复阻塞"
 
 

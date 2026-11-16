@@ -83,3 +83,20 @@ def test_actual_sampling_time_still_rejects_expired_balance(reporting, monkeypat
         assert instance.simple_audit.db.execute("SELECT count(*) FROM hours").fetchone()[0] == 0
     finally:
         instance.simple_audit.db.close()
+
+
+def test_report_rejects_independent_runtime_risk_without_guard_capture(reporting):
+    instance, now = reporting
+    old_source = now.timestamp() - 86400
+    runtime = {"updated_at": old_source, "continuous_risk_states": {"portfolio": None},
+               "portfolio_recovery": {"phase": "LATCHED"}, "ledgers": {}}
+    exchange = {"schema": "grid-exchange-orders-v1", "generated_at": now.timestamp() - 400, "pairs": {}}
+    instance._grid_runtime_risk_source = (runtime, exchange)
+    instance.cycle({}, now=now)
+    path = instance.output / "guard_contracts/runtime_risk.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["schema"] == "runtime-risk-review-v1"
+    assert saved["generated_at"] == now.isoformat()
+    assert saved["unavailable"] is True
+    assert saved["grid"] == {}
+    assert not path.with_suffix(".json.tmp").exists()

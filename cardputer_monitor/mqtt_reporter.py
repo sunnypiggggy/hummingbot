@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from .collector import ROBOTS, SOURCE_ID, SnapshotCollector
-from .history import HistoryCollector, MAX_POINTS, PublicKlinePrices, STEP_SECONDS, WINDOW_SECONDS
+from .history import (EQUITY_METRIC, EQUITY_SOURCE_FIELD, EQUITY_WINDOW_SECONDS,
+                      EquityHistoryCollector, HistoryCollector, MAX_POINTS,
+                      PublicKlinePrices, STEP_SECONDS, WINDOW_SECONDS, empty_equity_history)
 
 
 SNAPSHOT_TOPIC = "cardputer/v1/trading/hummingbot-main/snapshot"
@@ -26,6 +28,11 @@ MAX_PAYLOAD_BYTES = 65536
 HISTORY_FIELDS = (
     "start_at", "end_at", "profit_observed_at", "price_observed_at",
     "window_complete", "profit_points", "price_points", "data_state",
+)
+EQUITY_HISTORY_FIELDS = (
+    "schema_version", "robot_id", "pair", "quote_asset", "metric", "source_field",
+    "window_seconds", "start_at", "end_at", "equity_observed_at", "equity_data_state",
+    "data_state", "window_complete", "equity_points",
 )
 
 
@@ -142,6 +149,67 @@ class _IsolatedHistory:
             return _empty_histories(now)
 
 
+class _IsolatedEquityHistory:
+    def __init__(self, history: EquityHistoryCollector, report_error: Callable[[str], None]):
+        self.history, self.report_error = history, report_error
+
+    def collect(self, *, now: float, anchors: dict | None = None) -> dict:
+        if now <= EQUITY_WINDOW_SECONDS:
+            # Legacy/offline clocks may predate a complete Unix week. The
+            # optional contract cannot describe a positive seven-day range.
+            return {}
+        try:
+            return self.history.collect(now=now, anchors=anchors)
+        except Exception:
+            self.report_error("equity_history_unavailable")
+            return {f"{strategy}:{pair}": empty_equity_history(strategy, pair, now)
+                    for strategy, pair, _, _ in ROBOTS}
+
+
+def _encode_equity_history(history: dict, strategy: str, pair: str, collected: float) -> dict:
+    """Strict, bounded optional sub-contract; unknown internal fields stay private."""
+    if not isinstance(history, dict) or not all(key in history for key in EQUITY_HISTORY_FIELDS):
+        raise ValueError("equity_history_invalid")
+    numeric = lambda value: type(value) in (int, float) and math.isfinite(value)
+    start, end, observed = history["start_at"], history["end_at"], history["equity_observed_at"]
+    if (type(history["schema_version"]) is not int or history["schema_version"] != 1
+            or history["robot_id"] != f"{strategy}:{pair}" or history["pair"] != pair
+            or history["quote_asset"] != pair.split("-")[-1]
+            or history["metric"] != EQUITY_METRIC or history["source_field"] != EQUITY_SOURCE_FIELD
+            or type(history["window_seconds"]) is not int or history["window_seconds"] != EQUITY_WINDOW_SECONDS
+            or not numeric(start) or not numeric(end) or start <= 0 or end - start != EQUITY_WINDOW_SECONDS
+            or end > collected + 30 or end < collected - 300
+            or observed is not None and (not numeric(observed) or not start <= observed <= end)
+            or type(history["equity_data_state"]) is not str
+            or history["equity_data_state"] not in {"FRESH", "STALE", "UNAVAILABLE"}
+            or history["data_state"] != history["equity_data_state"]
+            or type(history["window_complete"]) is not bool):
+        raise ValueError("equity_history_invalid")
+    points = history["equity_points"]
+    if not isinstance(points, list) or len(points) > MAX_POINTS:
+        raise ValueError("equity_history_invalid")
+    public = []
+    prior = start - 1
+    for point in points:
+        if (not isinstance(point, dict) or not numeric(point.get("ts")) or not start <= point["ts"] <= end
+                or point["ts"] <= prior or "value" not in point
+                or point["value"] is not None and not numeric(point["value"])):
+            raise ValueError("equity_history_invalid")
+        prior = point["ts"]
+        public.append({"ts": point["ts"], "value": point["value"]})
+    if history["equity_data_state"] == "FRESH" and (observed is None or collected - observed > 300):
+        raise ValueError("equity_history_invalid")
+    values = [point["ts"] for point in public if point["value"] is not None]
+    if observed != (values[-1] if values else None):
+        raise ValueError("equity_history_invalid")
+    if history["window_complete"] and (len(public) < 2 or any(point["value"] is None for point in public)
+            or public[0]["ts"] - start > 300 or end - public[-1]["ts"] > 300):
+        raise ValueError("equity_history_invalid")
+    result = {key: history[key] for key in EQUITY_HISTORY_FIELDS}
+    result["equity_points"] = public
+    return result
+
+
 def encode_snapshot(snapshot: dict) -> bytes:
     """Whitelist the existing device contract; cloud owns observed pause history."""
     if (not isinstance(snapshot, dict) or type(snapshot.get("schema_version")) is not int
@@ -172,8 +240,29 @@ def encode_snapshot(snapshot: dict) -> bytes:
                     raise ValueError("history_invalid")
             row["history"] = {key: history[key] for key in HISTORY_FIELDS}
             row["history"].update(status_coverage_start_at=None, status_coverage_end_at=None, pauses=[])
+        if "equity_history" in source:
+            try:
+                row["equity_history"] = _encode_equity_history(source["equity_history"], strategy, pair, collected)
+            except (ValueError, TypeError):
+                # A new optional graph must never suppress the pre-existing
+                # authoritative status, current funds or 12h history frame.
+                if collected > EQUITY_WINDOW_SECONDS:
+                    row["equity_history"] = empty_equity_history(strategy, pair, collected)
+                else:
+                    row.pop("equity_history", None)
         result["robots"].append(row)
     payload = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > MAX_PAYLOAD_BYTES and any("equity_history" in row for row in result["robots"]):
+        # The additive graph is expendable. Never make existing status/current
+        # funds/12h history unavailable solely because the new series is large.
+        for row, (strategy, pair, *_rest) in zip(result["robots"], ROBOTS):
+            if "equity_history" in row:
+                row["equity_history"] = empty_equity_history(strategy, pair, collected)
+        payload = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        if len(payload) > MAX_PAYLOAD_BYTES:
+            for row in result["robots"]:
+                row.pop("equity_history", None)
+            payload = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise ValueError("snapshot_oversize")
     return payload
@@ -346,7 +435,8 @@ class MqttReportPublisher:
             else:
                 prices = PublicKlinePrices(timeout=self.config.price_timeout) if self.config.price_provider == "binance-public" else None
                 history = _IsolatedHistory(HistoryCollector(self.reports_dir / "telegram_outbox.sqlite", prices=prices), self._error)
-                collector = SnapshotCollector(self.reports_dir, history=history)
+                equities = _IsolatedEquityHistory(EquityHistoryCollector(self.reports_dir / "telegram_outbox.sqlite"), self._error)
+                collector = SnapshotCollector(self.reports_dir, history=history, equity_history=equities)
             while not self._stop.is_set():
                 with self._condition:
                     requested = self._requested

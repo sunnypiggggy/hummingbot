@@ -15,6 +15,9 @@ STEP_SECONDS = 600
 MAX_POINTS = 73
 PRICE_URL = "https://data-api.binance.vision/api/v3/klines"
 MAX_PRICE_BYTES = 128 * 1024
+EQUITY_WINDOW_SECONDS = 7 * 86400
+EQUITY_METRIC = "strategy_owned_equity_mtm"
+EQUITY_SOURCE_FIELD = "profit_snapshot.equity"
 
 
 class PublicKlinePrices:
@@ -183,3 +186,147 @@ class HistoryCollector:
                 "data_state": state,
             }
         return result
+
+
+def empty_equity_history(strategy: str, pair: str, now: float) -> dict:
+    """Explicitly unavailable optional series; never fabricate an account value."""
+    return {
+        "schema_version": 1, "robot_id": f"{strategy}:{pair}", "pair": pair,
+        "quote_asset": pair.split("-")[-1], "metric": EQUITY_METRIC,
+        "source_field": EQUITY_SOURCE_FIELD, "window_seconds": EQUITY_WINDOW_SECONDS,
+        "start_at": now - EQUITY_WINDOW_SECONDS, "end_at": now,
+        "equity_observed_at": None, "equity_data_state": "UNAVAILABLE",
+        "data_state": "UNAVAILABLE", "window_complete": False, "equity_points": [],
+    }
+
+
+def bounded_equity_points(points: list[dict], maximum: int = MAX_POINTS) -> tuple[list[dict], bool]:
+    """Select original observations, preserving breaks and extrema when possible.
+
+    A null run is a discontinuity, not an interpolation target. If its mandatory
+    anchors alone exceed capacity, return a trustworthy suffix and mark partial
+    rather than joining across omitted outages. No selected amount is changed.
+    """
+    if maximum < 4:
+        raise ValueError("equity point capacity must be at least four")
+    compact = []
+    for point in points:
+        if point["value"] is None and compact and compact[-1]["value"] is None:
+            continue
+        compact.append(dict(point))
+    if points and points[-1]["value"] is None and compact[-1]["ts"] != points[-1]["ts"]:
+        compact.append(dict(points[-1]))
+    if len(compact) <= maximum:
+        return compact, False
+    anchors = {0, len(compact) - 1}
+    valid = [i for i, point in enumerate(compact) if point["value"] is not None]
+    if valid:
+        anchors.add(min(valid, key=lambda i: (compact[i]["value"], i)))
+        anchors.add(max(valid, key=lambda i: (compact[i]["value"], -i)))
+    for i, point in enumerate(compact):
+        if point["value"] is None:
+            anchors.add(i)
+            if i:
+                anchors.add(i - 1)
+            if i + 1 < len(compact):
+                anchors.add(i + 1)
+    if len(anchors) > maximum:
+        return compact[-maximum:], True
+    remaining = maximum - len(anchors)
+    buckets = remaining // 2
+    if buckets:
+        start, span = compact[0]["ts"], compact[-1]["ts"] - compact[0]["ts"]
+        grouped = [[] for _ in range(buckets)]
+        for i in valid:
+            bucket = min(buckets - 1, int((compact[i]["ts"] - start) * buckets / span)) if span else 0
+            grouped[bucket].append(i)
+        for bucket in grouped:
+            if bucket:
+                anchors.add(min(bucket, key=lambda i: (compact[i]["value"], i)))
+                anchors.add(max(bucket, key=lambda i: (compact[i]["value"], -i)))
+    # Duplicate extrema can leave room. Fill it deterministically in time order
+    # with spread observations; this is selection only, never new regular ticks.
+    unused = [i for i in range(len(compact)) if i not in anchors]
+    spare = maximum - len(anchors)
+    if spare and unused:
+        for position in range(min(spare, len(unused))):
+            anchors.add(unused[min(len(unused) - 1, position * len(unused) // spare)])
+    return [compact[i] for i in sorted(anchors)], False
+
+
+class EquityHistoryCollector:
+    """The Telegram seven-day equity column, read in one SQLite RO snapshot.
+
+    Finite points retain their original database timestamp and exact equity.
+    A null at previous_source+300s explicitly marks an expired observation;
+    it is not an account measurement, zero value or estimated balance.
+    """
+
+    def __init__(self, profit_db_path: Path):
+        self.profit_db_path = Path(profit_db_path)
+
+    def collect(self, *, now: float, anchors: dict | None = None) -> dict[str, dict]:
+        collected = number(now)
+        if collected is None or collected <= EQUITY_WINDOW_SECONDS:
+            raise ValueError("equity history collection time is invalid")
+        result = {f"{strategy}:{pair}": empty_equity_history(strategy, pair, collected)
+                  for strategy, pair, _, _ in ROBOTS}
+        connection = None
+        try:
+            uri = self.profit_db_path.resolve().as_uri() + "?mode=ro"
+            connection = sqlite3.connect(uri, uri=True, timeout=3)
+            connection.execute("BEGIN")
+            for strategy, pair, _, _ in ROBOTS:
+                identity = f"{strategy}:{pair}"
+                # Same source/range/order as TelegramOutbox.profit_history(days=7).
+                # A supplied current-reader anchor bounds this frame only: rows
+                # appended concurrently are delivered by the next MQTT sample.
+                rows = connection.execute(
+                    "SELECT observed_at,equity FROM profit_snapshot "
+                    "WHERE strategy=? AND pair=? AND observed_at>=? ORDER BY observed_at",
+                    (strategy, pair, collected - EQUITY_WINDOW_SECONDS),
+                ).fetchall()
+                anchor = (anchors or {}).get(identity)
+                if anchor is not None:
+                    upper, expected = number(anchor.get("observed_at")), number(anchor.get("equity"))
+                    if upper is None or expected is None:
+                        continue
+                    rows = [row for row in rows if number(row[0]) is not None and number(row[0]) <= upper]
+                    if not rows or number(rows[-1][0]) != upper or number(rows[-1][1]) != expected:
+                        continue
+                if not rows:
+                    continue
+                points = []
+                bad_time = False
+                for raw_time, raw_value in rows:
+                    observed, value = number(raw_time), number(raw_value)
+                    if observed is None or observed > collected or observed <= 0 or (points and observed <= points[-1]["ts"]):
+                        bad_time = True
+                        break
+                    if points and points[-1]["value"] is not None and observed - points[-1]["ts"] > MAX_AGE_SECONDS:
+                        points.append({"ts": points[-1]["ts"] + MAX_AGE_SECONDS, "value": None})
+                    points.append({"ts": observed, "value": value})
+                if bad_time:
+                    continue
+                actual = [point for point in points if point["value"] is not None]
+                observed = actual[-1]["ts"] if actual else None
+                state = data_state(observed, collected)
+                # A newer null row is a failed valuation, not proof that its
+                # previous valid balance remains current.
+                if not actual or points[-1]["value"] is None:
+                    state = "UNAVAILABLE"
+                if points[-1]["value"] is not None and collected - points[-1]["ts"] > MAX_AGE_SECONDS:
+                    points.append({"ts": points[-1]["ts"] + MAX_AGE_SECONDS, "value": None})
+                selected, suffix = bounded_equity_points(points)
+                complete = bool(not suffix and len(actual) >= 2
+                                and actual[0]["ts"] - (collected - EQUITY_WINDOW_SECONDS) <= MAX_AGE_SECONDS
+                                and collected - actual[-1]["ts"] <= MAX_AGE_SECONDS
+                                and all(point["value"] is not None for point in points))
+                result[identity].update(equity_observed_at=observed, equity_data_state=state,
+                                        data_state=state, window_complete=complete, equity_points=selected)
+            return result
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+            return result
+        finally:
+            if connection is not None:
+                connection.close()

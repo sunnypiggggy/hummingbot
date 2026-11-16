@@ -22,6 +22,8 @@ GATE_LABELS = {
     "controller_application_gate": "控制器落地",
 }
 GATE_LABELS["strategy_mode_gate"] = "DCA只做多模式"
+GATE_LABELS["cumulative_risk_budget"] = "累计风险预算"
+GATE_LABELS["exit_execution_gate"] = "保护性退出进度"
 GATE_ORDER = tuple(GATE_LABELS)
 
 

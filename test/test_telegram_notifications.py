@@ -553,8 +553,8 @@ def test_profit_report_is_sent_as_telegram_markdown():
     assert text.startswith(MARKDOWN_MESSAGE_PREFIX)
     assert "*GRID · BTC-FDUSD*" in text
     assert "- 累计：`+7.6650 FDUSD`" in text
-    assert "Guard只读连接自动恢复（4h）：`2 次`，交易权限未受影响" in text
-    assert "成交同步延迟（4h）：`0 次`" in text
+    assert "Guard只读连接自动恢复" not in text
+    assert "成交同步延迟" not in text
     with tempfile.TemporaryDirectory() as directory:
         token = Path(directory) / "token"
         token.write_text("notify-token", encoding="utf-8")
@@ -609,7 +609,7 @@ def test_beijing_slot_only_sends_current_period_once():
         outbox.close()
 
 
-def test_mobile_card_is_one_robot_1440_by_3200_png_with_gate_table():
+def test_mobile_card_is_one_robot_native_1600_png():
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "grid_btc.png"
         render_mobile_profit_card({
@@ -640,7 +640,7 @@ def test_mobile_card_is_one_robot_1440_by_3200_png_with_gate_table():
             "equity_series": [200, 203, 208], "drawdown_series": [0, 1, 0.95],
         }, output)
         with Image.open(output) as image:
-            assert image.size == (1440, 3200)
+            assert image.width == 1600 and image.height >= 2000
             assert image.format == "PNG"
 
 
@@ -675,7 +675,7 @@ def test_mobile_card_inventory_values_accept_quote_assets_zero_and_bad_values(tm
         output = tmp_path / f"card-{index}.png"
         render_mobile_profit_card(report, output)
         with Image.open(output) as image:
-            assert image.size == (1440, 3200)
+            assert image.width == 1600 and image.height >= 2000
 
 
 def test_profit_png_failure_does_not_block_event_ingest_or_mark_slot(tmp_path):

@@ -181,12 +181,13 @@ def index_rows(rows: Any) -> dict[tuple[str, str], dict]:
 
 
 class SnapshotCollector:
-    def __init__(self, reports_dir: Path, *, reader: OperationsReportReader | None = None, history=None):
+    def __init__(self, reports_dir: Path, *, reader: OperationsReportReader | None = None, history=None, equity_history=None):
         self.status_path = Path(reports_dir) / "trading_status.json"
         self.reader = reader or OperationsReportReader(
             self.status_path, Path(reports_dir) / "telegram_outbox.sqlite", MAX_AGE_SECONDS,
         )
         self.history = history
+        self.equity_history = equity_history
 
     def _statuses(self, now: float) -> tuple[dict, float | None, str]:
         # A bounded re-read protects schema validation if atomic replacement
@@ -306,4 +307,13 @@ class SnapshotCollector:
             histories = self.history.collect(now=collected)
             for row in robots:
                 row["history"] = histories[row["id"]]
+        if self.equity_history is not None:
+            # Keep the canonical reader's current funds and the last equity
+            # point on the same DB observation if the report writes mid-frame.
+            anchors = {row["id"]: {"observed_at": row["profit_observed_at"], "equity": row["equity"]}
+                       for row in robots if row["equity"] is not None and row["profit_observed_at"] is not None}
+            equities = self.equity_history.collect(now=collected, anchors=anchors)
+            for row in robots:
+                if row["id"] in equities:
+                    row["equity_history"] = equities[row["id"]]
         return {"schema_version": 1, "source_id": SOURCE_ID, "sample_id": str(uuid.uuid4()), "collected_at": collected, "robots": robots}

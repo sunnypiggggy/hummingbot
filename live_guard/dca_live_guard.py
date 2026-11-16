@@ -28,6 +28,7 @@ from dca_live_common import (
     LIVE_PAIRS,
     SINGLE_BOT_LOSS_LIMIT,
     STRATEGY_BUDGET_QUOTE,
+    adjustment_timestamp_seconds,
     side_budget,
     trade_pnl_from_rows,
 )
@@ -37,9 +38,11 @@ try:
 except ModuleNotFoundError:
     from live_guard.grid_fill_reconciliation import flatten_candidates, read_grid_accounting_view
 try:
-    from dca_reentry import DcaReentryMixin
+    from dca_reentry import DcaReentryMixin, effective_recovery_scope
+    from continuous_risk_control import ContinuousRiskControlMixin
 except ModuleNotFoundError:
-    from live_guard.dca_reentry import DcaReentryMixin
+    from live_guard.dca_reentry import DcaReentryMixin, effective_recovery_scope
+    from live_guard.continuous_risk_control import ContinuousRiskControlMixin
 from ethbtc_forced_exit_contract import (
     SCHEMA as V22_CONTRACT_SCHEMA,
     load_runtime_contract as load_runtime_v22_contract,
@@ -70,7 +73,7 @@ from risk_recovery import (
     POSITION_COOLDOWN_SECONDS, PORTFOLIO_COOLDOWN_SECONDS,
     REQUIRED_HEALTHY_CYCLES, STRATEGY_COOLDOWN_SECONDS,
     advance_integrity_failure, advance_recovery, active_state,
-    classify_integrity_failure,
+    classify_integrity_failure, cooldown_for_scope,
     mark_exit_complete, normalize_state, trigger_state,
 )
 try:
@@ -190,7 +193,7 @@ class ApiClient:
         )
 
 
-class Guard(DcaReentryMixin):
+class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
     def __init__(self):
         self.bots_path = Path(os.getenv("BOTS_PATH", "/workspace/bots"))
         self.state_dir = Path(os.getenv("DCA_LIVE_STATE_PATH", "/workspace/state"))
@@ -282,6 +285,10 @@ class Guard(DcaReentryMixin):
             "DCA_PORTFOLIO_DRAWDOWN_LIMIT_PCT", "0.08"
         ))
         self.auto_reentry_enabled = _env_enabled("DCA_RISK_AUTO_REENTRY_ENABLED", False)
+        self.continuous_risk_mode = os.getenv("DCA_CONTINUOUS_RISK_MODE", "off")
+        self._continuous_mode()  # Validate configuration before any economic action.
+        self.continuous_risk_bootstrap_path = os.getenv("DCA_CONTINUOUS_RISK_BOOTSTRAP_FILE", "")
+        self.continuous_risk_bootstrap_sha256 = os.getenv("DCA_CONTINUOUS_RISK_BOOTSTRAP_SHA256", "")
         # Quote capital is advisory for ordinary DCA trading.  It is observed
         # and reported, but it must never participate in the aggregate
         # BUY/SELL permission decision: open BUY orders legitimately move
@@ -1217,6 +1224,9 @@ class Guard(DcaReentryMixin):
             "recoverable_residual_inventory_detected": (["EXITING"], "warning"),
             "recoverable_exit_complete": (["EXIT_COMPLETE"], "info"),
             "recoverable_exit_critical_delay": ("EXIT_DELAY", "critical"),
+            "recoverable_exit_progress_stalled": ("EXIT_DELAY", "warning"),
+            "recoverable_exit_manual_intervention": ("ACTION_FAILED", "critical"),
+            "recoverable_risk_constraint_escalated": ("EXIT_DELAY", "warning"),
             "recoverable_reentry_ready": ("REENTRY", "info"),
             "recoverable_reentry_complete": ("RECOVERED", "info"),
             "recoverable_reentry_leg_filled": ("REENTRY", "info"),
@@ -1249,7 +1259,7 @@ class Guard(DcaReentryMixin):
         correlation = str(recovery.get("triggered_at") or details.get("reason") or audit_event)
         for transition in transitions:
             phase_to = final_phase if transition == "EXIT_COMPLETE" and final_phase else transition
-            manual_action = transition == "LATCHED" or (
+            manual_action = audit_event == "recoverable_exit_manual_intervention" or transition == "LATCHED" or (
                 transition == "REENTRY" and not bool(getattr(self, "auto_reentry_enabled", False))
             )
             event = build_event(
@@ -1274,6 +1284,8 @@ class Guard(DcaReentryMixin):
                     "tradable_amount": details.get("tradable_amount"),
                     "notional": details.get("notional"),
                     "flatten": details.get("flatten"),
+                    "exit_progress": recovery.get("exit_progress"),
+                    "recovery_constraints": recovery.get("recovery_constraints"),
                 },
             )
             append_event(path, event)
@@ -1887,6 +1899,8 @@ class Guard(DcaReentryMixin):
             raise RuntimeError(f"controller config is unavailable for {bot_name}")
         actual_buy = bool(profile.get("macro_buy_enabled", True))
         actual_sell = bool(profile.get("macro_sell_enabled", True))
+        entry_enabled = reasons.get("continuous_entry_enabled", True) is True
+        actual_entry = profile.get("continuous_entry_enabled", True) is True
         long_only_enabled = bool(profile.get("long_only_enabled", False))
         sell_stop_event = dict(reasons.get("sell_stop_event") or {})
         desired_stop_at = float(sell_stop_event.get("timestamp") or 0)
@@ -1897,6 +1911,7 @@ class Guard(DcaReentryMixin):
             actual_buy == buy_enabled and actual_sell == sell_enabled
             and actual_stop_at == desired_stop_at
             and actual_stop_id == desired_stop_id
+            and actual_entry == entry_enabled
         ):
             return {
                 "status": "unchanged",
@@ -1904,6 +1919,8 @@ class Guard(DcaReentryMixin):
                 "macro_sell_enabled": actual_sell,
                 "long_only_enabled": long_only_enabled,
                 "macro_decision_id": str(profile.get("macro_decision_id", "")),
+                "continuous_entry_enabled": actual_entry,
+                "continuous_entry_applied": self._continuous_controller_ack(bot_name, controller_name, profile, actual_entry),
             }
         digest = hashlib.sha256(json.dumps(
             {"buy": buy_enabled, "sell": sell_enabled, "reasons": reasons},
@@ -1911,6 +1928,8 @@ class Guard(DcaReentryMixin):
         ).encode()).hexdigest()[:16]
         profile["macro_buy_enabled"] = buy_enabled
         profile["macro_sell_enabled"] = sell_enabled
+        if "continuous_entry_enabled" in profile or not entry_enabled or self._continuous_mode() == "enforce":
+            profile["continuous_entry_enabled"] = entry_enabled
         profile["sell_stop_event_at"] = desired_stop_at
         profile["sell_stop_event_id"] = desired_stop_id
         profile["macro_decision_id"] = f"risk-aggregate:{digest}"
@@ -1922,7 +1941,24 @@ class Guard(DcaReentryMixin):
             "long_only_enabled": bool(profile.get("long_only_enabled", False)),
             "macro_decision_id": profile["macro_decision_id"],
             "response": response,
+            "continuous_entry_enabled": entry_enabled,
+            "continuous_entry_applied": self._continuous_controller_ack(bot_name, controller_name, profile, entry_enabled),
         }
+
+    def _continuous_controller_ack(self, bot_name: str, controller_name: str, profile: dict, desired: bool) -> bool:
+        if self._continuous_mode() != "enforce":
+            return True
+        try:
+            payload = self._cycle_api_status
+            row = payload["data"][bot_name]["performance"][controller_name]["custom_info"]
+            age = time.time() - float(row["continuous_gate_observed_at"])
+            return (row.get("continuous_entry_enabled") is desired
+                    and row.get("macro_decision_id") == str(profile.get("macro_decision_id", ""))
+                    and row.get("macro_buy_enabled") is bool(profile.get("macro_buy_enabled", True))
+                    and row.get("macro_sell_enabled") is bool(profile.get("macro_sell_enabled", True))
+                    and -5 <= age <= 60)
+        except (AttributeError, TypeError, KeyError, ValueError, OverflowError):
+            return False
 
     def _quote_budget_status(
         self, required_quote: Decimal, *, now: Optional[float] = None,
@@ -2102,11 +2138,13 @@ class Guard(DcaReentryMixin):
             technical = v21["pairs"][pair]
             recovery = normalize_state(bot_state.get("recovery"))
             recoverable_blocked = recovery["phase"] != ACTIVE
-            buy_enabled = bool(
+            risk_buy_enabled = bool(
                 macro["buy_enabled"] and technical["buy_enabled"]
                 and not recoverable_blocked
             )
-            sell_enabled = bool(macro["sell_enabled"] and not recoverable_blocked)
+            risk_sell_enabled = bool(macro["sell_enabled"] and not recoverable_blocked)
+            entry_enabled = self._continuous_gate_allowed(pair)
+            buy_enabled, sell_enabled = risk_buy_enabled and entry_enabled, risk_sell_enabled and entry_enabled
             reasons = {
                 "fomc": macro["reason"],
                 "v22": technical["reason"],
@@ -2121,6 +2159,8 @@ class Guard(DcaReentryMixin):
                     bot_state.get("sell_stop_recovery_event") or {}
                 ),
             }
+            if self._continuous_mode() == "enforce":
+                reasons["continuous_entry_enabled"] = entry_enabled
             aggregate["bots"][bot_name] = {
                 "pair": pair, "buy_enabled": buy_enabled,
                 "sell_enabled": sell_enabled, "reasons": reasons,
@@ -2130,6 +2170,7 @@ class Guard(DcaReentryMixin):
                 "v22_event_id": technical.get("event_id"),
                 "capital_buy_ready": bool(capital["buy_ready"]),
                 "capital_gate_enforced": False,
+                "continuous_entry_enabled": entry_enabled,
             }
             previous_bot = previous_bots.get(bot_name, {})
             macro_changed = (
@@ -2145,8 +2186,8 @@ class Guard(DcaReentryMixin):
             if risk_actions_enabled:
                 try:
                     controller_result = self._set_effective_gates(
-                        bot_name, snapshot, buy_enabled=buy_enabled,
-                        sell_enabled=sell_enabled, reasons=reasons,
+                        bot_name, snapshot, buy_enabled=risk_buy_enabled,
+                        sell_enabled=risk_sell_enabled, reasons=reasons,
                     )
                     if controller_result["status"] != "unchanged":
                         self._audit("aggregate_gate_update", bot=bot_name,
@@ -2161,7 +2202,8 @@ class Guard(DcaReentryMixin):
             controller_applied = bool(
                 risk_actions_enabled and not controller_error
                 and isinstance(actual_buy, bool) and isinstance(actual_sell, bool)
-                and actual_buy == buy_enabled and actual_sell == sell_enabled
+                and actual_buy == risk_buy_enabled and actual_sell == risk_sell_enabled
+                and (self._continuous_mode() != "enforce" or controller_result.get("continuous_entry_applied") is True)
             )
             aggregate["bots"][bot_name].update({
                 "controller_update_status": controller_result.get("status", "unknown"),
@@ -2170,6 +2212,7 @@ class Guard(DcaReentryMixin):
                 "long_only_enabled": bool(controller_result.get("long_only_enabled", False)),
                 "controller_applied": controller_applied,
                 "controller_update_error": controller_error,
+                "continuous_controller_applied": controller_result.get("continuous_entry_applied"),
             })
             common_transition_details = {
                 "effective_buy_enabled": buy_enabled,
@@ -2318,6 +2361,147 @@ class Guard(DcaReentryMixin):
         finally:
             connection.close()
 
+    def _historical_exit_accounting(self, bot_name: str, pair: str, order: dict, epoch: Decimal) -> dict:
+        """Prove an old SELL is already in this robot's existing accounting.
+
+        This never imports fills or adjusts balances. A receipt in ``events``
+        records the proof, not another consumption of the financial facts.
+        """
+        metrics = self._emergency_fill_metrics(pair, "SELL", order)
+        facts = {str(row["trade_id"]): row for row in self.inventory_ledger.economic_fills(f"dca:{bot_name}")
+                 if row["pair"] == pair and str(row["order_id"]) == str(order["orderId"]) and row["side"] == "SELL"}
+        if set(facts) == {str(fill.get("tradeId", fill.get("id", ""))) for fill in order["fills"]} and all(
+            (row := facts.get(str(fill.get("tradeId", fill.get("id", ""))))) is not None
+            and all(Decimal(str(row[key])) == Decimal(str(fill[other]))
+                    for key, other in (("quantity", "qty"), ("price", "price"), ("commission", "commission")))
+            and row["commission_asset"] == fill["commissionAsset"]
+            for fill in order["fills"]
+        ):
+            return {"source": "economic_fills", "sha256": canonical_sha256(facts)}
+        adjustments = [row for row in self.state["bots"][bot_name].get("emergency_adjustments", [])
+                       if row.get("pair") == pair and row.get("side") == "SELL"
+                       and str(row.get("order_id")) == str(order["orderId"])]
+        if adjustments:
+            if len(adjustments) != 1:
+                raise ValueError("duplicate_existing_adjustment")
+            row = adjustments[0]
+            expected = {"executed_qty": order["executedQty"],
+                        "cummulative_quote_qty": order["cummulativeQuoteQty"],
+                        **{key: metrics[key] for key in ("base_delta", "quote_cashflow", "fee_quote")}}
+            if (str(row.get("client_order_id")) != str(order["clientOrderId"])
+                    or not 0 < adjustment_timestamp_seconds(row.get("recorded_at")) < epoch
+                    or any(Decimal(str(row.get(key, "NaN"))) != Decimal(str(value))
+                           for key, value in expected.items())):
+                raise ValueError("existing_adjustment_mismatch")
+            return {"source": "emergency_adjustment", "sha256": canonical_sha256(row)}
+        database = self._database(bot_name)
+        if database is None:
+            raise ValueError("existing_trade_database_missing")
+        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(TradeFill)")}
+            required = {"symbol", "exchange_trade_id", "order_id", "trade_type", "price", "amount",
+                        "trade_fee_in_quote", "trade_fee", "timestamp"}
+            if not required.issubset(columns):
+                raise ValueError("existing_trade_identity_missing")
+            evidence = []
+            for fill in order["fills"]:
+                trade_id = str(fill.get("tradeId", fill.get("id", "")))
+                rows = connection.execute(
+                    "SELECT order_id,trade_type,price,amount,trade_fee_in_quote,trade_fee,timestamp "
+                    "FROM TradeFill WHERE symbol=? AND exchange_trade_id=?", (pair, trade_id),
+                ).fetchall()
+                if len(rows) != 1:
+                    raise ValueError("existing_trade_missing_or_duplicate")
+                row = rows[0]
+                price, quantity, fee = (Decimal(str(fill[key])) for key in ("price", "qty", "commission"))
+                stored_fee = json.loads(row[5])
+                entries = stored_fee.get("flat_fees", [])
+                if (str(row[0]) not in {str(order["clientOrderId"]), str(order["orderId"])}
+                        or str(row[1]).upper() != "SELL"
+                        or Decimal(str(row[2])) / 1_000_000 != price
+                        or Decimal(str(row[3])) / 1_000_000 != quantity
+                        or Decimal(str(stored_fee.get("percent", "0"))) != 0
+                        or len(entries) != (1 if fee else 0)
+                        or (fee and (entries[0].get("token") != fill["commissionAsset"]
+                                     or Decimal(str(entries[0].get("amount"))) != fee))
+                        or abs(Decimal(str(row[4] or 0)) / 1_000_000
+                               - fee * (price if fill["commissionAsset"] == pair.split("-")[0] else 1)) > Decimal("0.000001")
+                        or not 0 < adjustment_timestamp_seconds(row[6]) / (
+                            1000 if Decimal(str(row[6])) > 10_000_000_000 else 1) < epoch):
+                    raise ValueError("existing_trade_mismatch")
+                evidence.append({"trade_id": trade_id, "sha256": canonical_sha256(row)})
+            return {"source": "TradeFill", "trades": evidence}
+        finally:
+            connection.close()
+
+    def _prove_historical_exit(self, bot_name: str, pair: str, job: dict,
+                               attempts: list[dict], epoch: Decimal) -> None:
+        """GET original orders/trades; distinguish economic time from updated_at."""
+        ledger = self.inventory_ledger
+        required = {"order_verified", "balance_verified", "no_active_orders", "requested_quantity_verified"}
+        verification = json.loads(job.get("verification_json") or "{}")
+        terminal = {"FILLED", "CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"}
+        if (job.get("scope") != f"dca:{bot_name}" or job.get("pair") != pair
+                or job.get("asset") != pair.split("-")[0] or job.get("status") != "COMPLETED"
+                or not all(verification.get(key) is True for key in required) or not attempts):
+            raise ValueError("historical_job_not_verified")
+        evidence, total = [], Decimal("0")
+        seen_orders, seen_trades = set(), set()
+        for attempt in attempts:
+            if attempt.get("status") not in terminal:
+                raise ValueError("historical_attempt_not_terminal")
+            order = self.emergency_exchange.order_by_client_id(pair, attempt["client_order_id"])
+            if not isinstance(order, dict):
+                raise ValueError("original_order_unavailable")
+            executed = Decimal(str(order.get("executedQty", "NaN")))
+            requested_attempt = Decimal(str(attempt.get("requested_quantity", "NaN")))
+            created = Decimal(str(order.get("time", "NaN"))) / 1000
+            completed = Decimal(str(order.get("updateTime", "NaN"))) / 1000
+            if (order.get("symbol") != pair.replace("-", "") or order.get("side") != "SELL" or order.get("type") != "MARKET"
+                    or order.get("status") not in terminal or not order.get("orderId")
+                    or order.get("clientOrderId") != attempt["client_order_id"]
+                    or str(order["orderId"]) in seen_orders
+                    or (attempt.get("exchange_order_id") and str(attempt["exchange_order_id"]) != str(order["orderId"]))
+                    or not executed.is_finite() or executed < 0
+                    or not requested_attempt.is_finite() or not 0 <= executed <= requested_attempt
+                    or requested_attempt <= 0 or Decimal(str(order.get("origQty", "NaN"))) != requested_attempt
+                    or executed != Decimal(str(attempt.get("executed_quantity", "NaN")))
+                    or not created.is_finite() or not completed.is_finite()
+                    or not 0 < created <= completed < epoch):
+                raise ValueError("original_order_identity_or_episode_mismatch")
+            seen_orders.add(str(order["orderId"]))
+            fills = order.get("fills") or []
+            quantities, quote_total = Decimal("0"), Decimal("0")
+            for fill in fills:
+                trade_id = str(fill.get("tradeId", fill.get("id", "")))
+                quantity, price, fee = (Decimal(str(fill.get(key, "NaN"))) for key in ("qty", "price", "commission"))
+                if (not trade_id or trade_id in seen_trades or not all(v.is_finite() for v in (quantity, price, fee))
+                        or quantity <= 0 or price <= 0 or fee < 0
+                        or fill.get("commissionAsset") not in pair.split("-")):
+                    raise ValueError("original_trade_evidence_invalid")
+                seen_trades.add(trade_id)
+                quantities += quantity
+                quote_total += quantity * price
+            if quantities != executed or abs(quote_total - Decimal(str(order.get("cummulativeQuoteQty", "NaN")))) > Decimal("0.00000001"):
+                raise ValueError("original_trade_totals_mismatch")
+            accounting = self._historical_exit_accounting(bot_name, pair, order, epoch) if executed else {"source": "zero_execution"}
+            evidence.append({"order_sha256": canonical_sha256(order), "accounting": accounting})
+            total += executed
+        requested = Decimal(str(job.get("requested_quantity", "NaN")))
+        if (not requested.is_finite() or requested <= 0 or total != Decimal(str(job.get("executed_quantity", "NaN")))
+                or not 0 <= total <= requested
+                or (job.get("exchange_order_id") and str(job["exchange_order_id"]) not in seen_orders)):
+            raise ValueError("historical_job_totals_mismatch")
+        payload = {"schema": "dca-historical-exit-accounted-v1", "bot": bot_name, "pair": pair,
+                   "job_id": job["job_id"], "before_episode": str(epoch), "evidence": evidence,
+                   "financial_delta": "0"}
+        event_id = canonical_sha256({"kind": payload["schema"], "job": job["job_id"], "epoch": str(epoch)})
+        if ledger.record_event_once(event_id, payload["schema"], payload,
+                                    expected_job=job, expected_attempts=attempts):
+            self._audit("historical_exit_accounting_proved", bot=bot_name, pair=pair,
+                        proof_sha256=canonical_sha256(payload), financial_delta="0")
+
     def _flatten(self, snapshot: Dict[str, Any], bot_name: str = "") -> Dict[str, Any]:
         pair = snapshot["pair"]
         step_size, minimum_notional = self._lot_filter(pair)
@@ -2443,9 +2627,14 @@ class Guard(DcaReentryMixin):
                         except (ValueError, TypeError, ArithmeticError):
                             historical = False
                         if not historical:
-                            raise RuntimeError(
-                                "legacy liquidation requires risk-episode reconciliation before any new sell"
-                            )
+                            try:
+                                self._prove_historical_exit(bot_name, pair, legacy, attempts, epoch_value)
+                            except Exception as exc:
+                                code = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else type(exc).__name__
+                                raise RuntimeError(
+                                    "legacy liquidation requires risk-episode reconciliation before any new sell: "
+                                    + code
+                                ) from exc
                 balances = self.emergency_exchange.account_balances()
                 total = balances.get(base_asset, {}).get("total", Decimal("0"))
                 free = balances.get(base_asset, {}).get("free", Decimal("0"))
@@ -3021,6 +3210,20 @@ class Guard(DcaReentryMixin):
     ) -> None:
         bot = self.state["bots"].setdefault(bot_name, {})
         current = normalize_state(bot.get("recovery"))
+        rank = {"technical": 0, "position": 1, "strategy": 2, "portfolio": 3}
+        if current["phase"] != ACTIVE and rank.get(scope, -1) > rank.get(effective_recovery_scope(current), -1):
+            # Keep the original exit identity. More severe risk can only extend
+            # recovery constraints, never reset a pending order or its epoch.
+            current["recovery_constraints"] = {
+                "scope": scope, "mechanism": mechanism, "trigger_value": str(trigger_value),
+                "reason": reason, "observed_at": time.time(),
+            }
+            if current["phase"] == COOLDOWN and current.get("exit_completed_at"):
+                current["cooldown_until"] = max(float(current.get("cooldown_until") or 0),
+                    float(current["exit_completed_at"]) + cooldown_for_scope(scope))
+            bot["recovery"] = current
+            self._save()
+            self._audit("recoverable_risk_constraint_escalated", bot=bot_name, pair=snapshot["pair"], recovery=current)
         pending_reentry = bool(current.get("reentry") or current.get("reentry_filled"))
         if current["phase"] != ACTIVE and not (
             current["phase"] == REENTRY and pending_reentry
@@ -3037,9 +3240,99 @@ class Guard(DcaReentryMixin):
                     pair=snapshot["pair"], recovery=bot["recovery"])
         self._save()
 
+    def _supervise_exit_progress(self, bot_name: str, snapshot: dict, now: float, *, attempted: bool,
+                                 error: Exception | None = None) -> None:
+        state = self.state["bots"][bot_name]["recovery"]
+        progress = state.get("exit_progress", {})
+        trigger = state.get("triggered_at")
+        if state.get("phase") != EXITING:
+            if progress and progress.get("status") != "complete" and state.get("exit_completed_at"):
+                progress.update(status="complete", reason="exit_verified", critical=False,
+                                manual_action_required=False, next_retry_at=None, blocked_since=None,
+                                last_progress_at=now)
+                state["exit_progress"] = progress
+            return
+        if progress.get("episode_triggered_at") != trigger:
+            progress = {"episode_triggered_at": trigger, "last_progress_at": float(trigger or now),
+                        "retry_count": 0, "notified_levels": []}
+        remaining = state.get("remaining_base", {}).get(snapshot["pair"], snapshot.get("owned_base"))
+        actual_progress = False
+        if remaining is not None:
+            value = Decimal(str(remaining))
+            previous = progress.get("remaining_base")
+            actual_progress = previous is not None and value < Decimal(str(previous))
+            progress["remaining_base"] = str(value)
+        if state.get("executor_runtime", {}).get("terminal") is True and progress.get("runtime_terminal") is False:
+            actual_progress = True
+        if "executor_runtime" in state:
+            progress["runtime_terminal"] = state["executor_runtime"].get("terminal")
+        if actual_progress:
+            progress.update(last_progress_at=now, retry_count=0, blocked_since=None, next_retry_at=None)
+        reason = ("ownership_reconciliation_pending" if state.get("ownership_reconciliation_pending")
+                  else "runtime_untrusted" if state.get("last_runtime_check_error")
+                  else "reentry_order_verification_pending" if state.get("reentry_abort_pending")
+                  else "executor_exit_pending" if state.get("executor_takeover_stage") == "waiting_for_hummingbot_exit"
+                  else "exit_verification_pending")
+        if error is not None:
+            reason = "exit_step_failed"
+            progress["error_type"] = type(error).__name__
+        stalled = max(0.0, now - float(progress["last_progress_at"]))
+        critical = stalled >= EXIT_FORCE_TAKEOVER_SECONDS
+        blocked = stalled >= EXIT_CRITICAL_SECONDS
+        progress.update(status="critical" if critical else "blocked" if blocked else "pending",
+                        reason=reason, critical=critical, manual_action_required=critical,
+                        no_progress_seconds=stalled, observed_at=now)
+        if blocked and progress.get("blocked_since") is None:
+            progress["blocked_since"] = float(progress["last_progress_at"])
+        if attempted and not actual_progress:
+            progress["retry_count"] = int(progress.get("retry_count", 0)) + 1
+            delay = (2, 5, 10, 30, 60)[min(progress["retry_count"] - 1, 4)]
+            progress["next_retry_at"] = now + delay
+            escalation_at = float(trigger or now) + EMERGENCY_ESCALATION_SECONDS
+            if now < escalation_at:
+                progress["next_retry_at"] = min(progress["next_retry_at"], escalation_at)
+        state["exit_progress"] = progress
+        for level, due in (("delay_10s", blocked), ("manual_60s", critical)):
+            if due and level not in progress["notified_levels"]:
+                progress["notified_levels"].append(level)
+                self._save()
+                self._audit("recoverable_exit_manual_intervention" if level == "manual_60s"
+                            else "recoverable_exit_progress_stalled", bot=bot_name, pair=snapshot["pair"],
+                            reason=reason, recovery=state)
+
     def _latch_integrity_failure(self, bot_name: str, snapshot: Dict[str, Any], reason: str) -> None:
         bot = self.state["bots"].setdefault(bot_name, {})
-        if normalize_state(bot.get("recovery"))["phase"] in {EXITING, LATCHED}:
+        current = normalize_state(bot.get("recovery"))
+        if current["phase"] == LATCHED:
+            return
+        if current["phase"] == EXITING:
+            # Retain the original order/episode while tightening its eventual
+            # recovery. A new integrity fault must not inherit a technical
+            # exit's automatic, zero-delay reentry path.
+            constraints = dict(current.get("recovery_constraints") or {})
+            escalation = dict(current.get("integrity_escalation") or {})
+            reasons = list(escalation.get("reasons") or ([escalation["reason"]] if escalation.get("reason") else []))
+            if (reason in reasons and current.get("latch_after_exit") is True
+                    and constraints.get("requires_manual_integrity_review") is True):
+                return
+            observed_at = time.time()
+            escalation.setdefault("mechanism", "infrastructure_integrity_breaker")
+            escalation.setdefault("reason", reason)
+            escalation.setdefault("observed_at", observed_at)
+            escalation["reasons"] = list(dict.fromkeys([*reasons, reason]))
+            escalation["last_observed_at"] = observed_at
+            constraints["requires_manual_integrity_review"] = True
+            current.update(latch_after_exit=True, recovery_constraints=constraints, integrity_escalation=escalation)
+            previous = bot.get("recovery")
+            bot["recovery"] = current
+            try:
+                self._save()
+            except Exception:
+                bot["recovery"] = previous  # The next cycle must retry the durable escalation.
+                raise
+            self._audit("integrity_failure_exit_then_latch", bot=bot_name,
+                        pair=snapshot["pair"], reason=reason, integrity_escalation=escalation,
+                        exit_identity={key: current.get(key) for key in ("triggered_at", "mechanism", "scope")})
             return
         replacement = trigger_state(
             mechanism="infrastructure_integrity_breaker", scope="infrastructure",
@@ -3128,6 +3421,38 @@ class Guard(DcaReentryMixin):
         macro: Dict[str, Any], technical: Dict[str, Any], now: float,
         portfolio_all_gates: bool = True,
     ) -> None:
+        started_clock = time.monotonic()
+        state = self.state["bots"][bot_name].get("recovery", {})
+        progress = state.get("exit_progress", {})
+        if state.get("phase") == EXITING and progress.get("episode_triggered_at") != state.get("triggered_at"):
+            progress = {"episode_triggered_at": state.get("triggered_at"),
+                        "last_progress_at": float(state.get("triggered_at") or now),
+                        "remaining_base": str(snapshot.get("owned_base", snapshot.get("net_base", "0"))),
+                        "retry_count": 0, "notified_levels": []}
+            state["exit_progress"] = progress
+        attempted = False
+        error = None
+        try:
+            backoff = (state.get("phase") == EXITING
+                       and progress.get("episode_triggered_at") == state.get("triggered_at")
+                       and now < float(progress.get("next_retry_at") or 0))
+            takeover_due = (state.get("executor_takeover_stage") == "waiting_for_hummingbot_exit"
+                            and now - float(state.get("triggered_at") or now) >= EXIT_FORCE_TAKEOVER_SECONDS)
+            if not backoff or takeover_due:
+                attempted = state.get("phase") == EXITING
+                self._process_recoverable_step(bot_name, snapshot, macro=macro, technical=technical,
+                                               now=now, portfolio_all_gates=portfolio_all_gates)
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            observed_at = now + max(0.0, time.monotonic() - started_clock)
+            self._supervise_exit_progress(bot_name, snapshot, observed_at, attempted=attempted, error=error)
+
+    def _process_recoverable_step(
+        self, bot_name: str, snapshot: Dict[str, Any], *, macro: Dict[str, Any],
+        technical: Dict[str, Any], now: float, portfolio_all_gates: bool = True,
+    ) -> None:
         bot = self.state["bots"][bot_name]
         state = normalize_state(bot.get("recovery"))
         if state["phase"] in {ACTIVE, LATCHED}:
@@ -3177,15 +3502,6 @@ class Guard(DcaReentryMixin):
                 state["executor_wait_started_at"] = state.get(
                     "executor_wait_started_at"
                 ) or now
-                if elapsed >= EXIT_CRITICAL_SECONDS and not state.get("critical_alerted"):
-                    state["critical_alerted"] = True
-                    self._notify(
-                        f"DCA CRITICAL EXIT DELAY: {bot_name} executor remains active"
-                    )
-                    self._audit(
-                        "recoverable_exit_critical_delay", bot=bot_name,
-                        pair=pair, runtime=runtime,
-                    )
                 if elapsed < EXIT_FORCE_TAKEOVER_SECONDS:
                     bot["recovery"] = state
                     return
@@ -3270,13 +3586,10 @@ class Guard(DcaReentryMixin):
                                "verification": verification,
                                "ownership_source": flatten.get("ownership", {})},
                 )
+                if state["phase"] == COOLDOWN:
+                    state["cooldown_until"] = max(float(state["cooldown_until"]),
+                        now + cooldown_for_scope(effective_recovery_scope(state)))
                 self._audit("recoverable_exit_complete", bot=bot_name, pair=pair, recovery=state)
-            elif elapsed >= EXIT_CRITICAL_SECONDS:
-                if not state.get("critical_alerted"):
-                    state["critical_alerted"] = True
-                    self._notify(f"DCA CRITICAL EXIT DELAY: {bot_name} owns {owned} base")
-                    self._audit("recoverable_exit_critical_delay", bot=bot_name,
-                                pair=pair, remaining_base=str(owned))
             bot["recovery"] = state
             return
 
@@ -3350,6 +3663,11 @@ class Guard(DcaReentryMixin):
         state["remaining_base"] = {pair: str(owned)}
         state.pop("ownership_reconciliation_pending", None)
         state.pop("ownership_reconciliation_error", None)
+        if state.get("latch_after_exit") and no_runtime_risk:
+            state.update(phase=LATCHED, cooldown_until=None, reentry_allowed=False)
+            bot["recovery"] = state
+            self._save()
+            return
         underlying_healthy = bool(macro["healthy"] and technical.get("buy_enabled"))
         gates_allow = self._reentry_permitted(state, macro, technical, portfolio_all_gates)
         previous_phase = state["phase"]
@@ -3453,7 +3771,8 @@ class Guard(DcaReentryMixin):
         self._observe_v22_contract(now)
         self._recover_pending_exit_fills(now)
         self._reconcile_account_inventory(risk_actions_enabled=risk_actions_enabled)
-        status_text = json.dumps(self.api.status(), ensure_ascii=True)
+        self._cycle_api_status = self.api.status()
+        status_text = json.dumps(self._cycle_api_status, ensure_ascii=True)
         mechanisms = getattr(self, "mechanisms", {})
         for pair, spec in LIVE_PAIRS.items():
             # A stopped but deployed bot still has a live controller YAML that
@@ -3613,6 +3932,9 @@ class Guard(DcaReentryMixin):
                     reason=(f"combined peak drawdown {combined_drawdown:.2%} >= "
                             f"{limit:.2%}"),
                 )
+        # Fresh observations are stamped after their network/SQLite reads, not
+        # against the earlier cycle clock that may precede them by >5 seconds.
+        self._update_continuous_risk(snapshots, now=time.time(), risk_actions_enabled=risk_actions_enabled)
         macro_contract = self._macro_gate()
         v21_contract = self._v21_gate()
         if macro_contract["healthy"]:

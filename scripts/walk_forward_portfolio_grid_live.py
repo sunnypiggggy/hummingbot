@@ -8,11 +8,13 @@ reserved quote and base inventory.
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from contextlib import closing
 import hashlib
 import json
 import logging
 import marshal
+import math
 import os
 import signal
 import sqlite3
@@ -23,6 +25,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional
 
 from pydantic import Field, field_validator, model_validator
@@ -166,6 +169,9 @@ class LivePortfolioGridConfig(StrategyV2ConfigBase):
     technical_model_sha256: str = ""
     technical_feature_sha256: str = ""
     risk_auto_reentry_enabled: bool = False
+    continuous_risk_mode: str = Field("off", pattern="^(off|observe|enforce)$")
+    continuous_risk_bootstrap_file: str = ""
+    continuous_risk_bootstrap_sha256: str = ""
     # Disabled until the shared account's Guard and every FDUSD BUY consumer
     # have been upgraded together. This is not an authorization to trade.
     shared_account_protocol_enabled: bool = False
@@ -300,6 +306,8 @@ class LivePortfolioGrid(StrategyV2Base):
         return shared
 
     def buy(self, connector_name, trading_pair, amount, order_type, price=Decimal("NaN"), **kwargs):
+        if not self._continuous_entry_allowed(trading_pair):
+            raise RuntimeError("Continuous risk budget blocks new Grid entry")
         shared = self._shared_funding()
         if shared is None:
             return super().buy(connector_name, trading_pair, amount, order_type, price, **kwargs)
@@ -489,6 +497,12 @@ class LivePortfolioGrid(StrategyV2Base):
     def on_tick(self):
         if getattr(self, "_is_stop_triggered", False):
             return
+        if getattr(self, "_risk_checkpoint_pending", False):
+            try:
+                self._persist_risk_checkpoint()
+            except Exception as exc:
+                self.logger().error("Grid accounting checkpoint retry failed: %s", type(exc).__name__)
+                return
         if getattr(self.config, "shared_account_protocol_enabled", False) and getattr(self, "startup_reconcile_complete", False):
             try:
                 shared = self._shared_funding()
@@ -664,8 +678,7 @@ class LivePortfolioGrid(StrategyV2Base):
                 )
                 return
             if self._cycle_failure_requires_trip(self.current_timestamp):
-                self.portfolio_tripped = True
-                self.pending_flatten.update(self.config.trading_pairs)
+                self._latch_integrity_failure(f"persistent live-grid cycle failure: {type(exc).__name__}")
                 self.cancel_owned_orders()
 
     def _install_termination_signal_handlers(self) -> None:
@@ -866,11 +879,9 @@ class LivePortfolioGrid(StrategyV2Base):
                     trigger_value=pair_signal.get("probability"),
                     signal_price="", reason=pair_reason,
                 )
+                self._commit_risk_events([("v22_forced_exit_triggered", {"pair": pair,
+                    "event_id": pair_signal.get("event_id"), "reason": pair_reason})])
                 self.cancel_owned_orders()
-                self._record_runtime_event(
-                    "v22_forced_exit_triggered", pair=pair,
-                    event_id=pair_signal.get("event_id"), reason=pair_reason,
-                )
             elif not enabled:
                 unknown_side_state = self.cancel_owned_buy_orders(pair)
                 if unknown_side_state:
@@ -938,25 +949,38 @@ class LivePortfolioGrid(StrategyV2Base):
                 f"XGBOOST BUY GATE {state}: healthy={healthy} reason={reason}"
             )
 
-    def _latch_integrity_failure(self, reason: str) -> None:
+    def _latch_integrity_failure(self, reason: str, *, mechanism: str = "infrastructure_integrity_breaker",
+                                 decision_sha256: str | None = None) -> None:
         if not hasattr(self, "portfolio_recovery"):
             self.portfolio_recovery = active_state()
         if self.portfolio_recovery.get("phase") == LATCHED:
             return
-        self.portfolio_recovery = trigger_state(
-            mechanism="infrastructure_integrity_breaker", scope="infrastructure",
-            now=self.current_timestamp, trigger_value=reason, signal_price="",
-            reason=reason, latch_after_exit=True,
-        )
+        if self.portfolio_recovery.get("phase") == EXITING:
+            previous = self.portfolio_recovery.get("escalation", {})
+            if (self.portfolio_recovery.get("latch_after_exit") is True
+                    and previous.get("mechanism") == mechanism and previous.get("reason") == reason):
+                return
+            # Escalation must not create another economic episode while the
+            # original native SELL is still being reconciled.
+            self.portfolio_recovery["latch_after_exit"] = True
+            self.portfolio_recovery["escalation"] = {"mechanism": mechanism, "reason": reason,
+                                                       "observed_at": float(self.current_timestamp)}
+        else:
+            self.portfolio_recovery = trigger_state(
+                mechanism=mechanism, scope="infrastructure" if mechanism == "infrastructure_integrity_breaker" else "portfolio",
+                now=self.current_timestamp, trigger_value=reason, signal_price="",
+                reason=reason, latch_after_exit=True,
+            )
         self.portfolio_tripped = True
         for ledger in self.ledgers.values():
             ledger.halted = True
         self.pending_flatten.update(self.config.trading_pairs)
-        self._record_runtime_event(
-            "integrity_failure_latched", reason=reason,
-            recovery=self.portfolio_recovery,
-        )
-        self.notify(f"GRID INTEGRITY FAILURE LATCHED: {reason}")
+        if decision_sha256:
+            self.portfolio_recovery["cumulative_decision_sha256"] = decision_sha256
+        event = "continuous_risk_breached" if mechanism == "cumulative_risk_budget" else "integrity_failure_latched"
+        self._commit_risk_events([(event, {"reason": reason, "recovery": self.portfolio_recovery})])
+        label = "CUMULATIVE RISK BUDGET" if mechanism == "cumulative_risk_budget" else "INTEGRITY FAILURE"
+        self.notify(f"GRID {label} LATCHED: {reason}")
 
     def _poll_parameter_update(self) -> None:
         if self.current_timestamp < self.next_parameter_poll:
@@ -1390,6 +1414,10 @@ class LivePortfolioGrid(StrategyV2Base):
                         )
                         return True
                     continue
+                if layer.get("side") == "BUY" and not self._continuous_entry_allowed(pair):
+                    # A missing cumulative anchor is an entry wait, not a
+                    # maker rejection or a reason to cancel existing siblings.
+                    continue
                 age = now - float(layer.get("first_deferred_at") or now)
                 if (
                     age >= MAKER_LAYER_ESCALATION_SECONDS
@@ -1753,13 +1781,16 @@ class LivePortfolioGrid(StrategyV2Base):
                 and self.technical_gate_healthy_by_pair.get(pair, False)
             )
             if (
-                not self.technical_buy_enabled_by_pair.get(pair, False)
+                (not self.technical_buy_enabled_by_pair.get(pair, False)
+                 or not self._continuous_entry_allowed(pair))
                 and int(status.get("expected_sell_layers", 0)) == 0
             ):
                 status.update({
                     "state": "INTENTIONAL_IDLE",
                     "expected_buy_layers": 0,
-                    "reason": "technical_buy_gate_blocks_buy",
+                    "reason": ("technical_buy_gate_blocks_buy"
+                               if not self.technical_buy_enabled_by_pair.get(pair, False)
+                               else "cumulative_risk_budget_blocks_buy"),
                     "consecutive_empty_cycles": 0,
                     "first_empty_at": None,
                 })
@@ -1908,7 +1939,8 @@ class LivePortfolioGrid(StrategyV2Base):
         amount_step, _ = self._pair_amount_filters(pair)
         buy_orders: List[tuple[Decimal, Decimal]] = []
         buy_build_error: Optional[str] = None
-        if lower_levels and self.technical_buy_enabled_by_pair.get(pair, False):
+        if (lower_levels and self.technical_buy_enabled_by_pair.get(pair, False)
+                and self._continuous_entry_allowed(pair)):
             buy_orders = self._build_buy_orders(pair, lower_levels, buy_budget)
             if buy_budget >= minimum_order_quote and not buy_orders:
                 status = self._order_status(pair)
@@ -1985,6 +2017,7 @@ class LivePortfolioGrid(StrategyV2Base):
         if expected_buy + expected_sell == 0:
             reason = (
                 "technical_buy_gate_blocks_buy" if not self.technical_buy_enabled_by_pair.get(pair, False)
+                else "cumulative_risk_budget_blocks_buy" if not self._continuous_entry_allowed(pair)
                 else "insufficient_budget_or_inventory_for_legal_order"
             )
         else:
@@ -2314,6 +2347,101 @@ class LivePortfolioGrid(StrategyV2Base):
             action_pending = True
         return action_pending
 
+    def _continuous_entry_allowed(self, pair: str) -> bool:
+        if getattr(self, "_risk_checkpoint_pending", False):
+            return False
+        if getattr(self.config, "continuous_risk_mode", "off") != "enforce":
+            return True
+        view = getattr(self, "continuous_risk", {})
+        return (view.get("portfolio", {}).get("ordinary_entry_allowed") is True
+                and view.get("pairs", {}).get(pair, {}).get("ordinary_entry_allowed") is True)
+
+    def _update_continuous_risk(self, prices: Dict[str, Decimal]) -> None:
+        from scripts.continuous_risk_budget import evaluate_continuous_risk, policy_for
+        mode = getattr(self.config, "continuous_risk_mode", "off")
+        previous = getattr(self, "continuous_risk_states", {})
+        if isinstance(previous, dict):
+            saved_pairs = previous.get("pairs", {})
+            present = (previous.get("portfolio") is not None or not isinstance(saved_pairs, dict)
+                       or any(value is not None for value in saved_pairs.values()))
+        else:
+            present = previous is not None
+        bootstrap = str(getattr(self.config, "continuous_risk_bootstrap_file", "") or "")
+        if mode != "off" and not present and bootstrap and not getattr(self, "_continuous_bootstrap_attempted", False):
+            self._continuous_bootstrap_attempted = True
+            try:
+                from scripts.continuous_risk_budget import load_continuous_bundle
+                previous = load_continuous_bundle(
+                    Path(bootstrap).read_bytes(), getattr(self.config, "continuous_risk_bootstrap_sha256", ""),
+                    strategy="grid", owners={"portfolio": f"{self._SHARED_OWNER}:portfolio",
+                                             "pairs": {pair: f"{self._SHARED_OWNER}:{pair}" for pair in self.config.trading_pairs}},
+                )
+                self.continuous_risk_states = previous
+                self._persist_risk_checkpoint()
+            except Exception as exc:
+                self._continuous_bootstrap_error = type(exc).__name__
+        if not isinstance(previous, dict):
+            previous = {"portfolio": previous, "pairs": {}}
+        pair_states = previous.get("pairs", {})
+        if not isinstance(pair_states, dict):
+            pair_states = {pair: pair_states for pair in self.config.trading_pairs}
+        states, decisions = {}, {}
+        for pair in self.config.trading_pairs:
+            ledger = self.ledgers[pair]
+            evidence = {"pair": pair, "quote_asset": self.config.quote_asset,
+                        "quote": str(ledger.quote), "base": str(ledger.base), "mark": str(prices[pair]),
+                        "observed_at": float(self.current_timestamp)}
+            digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+            result = evaluate_continuous_risk(
+                pair_states.get(pair), mode=mode, policy=policy_for("grid", "pair"),
+                owner=f"{self._SHARED_OWNER}:{pair}", quote_asset=self.config.quote_asset,
+                equity=ledger.equity(prices[pair]), observed_at=self.current_timestamp,
+                observation_id=digest, evidence_sha256=digest,
+            )
+            states[pair], decisions[pair] = result["state"], result["decision"]
+        equity = self.config.reserve_quote + sum(
+            (ledger.equity(prices[pair]) for pair, ledger in self.ledgers.items()), Decimal("0"))
+        evidence = {"reserve_quote": str(self.config.reserve_quote), "equity": str(equity),
+                    "pairs": {pair: str(self.ledgers[pair].equity(prices[pair])) for pair in self.config.trading_pairs},
+                    "observed_at": float(self.current_timestamp)}
+        digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+        result = evaluate_continuous_risk(
+            previous.get("portfolio"), mode=mode, policy=policy_for("grid", "portfolio"),
+            owner=f"{self._SHARED_OWNER}:portfolio", quote_asset=self.config.quote_asset,
+            equity=equity, observed_at=self.current_timestamp, observation_id=digest, evidence_sha256=digest,
+        )
+        self.continuous_risk_states = {"portfolio": result["state"], "pairs": states}
+        self.continuous_risk = {"schema": "continuous-risk-view-v1", "mode": mode,
+                                "portfolio": result["decision"], "pairs": decisions}
+        if getattr(self, "_continuous_bootstrap_error", None):
+            self.continuous_risk["bootstrap_error"] = self._continuous_bootstrap_error
+        if result["decision"].get("protective_exit_required") is True:
+            if not (self.portfolio_recovery.get("phase") in {EXITING, LATCHED}
+                    and self.portfolio_recovery.get("latch_after_exit") is True):
+                self._latch_integrity_failure(
+                    "continuous portfolio risk budget breached", mechanism="cumulative_risk_budget",
+                    decision_sha256=hashlib.sha256(json.dumps(result["decision"], sort_keys=True).encode()).hexdigest())
+        for pair, decision in decisions.items():
+            if decision.get("protective_exit_required") is not True or self.portfolio_recovery.get("phase") == EXITING:
+                continue
+            state = self.pair_recovery[pair]
+            if state.get("phase") == LATCHED or state.get("latch_after_exit") is True:
+                continue
+            if state.get("phase") == EXITING:
+                state["latch_after_exit"] = True
+                state["escalation"] = {"mechanism": "cumulative_risk_budget", "observed_at": float(self.current_timestamp)}
+            else:
+                self.pair_recovery[pair] = trigger_state(
+                    mechanism="cumulative_risk_budget", scope="strategy", now=self.current_timestamp,
+                    trigger_value=decision.get("loss_quote"), signal_price=prices[pair],
+                    reason="continuous pair risk budget breached", latch_after_exit=True)
+            self.ledgers[pair].halted = True
+            self.pending_flatten.add(pair)
+            self.pair_recovery[pair]["cumulative_decision_sha256"] = hashlib.sha256(
+                json.dumps(decision, sort_keys=True).encode()).hexdigest()
+            self._commit_risk_events([("continuous_risk_breached", {"pair": pair, "decision": decision,
+                                                                   "recovery": self.pair_recovery[pair]})])
+
     def _control_risk(self, prices: Dict[str, Decimal]) -> None:
         # Compatibility for restored schema-7 states and lightweight test
         # fixtures constructed without __init__.
@@ -2325,6 +2453,7 @@ class LivePortfolioGrid(StrategyV2Base):
             self.reentry_order_ids = {}
         if not hasattr(self, "portfolio_episode_baseline"):
             self.portfolio_episode_baseline = self.config.capital_limit_quote
+        self._update_continuous_risk(prices)
         total = self.config.reserve_quote
         for pair, ledger in self.ledgers.items():
             pair_equity = ledger.equity(prices[pair])
@@ -2365,10 +2494,8 @@ class LivePortfolioGrid(StrategyV2Base):
                     trigger_value=(pair_pnl if pair_loss_tripped else pair_drawdown),
                     signal_price=prices[pair], reason=reason,
                 )
-                self._record_runtime_event(
-                    "risk_breaker_triggered", pair=pair,
-                    recovery=self.pair_recovery[pair],
-                )
+                self._commit_risk_events([("risk_breaker_triggered", {"pair": pair,
+                    "recovery": self.pair_recovery[pair]})])
                 self.notify(
                     f"PAIR BREAKER {pair}: equity={pair_equity:.2f} "
                     f"peak={ledger.peak_equity:.2f} {reason}"
@@ -2409,66 +2536,247 @@ class LivePortfolioGrid(StrategyV2Base):
                 signal_price={pair: str(prices[pair]) for pair in self.config.trading_pairs},
                 reason=reason,
             )
-            self._record_runtime_event(
-                "risk_breaker_triggered", pair=",".join(self.config.trading_pairs),
-                recovery=self.portfolio_recovery,
-            )
+            self._commit_risk_events([("risk_breaker_triggered", {"pair": ",".join(self.config.trading_pairs),
+                "recovery": self.portfolio_recovery})])
             self.notify(
                 f"PORTFOLIO BREAKER: equity={total:.2f} "
                 f"peak={self.peak_equity:.2f} {reason}"
             )
 
+    def _flatten_episode_id(self, pair: str) -> str:
+        def identity(state):
+            return hashlib.sha256(json.dumps({
+                "pair": pair, **{key: state.get(key) for key in ("triggered_at", "mechanism", "scope")},
+            }, sort_keys=True, default=str).encode()).hexdigest()
+        local = self.pair_recovery[pair]
+        intent = getattr(self, "flatten_intents", {}).get(pair)
+        if local.get("phase") == EXITING and intent and intent.get("episode_id") == identity(local):
+            return intent["episode_id"]  # A wider fault must not replace an in-flight pair exit.
+        return identity(self.portfolio_recovery if self.portfolio_recovery.get("phase") == EXITING else local)
+
+    @staticmethod
+    def _exit_fill_key(pair: str, order_id: str, trade_id: str) -> str:
+        return hashlib.sha256(json.dumps({"pair": pair, "order_id": str(order_id),
+                                          "trade_id": str(trade_id)}, sort_keys=True,
+                                         separators=(",", ":")).encode()).hexdigest()
+
+    def _commit_risk_events(self, events: list[tuple[str, dict]]) -> None:
+        """Publish only after the accounting and phase checkpoint is durable."""
+        rows = [{"timestamp": datetime.now(timezone.utc).isoformat(), "event": name, **deepcopy(details)}
+                for name, details in events]
+        self.runtime_events = (getattr(self, "runtime_events", []) + rows)[-100:]
+        self._persist_risk_checkpoint()
+        for row in rows:
+            try:
+                self._append_notification_event(row["event"], row["timestamp"],
+                                               {key: value for key, value in row.items()
+                                                if key not in {"event", "timestamp"}})
+            except Exception as exc:
+                self.logger().error("Grid risk notification could not be persisted: %s", type(exc).__name__)
+
+    def _reconcile_flatten_intent(self, pair: str, intent: dict) -> bool:
+        """Reconcile the original order before permitting another protective SELL."""
+        if intent.get("legacy_checkpoint") is True:
+            raise RuntimeError("Legacy flatten checkpoint requires verified fill accounting")
+        order_id = str(intent.get("order_id") or "")
+        if not order_id:
+            raise RuntimeError("Flatten submission outcome is unknown; original order must be verified")
+        database = self._runtime_database()
+        if database is None:
+            return False
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            order = db.execute('SELECT * FROM "Order" WHERE id=?', (order_id,)).fetchone()
+            fills = [dict(row) for row in db.execute(
+                "SELECT * FROM TradeFill WHERE order_id=? ORDER BY timestamp,rowid", (order_id,))]
+        if order is None:
+            return False
+        order = dict(order)
+        if (order.get("symbol") != pair or str(order.get("order_type")).upper() != "MARKET"
+                or order.get("market") != self.config.exchange
+                or order.get("strategy") != "walk_forward_portfolio_grid_live"
+                or Path(str(order.get("config_file_path") or "")).name != database.with_suffix(".yml").name):
+            raise RuntimeError("Flatten order identity mismatch")
+        status = str(order.get("last_status") or "").upper()
+        terminal = status in {"SELLORDERCOMPLETED", "ORDERCANCELLED", "ORDEREXPIRED"}
+        if "FAIL" in status or "UNKNOWN" in status:
+            intent["state"] = "UNKNOWN"
+            self._persist_risk_checkpoint()
+            raise RuntimeError("Flatten economic outcome requires original-order verification")
+        amount = Decimal(str(order["amount"])) / Decimal("1000000")
+        requested = Decimal(str(intent["requested_amount"]))
+        if (not amount.is_finite() or not requested.is_finite() or amount <= 0 or amount > requested
+                or ("COMPLETED" in status and status != "SELLORDERCOMPLETED")):
+            raise RuntimeError("Flatten original order quantity or side is invalid")
+        saved = {key: row for key, row in getattr(self, "exit_fill_receipts", {}).items()
+                 if row.get("order_id") == order_id}
+        if (any(row.get("pair") != pair or row.get("side") != "SELL" or not row.get("trade_id")
+                or key != self._exit_fill_key(pair, order_id, row["trade_id"]) for key, row in saved.items())
+                or {row["trade_id"] for row in saved.values()} != set(intent.get("applied_trade_ids", []))
+                or sum((Decimal(str(row["amount"])) for row in saved.values()), Decimal("0"))
+                != Decimal(str(intent.get("applied_amount", "0")))):
+            raise RuntimeError("Flatten durable fill cursor does not match its accounting receipts")
+        decoded, seen = [], set()
+        for row in fills:
+            trade_id = str(row.get("exchange_trade_id") or "")
+            if (not trade_id or trade_id in seen or row.get("symbol") != pair or row.get("trade_type") != "SELL"
+                    or row.get("order_type") != "MARKET"):
+                raise RuntimeError("Flatten fill identity is missing or duplicated")
+            if any(row.get(key) != order.get(key) for key in ("market", "strategy", "config_file_path")):
+                raise RuntimeError("Flatten fill source identity mismatch")
+            seen.add(trade_id)
+            fee_doc = json.loads(row["trade_fee"]) if isinstance(row["trade_fee"], str) else row["trade_fee"]
+            if not isinstance(fee_doc, dict) or Decimal(str(fee_doc.get("percent", 0))) != 0:
+                raise RuntimeError("Flatten fee requires independent verification")
+            fee_items = fee_doc.get("flat_fees", [])
+            if not isinstance(fee_items, list) or any(
+                not isinstance(item, dict) or item.get("token") != self.config.quote_asset for item in fee_items
+            ):
+                raise RuntimeError("Flatten non-quote fee requires independent verification")
+            components = [Decimal(str(item["amount"])) for item in fee_items]
+            if any(not value.is_finite() or value < 0 for value in components):
+                raise RuntimeError("Flatten fee economics are invalid")
+            fee = sum(components, Decimal("0"))
+            reported_fee = Decimal(str(row.get("trade_fee_in_quote"))) / Decimal("1000000")
+            if not reported_fee.is_finite() or abs(reported_fee - fee) >= Decimal("0.000001"):
+                raise RuntimeError("Flatten quote fee evidence disagrees")
+            price = Decimal(str(row["price"])) / Decimal("1000000")
+            quantity = Decimal(str(row["amount"])) / Decimal("1000000")
+            if not all(value.is_finite() for value in (fee, price, quantity)) or fee < 0 or price <= 0 or quantity <= 0:
+                raise RuntimeError("Flatten fill economics are invalid")
+            decoded.append(SimpleNamespace(
+                trading_pair=pair, order_id=order_id, exchange_trade_id=trade_id,
+                price=price, amount=quantity, trade_type=TradeType.SELL, order_type=OrderType.MARKET,
+                trade_fee=SimpleNamespace(fee_amount_in_token=lambda *args, value=fee: value,
+                                          flat_fees=[], percent=Decimal("0")),
+            ))
+        if sum((event.amount for event in decoded), Decimal("0")) > amount:
+            raise RuntimeError("Flatten fills exceed the original order")
+        for event in decoded:
+            self.did_fill_order(event)
+        if not set(intent.get("applied_trade_ids", [])) <= seen:
+            return False  # Callback checkpoint can precede Hummingbot's TradeFill commit.
+        full = sum((event.amount for event in decoded), Decimal("0")) == amount
+        if "COMPLETED" in status and not full:
+            return False
+        if not terminal:
+            return False
+        if not order.get("exchange_order_id"):
+            return False
+        terminal_at = float(order["last_update_timestamp"]) / 1000
+        if (not math.isfinite(terminal_at) or terminal_at <= 0
+                or terminal_at + 1 < float(intent["submitted_at"])
+                or terminal_at > float(self.current_timestamp) + 5):
+            raise RuntimeError("Flatten terminal observation time is invalid")
+        intent.update(state="COMPLETED" if full else "PARTIAL_TERMINAL",
+                      exchange_order_id=order.get("exchange_order_id"),
+                      terminal_observed_at=terminal_at,
+                      reconciled_at=float(self.current_timestamp))
+        self._persist_risk_checkpoint()
+        self.ledgers[pair].open_order_ids.discard(order_id)
+        return True
+
     def _restore_inventory(self, prices: Dict[str, Decimal]) -> None:
-        completed = set()
-        for pair in self.pending_flatten:
+        if getattr(self, "_risk_checkpoint_pending", False):
+            self._persist_risk_checkpoint()
+        if not hasattr(self, "flatten_intents"):
+            self.flatten_intents = {}
+        portfolio_exit = self.portfolio_recovery.get("phase") == EXITING
+        completed, events = set(), []
+        for pair in sorted(self.pending_flatten):
             ledger = self.ledgers[pair]
-            previous_flatten = self.flatten_order_ids.pop(pair, None)
-            if previous_flatten:
-                ledger.open_order_ids.discard(previous_flatten)
-            # A stop is quote-only: liquidate all strategy-owned base rather
-            # than returning to the startup inventory that can keep losing.
+            previous = self.flatten_order_ids.get(pair)
+            intent = self.flatten_intents.get(pair)
+            if previous and intent is None:
+                intent = {"schema": "grid-flatten-intent-v1", "pair": pair, "state": "UNKNOWN",
+                          "episode_id": self._flatten_episode_id(pair), "order_id": previous,
+                          "legacy_checkpoint": True, "applied_trade_ids": [], "applied_amount": "0"}
+                self.flatten_intents[pair] = intent
+                self._persist_risk_checkpoint()
+            if intent and intent.get("episode_id") == self._flatten_episode_id(pair):
+                if not self._reconcile_flatten_intent(pair, intent):
+                    continue
+                if previous:
+                    ledger.open_order_ids.discard(previous)
+            elif previous or (intent and intent.get("state") not in {"COMPLETED", "PARTIAL_TERMINAL"}):
+                raise RuntimeError("Unresolved flatten intent belongs to another recovery episode")
             delta = max(ledger.base, Decimal("0"))
             if delta * prices[pair] < self.config.min_order_quote:
                 completed.add(pair)
-                state = self.pair_recovery[pair]
-                if self.portfolio_recovery.get("phase") == EXITING:
-                    state = self.portfolio_recovery
-                completed_state = mark_exit_complete(
-                    state, now=self.current_timestamp,
-                    remaining_base={pair: delta},
-                    execution={
-                        "target": "quote_only", "order_id": previous_flatten or "dust",
-                        "attempts": int(state.get("exit_attempts", 0)),
-                        "last_fill": state.get("last_exit_fill", {}),
-                    },
-                )
-                self._record_runtime_event(
-                    "risk_exit_complete", pair=pair, recovery=completed_state,
-                    remaining_dust_base=str(delta),
-                    remaining_dust_quote=str(delta * prices[pair]),
-                    quote_asset=self.config.quote_asset,
-                )
-                if state is self.portfolio_recovery:
-                    if all(
-                        max(self.ledgers[item].base, Decimal("0")) * prices[item]
-                        < self.config.min_order_quote
-                        for item in self.config.trading_pairs
-                    ):
-                        self.portfolio_recovery = completed_state
-                else:
-                    self.pair_recovery[pair] = completed_state
                 continue
-            state = (
-                self.portfolio_recovery
-                if self.portfolio_recovery.get("phase") == EXITING
-                else self.pair_recovery[pair]
-            )
+            state = self.portfolio_recovery if portfolio_exit else self.pair_recovery[pair]
+            if state.get("phase") != EXITING:
+                raise RuntimeError("Protective exit lacks a current EXITING risk intent")
             state["first_exit_order_at"] = state.get("first_exit_order_at") or self.current_timestamp
             state["exit_attempts"] = int(state.get("exit_attempts", 0)) + 1
-            order_id = self.sell(self.config.exchange, pair, delta, OrderType.MARKET)
+            intent = {"schema": "grid-flatten-intent-v1", "pair": pair,
+                      "episode_id": self._flatten_episode_id(pair), "legacy_checkpoint": False,
+                      "state": "SUBMITTING", "requested_amount": str(delta),
+                      "submitted_at": float(self.current_timestamp), "order_id": None,
+                      "exchange_order_id": None, "applied_trade_ids": [], "applied_amount": "0",
+                      "terminal_observed_at": None, "reconciled_at": None}
+            self.flatten_intents[pair] = intent
+            self._persist_risk_checkpoint()
+            self._flatten_submission_pair = pair
+            try:
+                order_id = self.sell(self.config.exchange, pair, delta, OrderType.MARKET)
+                if not order_id:
+                    raise RuntimeError("Protective SELL returned no client order identity")
+            except Exception:
+                intent["state"] = "SUBMISSION_UNKNOWN"
+                self._persist_risk_checkpoint()
+                raise
+            finally:
+                self._flatten_submission_pair = None
+            order_id = str(order_id)
+            intent.update(order_id=order_id, state="SUBMITTED")
             ledger.open_order_ids.add(order_id)
             self.flatten_order_ids[pair] = order_id
+            self._persist_risk_checkpoint()
+            for buffered in getattr(self, "_pending_flatten_fill_events", {}).pop(pair, []):
+                if str(buffered.order_id) == order_id:
+                    self.did_fill_order(buffered)
+            for terminal, unknown in getattr(self, "_pending_flatten_terminal_events", {}).pop(pair, []):
+                self._mark_flatten_terminal(terminal, unknown=unknown)
+        if portfolio_exit:
+            if set(self.config.trading_pairs) <= completed:
+                remaining = {pair: max(self.ledgers[pair].base, Decimal("0")) for pair in self.config.trading_pairs}
+                for pair in self.config.trading_pairs:
+                    if self.pair_recovery[pair].get("phase") == EXITING:
+                        self.pair_recovery[pair] = mark_exit_complete(
+                            self.pair_recovery[pair], now=self.current_timestamp,
+                            remaining_base={pair: remaining[pair]},
+                            execution={"target": "quote_only", "order_id": self.flatten_order_ids.get(pair, "dust")})
+                self.portfolio_recovery = mark_exit_complete(
+                    self.portfolio_recovery, now=self.current_timestamp, remaining_base=remaining,
+                    execution={"target": "quote_only", "order_ids": dict(self.flatten_order_ids),
+                               "attempts": int(self.portfolio_recovery.get("exit_attempts", 0)),
+                               "last_fill": self.portfolio_recovery.get("last_exit_fill", {})})
+                events.append(("risk_exit_complete", {"pair": ",".join(self.config.trading_pairs),
+                                                       "recovery": self.portfolio_recovery,
+                                                       "quote_asset": self.config.quote_asset}))
+            else:
+                completed.clear()  # Keep the whole portfolio exit pending until every member is proved complete.
+        else:
+            for pair in sorted(completed):
+                state = self.pair_recovery[pair]
+                if state.get("phase") != EXITING:
+                    raise RuntimeError("Pair exit completion lacks an EXITING risk intent")
+                self.pair_recovery[pair] = mark_exit_complete(
+                    state, now=self.current_timestamp, remaining_base={pair: self.ledgers[pair].base},
+                    execution={"target": "quote_only", "order_id": self.flatten_order_ids.get(pair, "dust"),
+                               "attempts": int(state.get("exit_attempts", 0)), "last_fill": state.get("last_exit_fill", {})})
+                events.append(("risk_exit_complete", {"pair": pair, "recovery": self.pair_recovery[pair],
+                                                       "quote_asset": self.config.quote_asset}))
+        for pair in completed:
+            previous = self.flatten_order_ids.pop(pair, None)
+            if previous:
+                self.ledgers[pair].open_order_ids.discard(previous)
         self.pending_flatten.difference_update(completed)
+        if events or completed:
+            self._commit_risk_events(events)
 
     def _advance_risk_recovery(self, prices: Dict[str, Decimal], active_orders: list) -> bool:
         """Advance breakers; block all grids only for a portfolio recovery.
@@ -2489,8 +2797,10 @@ class LivePortfolioGrid(StrategyV2Base):
             if state.get("phase") == ACTIVE:
                 continue
             gates_allow = bool(
-                not self.macro_paused
+                self.portfolio_recovery.get("phase") == ACTIVE
+                and not self.macro_paused
                 and self.technical_buy_enabled_by_pair.get(pair, False)
+                and self._continuous_entry_allowed(pair)
                 and getattr(self.config, "risk_auto_reentry_enabled", False)
             )
             previous_phase = state.get("phase")
@@ -2524,6 +2834,8 @@ class LivePortfolioGrid(StrategyV2Base):
             gates_allow = bool(
                 not self.macro_paused
                 and all(self.technical_buy_enabled_by_pair.values())
+                and all(self._continuous_entry_allowed(pair) for pair in self.config.trading_pairs)
+                and all(state.get("phase") != LATCHED for state in self.pair_recovery.values())
                 and getattr(self.config, "risk_auto_reentry_enabled", False)
             )
             previous_phase = portfolio.get("phase")
@@ -2563,6 +2875,8 @@ class LivePortfolioGrid(StrategyV2Base):
         return portfolio_blocked
 
     def _reenter_pair(self, pair: str, price: Decimal) -> bool:
+        if not self._continuous_entry_allowed(pair):
+            return False
         if not hasattr(self, "reentry_intents"):
             self.reentry_intents = {}
         if not hasattr(self, "reentry_order_ids"):
@@ -2691,9 +3005,13 @@ class LivePortfolioGrid(StrategyV2Base):
         return candidates[0] if len(candidates) == 1 else None
 
     def _persist_reentry_intent_checkpoint(self) -> None:
+        self._persist_risk_checkpoint()
+
+    def _persist_risk_checkpoint(self) -> None:
         configured = str(getattr(self.config, "runtime_state_file", "") or "").strip()
         if not configured:
             return
+        self._risk_checkpoint_pending = True
         target = Path(configured)
         if not target.exists():
             # The regular end-of-cycle persistence creates the initial state.
@@ -2704,9 +3022,19 @@ class LivePortfolioGrid(StrategyV2Base):
         if set(state.get("ledgers", {})) != set(self.config.trading_pairs):
             raise RuntimeError("runtime ledger mismatch before market reentry")
         state["schema_version"] = RUNTIME_STATE_SCHEMA_VERSION
-        state["reentry_intents"] = self.reentry_intents
-        state["reentry_order_ids"] = self.reentry_order_ids
-        state["buy_order_ids"] = sorted(self.buy_order_ids)
+        for field in (
+            "reentry_intents", "reentry_order_ids", "flatten_intents", "flatten_order_ids",
+            "pair_recovery", "portfolio_recovery", "portfolio_tripped", "exit_fill_receipts",
+            "continuous_risk_states", "continuous_risk", "runtime_events",
+        ):
+            if hasattr(self, field):
+                state[field] = getattr(self, field)
+        for field in ("buy_order_ids", "sell_order_ids", "pending_flatten"):
+            if hasattr(self, field):
+                state[field] = sorted(getattr(self, field))
+        for field in ("peak_equity", "portfolio_episode_baseline"):
+            if hasattr(self, field):
+                state[field] = str(getattr(self, field))
         state["ledgers"] = {
             pair: {
                 **{
@@ -2720,12 +3048,25 @@ class LivePortfolioGrid(StrategyV2Base):
         }
         state["updated_at"] = float(self.current_timestamp)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=target.parent, delete=False,
-        ) as output:
-            json.dump(state, output, indent=2, ensure_ascii=True)
-            temporary = output.name
-        Path(temporary).replace(target)
+        self._write_risk_checkpoint(target, state)
+
+    def _write_risk_checkpoint(self, target: Path, state: dict) -> None:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as output:
+                temporary = Path(output.name)
+                json.dump(state, output, indent=2, ensure_ascii=True)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(target)
+            temporary = None
+            self._risk_checkpoint_pending = False
+        except Exception:
+            self._risk_checkpoint_pending = True
+            raise
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _reconcile_reentry_intent(self, pair: str, intent: Dict[str, Any]) -> str:
         state = str(intent.get("state", "UNKNOWN")).upper()
@@ -2882,6 +3223,7 @@ class LivePortfolioGrid(StrategyV2Base):
             "xgboost_buy_gate_recovered_immediate_refresh": ("v22_weekly_buy_gate", "RECOVERED", "info"),
             "fomc_gate_transition": ("fomc_gate", "TRIGGERED" if details.get("paused") else "RECOVERED", "warning" if details.get("paused") else "info"),
             "integrity_failure_latched": ("infrastructure_integrity_breaker", "EXITING", "critical"),
+            "continuous_risk_breached": ("cumulative_risk_budget", ["TRIGGERED", "EXITING"], "critical"),
             "grid_order_set_missing": ("runtime_error", "ERROR_OCCURRED", "warning"),
             "grid_order_rebuild_failed": ("runtime_error", "ERROR_OCCURRED", "critical"),
             "grid_order_set_recovered": ("runtime_error", "ERROR_RECOVERED", "info"),
@@ -2910,7 +3252,7 @@ class LivePortfolioGrid(StrategyV2Base):
         )
         target = Path(self.config.runtime_state_file).parent / "telegram_events.jsonl"
         for transition in dict.fromkeys(value for value in transitions if value):
-            manual_action = transition == "LATCHED" or (
+            manual_action = mechanism == "cumulative_risk_budget" or transition == "LATCHED" or (
                 transition == "REENTRY"
                 and not bool(getattr(self.config, "risk_auto_reentry_enabled", False))
             )
@@ -3070,6 +3412,48 @@ class LivePortfolioGrid(StrategyV2Base):
         ledger = self.ledgers.get(event.trading_pair)
         if ledger is None:
             return
+        trade_id = str(getattr(event, "exchange_trade_id", "") or "")
+        reentry = getattr(self, "reentry_intents", {}).get(event.trading_pair, {})
+        if (getattr(self, "reentry_order_ids", {}).get(event.trading_pair) == event.order_id
+                and trade_id and trade_id in reentry.get("applied_trade_ids", [])):
+            if getattr(self, "_risk_checkpoint_pending", False):
+                self._persist_risk_checkpoint()
+            return
+        receipts = getattr(self, "exit_fill_receipts", {})
+        receipt_key = self._exit_fill_key(event.trading_pair, str(event.order_id), trade_id) if trade_id else None
+        recorded = receipts.get(receipt_key) if receipt_key else None
+        if recorded is not None:
+            if (Decimal(recorded["price"]) != event.price or Decimal(recorded["amount"]) != event.amount
+                    or recorded["side"] != event.trade_type.name):
+                raise RuntimeError("Duplicate flatten trade has conflicting economic evidence")
+            fee = event.trade_fee.fee_amount_in_token(
+                event.trading_pair, event.price, event.amount, self.config.quote_asset)
+            if not fee.is_finite() or Decimal(recorded["fee_quote"]) != fee:
+                raise RuntimeError("Duplicate flatten trade has conflicting fee evidence")
+            if getattr(self, "_risk_checkpoint_pending", False):
+                self._persist_risk_checkpoint()
+            return
+        if getattr(self, "_flatten_submission_pair", None) == event.trading_pair:
+            self._pending_flatten_fill_events = getattr(self, "_pending_flatten_fill_events", {})
+            self._pending_flatten_fill_events.setdefault(event.trading_pair, []).append(event)
+            return
+        flatten_pair = next((pair for pair, order_id in getattr(self, "flatten_order_ids", {}).items()
+                             if str(order_id) == str(event.order_id)), None)
+        if flatten_pair is not None:
+            if flatten_pair != event.trading_pair:
+                raise RuntimeError("Flatten callback trading pair differs from its durable intent")
+            intent = getattr(self, "flatten_intents", {}).get(flatten_pair)
+            if not intent or intent.get("legacy_checkpoint") is True:
+                raise RuntimeError("Flatten callback lacks a verified durable intent")
+            if not trade_id:
+                intent["state"] = "UNKNOWN"
+                self._persist_risk_checkpoint()
+                raise RuntimeError("Flatten callback lacks an exchange trade identity")
+            if (event.trade_type != TradeType.SELL or not event.amount.is_finite() or event.amount <= 0
+                    or not event.price.is_finite() or event.price <= 0 or event.amount > ledger.base
+                    or Decimal(str(intent.get("applied_amount", "0"))) + event.amount
+                    > Decimal(str(intent["requested_amount"]))):
+                raise RuntimeError("Flatten callback exceeds proved owned inventory or order quantity")
         shared_terminal_fill = False
         if getattr(self.config, "shared_account_protocol_enabled", False):
             shared = self._shared_funding()
@@ -3091,11 +3475,13 @@ class LivePortfolioGrid(StrategyV2Base):
                     self._pending_reentry_fill_events = {}
                 self._pending_reentry_fill_events.setdefault(event.trading_pair, []).append(event)
             return
+        verified_fee = True
         try:
             fee = event.trade_fee.fee_amount_in_token(
                 event.trading_pair, event.price, event.amount, self.config.quote_asset
             )
         except Exception as exc:
+            verified_fee = False
             order_type = str(getattr(event.order_type, "name", event.order_type)).upper()
             fallback_rate = (
                 self.config.taker_fee_rate
@@ -3140,6 +3526,14 @@ class LivePortfolioGrid(StrategyV2Base):
                 base_fee += event.amount * percent
         base_fee_quote = min(fee, base_fee * event.price)
         accounting_quote_fee = max(fee - base_fee_quote, Decimal("0"))
+        if flatten_pair is not None and (
+            not verified_fee or not fee.is_finite() or fee < 0
+            or Decimal(str(getattr(event.trade_fee, "percent", "0"))) != 0
+            or any(str(item.token) != self.config.quote_asset for item in getattr(event.trade_fee, "flat_fees", ()))
+        ):
+            intent["state"] = "UNKNOWN"
+            self._persist_risk_checkpoint()
+            raise RuntimeError("Flatten callback fee requires original TradeFill verification")
         if getattr(self.config, "shared_account_protocol_enabled", False):
             shared = self._shared_funding()
             reservation = shared.reservation_for_order(self._SHARED_OWNER, str(event.order_id))
@@ -3155,6 +3549,10 @@ class LivePortfolioGrid(StrategyV2Base):
                 self._SHARED_OWNER, intent_id, event.trading_pair + ":" + trade_id,
                 quote_delta, accounting_quote_fee,
             ):
+                if flatten_pair is not None:
+                    intent["state"] = "UNKNOWN"
+                    self._persist_risk_checkpoint()
+                    raise RuntimeError("Shared exit cursor is ahead of the local accounting checkpoint")
                 if shared_terminal_fill:
                     ledger.open_order_ids.discard(event.order_id)
                 return  # Already accounted by the shared durable trade cursor.
@@ -3184,10 +3582,6 @@ class LivePortfolioGrid(StrategyV2Base):
             )
             intent["state"] = "PARTIALLY_FILLED"
             self._persist_reentry_intent_checkpoint()
-        flatten_pair = next(
-            (pair for pair, order_id in self.flatten_order_ids.items() if order_id == event.order_id),
-            None,
-        )
         if flatten_pair is not None:
             state = (
                 self.portfolio_recovery
@@ -3208,19 +3602,33 @@ class LivePortfolioGrid(StrategyV2Base):
                 "slippage_bps": str(slippage_bps),
                 "signal_to_fill_seconds": self.current_timestamp - float(state.get("triggered_at") or self.current_timestamp),
             }
+            if not hasattr(self, "exit_fill_receipts"):
+                self.exit_fill_receipts = {}
+            self.exit_fill_receipts[receipt_key] = {
+                "pair": flatten_pair, "order_id": str(event.order_id), "trade_id": trade_id,
+                "side": "SELL", "price": str(event.price), "amount": str(event.amount),
+                "fee_quote": str(accounting_quote_fee), "recorded_at": float(self.current_timestamp),
+            }
+            intent["applied_trade_ids"] = sorted(set(intent.get("applied_trade_ids", [])) | {trade_id})
+            intent["applied_amount"] = str(Decimal(str(intent.get("applied_amount", "0"))) + event.amount)
+            intent["state"] = "PARTIALLY_FILLED"
+            self._persist_risk_checkpoint()
         self.notify(f"{event.trade_type.name} {event.amount:.8f} {event.trading_pair} at {event.price:.8f}")
         if shared_terminal_fill:
             ledger.open_order_ids.discard(event.order_id)
 
     def did_cancel_order(self, event: OrderCancelledEvent):
+        self._mark_flatten_terminal(event.order_id)
         self._mark_reentry_terminal(event.order_id, "CANCELLED")
         self._forget_order(event.order_id)
 
     def did_expire_order(self, event: OrderExpiredEvent):
+        self._mark_flatten_terminal(event.order_id)
         self._mark_reentry_terminal(event.order_id, "EXPIRED")
         self._forget_order(event.order_id)
 
     def did_fail_order(self, event: MarketOrderFailureEvent):
+        self._mark_flatten_terminal(event.order_id, unknown=True)
         self._mark_reentry_terminal(event.order_id, "FAILED")
         # Failure events do not expose a trading_pair. Resolve ownership and
         # capture the process-local intent before forgetting the order.
@@ -3309,6 +3717,21 @@ class LivePortfolioGrid(StrategyV2Base):
             self._persist_reentry_intent_checkpoint()
             return
 
+    def _mark_flatten_terminal(self, order_id: str, *, unknown: bool = False) -> None:
+        submission = getattr(self, "_flatten_submission_pair", None)
+        if submission is not None:
+            self._pending_flatten_terminal_events = getattr(self, "_pending_flatten_terminal_events", {})
+            self._pending_flatten_terminal_events.setdefault(submission, []).append((str(order_id), unknown))
+            return
+        for intent in getattr(self, "flatten_intents", {}).values():
+            if str(intent.get("order_id") or "") == str(order_id):
+                if intent.get("state") == "COMPLETED":
+                    return
+                intent.update(state="UNKNOWN" if unknown else "TERMINAL_PENDING_RECONCILIATION",
+                              terminal_observed_at=float(self.current_timestamp))
+                self._persist_risk_checkpoint()
+                return
+
     def _owned_order_pair(self, order_id: str) -> str | None:
         pairs = [
             pair for pair, ledger in self.ledgers.items()
@@ -3354,6 +3777,7 @@ class LivePortfolioGrid(StrategyV2Base):
         self._forget_order(event.order_id)
 
     def did_complete_sell_order(self, event: SellOrderCompletedEvent):
+        self._mark_flatten_terminal(event.order_id)
         if self._is_ordinary_grid_order(event.order_id):
             pair = self._completed_order_pair(event)
             if pair is not None:
@@ -3469,6 +3893,12 @@ class LivePortfolioGrid(StrategyV2Base):
                 for pair, order_id in state.get("flatten_order_ids", {}).items()
                 if pair in restored
             }
+            self.flatten_intents = deepcopy(state.get("flatten_intents", {}))
+            self.exit_fill_receipts = deepcopy(state.get("exit_fill_receipts", {}))
+            self.continuous_risk_states = deepcopy(state.get("continuous_risk_states", {}))
+            self.continuous_risk = deepcopy(state.get("continuous_risk", {}))
+            if not all(isinstance(value, dict) for value in (self.flatten_intents, self.exit_fill_receipts)):
+                raise ValueError("invalid persisted risk checkpoint metadata")
             self.reentry_order_ids = {
                 pair: str(order_id)
                 for pair, order_id in state.get("reentry_order_ids", {}).items()
@@ -3604,6 +4034,10 @@ class LivePortfolioGrid(StrategyV2Base):
             "portfolio_recovery": self.portfolio_recovery,
             "pending_flatten": sorted(self.pending_flatten),
             "flatten_order_ids": self.flatten_order_ids,
+            "flatten_intents": getattr(self, "flatten_intents", {}),
+            "exit_fill_receipts": getattr(self, "exit_fill_receipts", {}),
+            "continuous_risk_states": getattr(self, "continuous_risk_states", {}),
+            "continuous_risk": getattr(self, "continuous_risk", {}),
             "reentry_order_ids": self.reentry_order_ids,
             "reentry_intents": self.reentry_intents,
             "pending_inventory_exit": sorted(self.pending_inventory_exit),
@@ -3690,10 +4124,7 @@ class LivePortfolioGrid(StrategyV2Base):
         }
         target = Path(self.config.runtime_state_file)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as output:
-            json.dump(state, output, indent=2, ensure_ascii=True)
-            temporary = output.name
-        Path(temporary).replace(target)
+        self._write_risk_checkpoint(target, state)
 
     def notify(self, message: str):
         self.log_with_clock(logging.WARNING, message)

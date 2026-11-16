@@ -25,6 +25,7 @@ from management_bot import parameter_display, scheduled_display
 from management_bot.parameter_display import permission_cn as _permission_cn, state_cn as _state_cn
 from management_bot import trading_view
 from management_bot import simple_audit_view
+from management_bot import recovery_reviews
 from html import escape
 
 
@@ -137,7 +138,8 @@ class TradingManagementBot:
             settings.stocks_api_password,
         )
         self.contracts = ContractReader(
-            settings.grid_guard_path, settings.dca_guard_path, settings.inventory_path
+            settings.grid_guard_path, settings.dca_guard_path, settings.inventory_path,
+            settings.reports_root / "guard_contracts" / "runtime_risk.json",
         )
         self.reports = OperationsReportReader(
             settings.trading_status_path,
@@ -470,7 +472,7 @@ class TradingManagementBot:
                 warnings.append(f"{bot_name}：{summary}；{impact}")
 
         snapshot = self.contracts.snapshot()
-        for error in snapshot["errors"]:
+        for error in ContractReader.errors_for_strategy(snapshot, "grid"):
             blockers.append(f"风控合同不可用：{error}")
 
         lines = ["⚠️ 当前异常"]
@@ -1662,13 +1664,51 @@ class TradingManagementBot:
             return f"✅ 减仓请求已处理\n{_safe_text(result)}", self._back("s:positions")
         raise ValueError("未知确认动作")
 
+    def _risk_review_material(self, key: str, snapshot=None) -> dict:
+        definition = self.settings.bots[key]
+        strategy = "grid" if key == "grid" else "dca"
+        snapshot = self.contracts.snapshot() if snapshot is None else snapshot
+        try:
+            status = self.reports.status()
+            events = recovery_reviews.read_events(self.settings.reports_root / "risk_history.sqlite", strategy)
+            return recovery_reviews.build_review(strategy, definition["bot_name"], snapshot, status, events, now=time.time())
+        except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, ServiceError):
+            content = {"strategy": strategy, "bot": definition["bot_name"], "budgets": {}, "checks": {}}
+            return {"ready": False, "missing": ["当前完整风险材料"], "content": content, "sha256": ""}
+
+    def _risk_review_page(self, key: str, snapshot=None) -> tuple[str, list]:
+        review = self._risk_review_material(key, snapshot)
+        rows = [[("刷新复核材料", "rr:" + key), ("返回", "m:maint:" + key)]]
+        if review["ready"]:
+            rows.insert(0, [("申请人工复核（未恢复交易）", "rq:" + key)])
+        return RichText(recovery_reviews.render(review)), rows
+
+    def _confirm_risk_review(self, session: dict, *, user_id: int, chat_id: int, message_id: int) -> tuple[str, list]:
+        key = session["payload"]["key"]
+        review = self._risk_review_material(key)
+        if not review["ready"] or review["sha256"] != session["payload"]["material_sha256"]:
+            return "复核资料已变化或不再可信，原确认已失效；未提交申请、未恢复交易。", [[("重新查看", "rr:" + key)]]
+        result = recovery_reviews.record_request(
+            self.settings.state_dir / "risk_budget_reviews", review, session_id=session["session_id"],
+            user_id=user_id, chat_id=chat_id, message_id=message_id, now=time.time(),
+        )
+        self.store.audit("RISK_BUDGET_REVIEW_REQUESTED", user_id=user_id, chat_id=chat_id,
+                         details={"request_id": result["request_id"], "material_sha256": review["sha256"],
+                                  "status": result["status"], "execution_authorized": False})
+        return ("人工复核申请已记录：待复核，未恢复交易。\n"
+                "当前没有自动恢复执行器；历史损失与 HWM、模型/宏观/Guard 限制均保留。\n"
+                "真正恢复还需明确批准新预算及后端执行。", self._back("m:maintenance"))
+
     def _maintenance_action(self, key: str, action: str) -> tuple[str, list]:
         definition = self.settings.bots[key]
         if action == "view":
             return self._maintenance_menu(key)
         if action in {"stop", "start", "restart"}:
+            snapshot = self.contracts.snapshot()
+            if action in {"start", "restart"} and recovery_reviews.needs_review("grid" if key == "grid" else "dca", snapshot):
+                return self._risk_review_page(key, snapshot)
             allowed, reason = ContractReader.resume_allowed(
-                "grid" if key == "grid" else "dca", self.contracts.snapshot()
+                "grid" if key == "grid" else "dca", snapshot
             )
             if action in {"start", "restart"} and not allowed:
                 return f"⛔ 当前不能恢复/重启交易\n原因：{reason}", self._back(f"m:maint:{key}")
@@ -1683,7 +1723,10 @@ class TradingManagementBot:
         if action not in {"stop","start","restart"}:
             raise ValueError("未知维护动作")
         if action in {"start","restart"}:
-            allowed, reason = ContractReader.resume_allowed("grid" if key=="grid" else "dca", self.contracts.snapshot())
+            snapshot = self.contracts.snapshot()
+            if recovery_reviews.needs_review("grid" if key == "grid" else "dca", snapshot):
+                return self._risk_review_page(key, snapshot)
+            allowed, reason = ContractReader.resume_allowed("grid" if key=="grid" else "dca", snapshot)
             if not allowed:
                 return "⛔ 当前风控阻止恢复／重启："+reason, self._back("m:maintenance")
         if not self.settings.mutations_enabled:
@@ -1795,6 +1838,30 @@ class TradingManagementBot:
                 else:
                     self.store.update_session(session['session_id'],step='consumed')
                     text,rows=self._confirm_maintenance(session['payload']['key'],session['payload']['action'],request_id=session['session_id'])
+            elif data.startswith("rr:"):
+                self.store.clear_sessions(user_id, chat_id)
+                text, rows = self._risk_review_page(data.split(":", 1)[1])
+            elif data.startswith("rq:"):
+                key = data.split(":", 1)[1]
+                review = self._risk_review_material(key)
+                self.store.clear_sessions(user_id, chat_id)
+                if not review["ready"]:
+                    text, rows = self._risk_review_page(key)
+                else:
+                    session = self.store.create_session(user_id, chat_id, "risk_budget_review", message_id)
+                    self.store.update_session(session["session_id"], step="confirm", payload={
+                        "key": key, "material_sha256": review["sha256"],
+                    })
+                    text = RichText(recovery_reviews.render(review) + "\n\n确认提交人工复核申请？此确认不批准新预算、不恢复交易。")
+                    rows = [[("确认申请（仅待复核）", "rc:" + session["session_id"]), ("取消", "m:maintenance")]]
+            elif data.startswith("rc:"):
+                session = self.store.get_session(data.split(":", 1)[1])
+                if (not session or session["flow"] != "risk_budget_review" or session["step"] != "confirm"
+                        or session["user_id"] != user_id or session["chat_id"] != chat_id or session["message_id"] != message_id):
+                    text, rows = "复核确认已失效；未提交申请、未恢复交易。", self._back("m:maintenance")
+                else:
+                    self.store.update_session(session["session_id"], step="consumed")
+                    text, rows = self._confirm_risk_review(session, user_id=user_id, chat_id=chat_id, message_id=message_id)
             elif data == "s:new:order":
                 text, rows = self._new_stock_session("stock_order", user_id, chat_id, message_id)
             elif data == "s:new:position":
