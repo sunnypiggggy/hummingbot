@@ -30,12 +30,12 @@ except ModuleNotFoundError:
 
 try:
     from telegram_notifications import (
-        RuntimeErrorChannel, TelegramChannelClient, TelegramOutbox, append_event, build_event,
+        ChannelEventContext, RuntimeErrorChannel, TelegramChannelClient, TelegramOutbox, append_event, build_event,
         format_event, render_mobile_profit_card,
     )
 except ModuleNotFoundError:
     from live_guard.telegram_notifications import (
-        RuntimeErrorChannel, TelegramChannelClient, TelegramOutbox, append_event, build_event,
+        ChannelEventContext, RuntimeErrorChannel, TelegramChannelClient, TelegramOutbox, append_event, build_event,
         format_event, render_mobile_profit_card,
     )
 try:
@@ -1012,6 +1012,7 @@ class UnifiedTelegramReporting:
         self.output = dca_state / "telegram"
         self.output.mkdir(parents=True, exist_ok=True)
         self.events = dca_state / "telegram_events.jsonl"
+        self.channel_event_context = ChannelEventContext(self.bots_path, self.dca_state)
         channel_id = os.getenv("TELEGRAM_NOTIFY_CHANNEL_ID", "")
         self.outbox = TelegramOutbox(
             self.output / "telegram_outbox.sqlite", channel_id=channel_id,
@@ -1531,8 +1532,12 @@ class UnifiedTelegramReporting:
         sources = [self.events, self.grid_state / "telegram_events.jsonl"]
         sources.append(Path("/workspace/stock-reports/telegram_events.jsonl"))
         sources.extend(self.bots_path.glob("instances/*/data/telegram_events.jsonl"))
+        self.channel_event_context.observe_grid()
         for source in sources:
-            self.outbox.ingest(Path(source), attachment_builder=self.parameter_worker.schedule)
+            self.outbox.ingest(
+                Path(source), attachment_builder=self.parameter_worker.schedule,
+                event_context=self.channel_event_context.annotate,
+            )
         worker = self.parameter_worker.poll()
         sent = self.outbox.drain(self.client) if self.enabled and self.client is not None else 0
         evidence_receipts = self.parameter_worker.finalize_delivery_receipts()

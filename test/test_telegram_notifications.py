@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import time
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from live_guard.telegram_notifications import (
+    ChannelEventContext,
     MARKDOWN_MESSAGE_PREFIX,
     RuntimeErrorChannel,
     TelegramChannelClient,
@@ -110,6 +112,80 @@ def test_grid_model_refresh_separates_data_readiness_from_model_release():
         assert "普通交易会继续受限" in message
         assert value["action"] not in message and value["reason"] not in message
         assert value["mechanism"] == "v22_weekly_buy_gate"
+
+
+def test_report_uses_adjacent_verified_grid_hours_to_label_legacy_events(tmp_path):
+    boundary = int(datetime.fromisoformat("2026-11-23T01:00:00+00:00").timestamp())
+    effective = boundary + 300
+    report = ChannelEventContext(tmp_path / "bots", tmp_path / "dca")
+    report.grid_state.parent.mkdir(parents=True)
+
+    def observed(hour, at, v22_id, *, native_hour=None, native_buy=True, v23_buy=True):
+        ready = {
+            "enabled": True, "healthy": True, "buy_enabled": v23_buy,
+            "signal_ts": hour, "generated_at": at - 1, "release_sha256": "a" * 64,
+        }
+        native = {"signal_ts": native_hour if native_hour is not None else hour,
+                  "event_id": v22_id, "v22_buy_enabled": native_buy, "btc_v23": ready}
+        report.grid_state.write_text(json.dumps({
+            "technical_buy_gate": {"pairs": {"BTC-FDUSD": {"healthy": True, "signal": native}}},
+        }), encoding="utf-8")
+        os.utime(report.grid_state, (at, at))
+        report.observe_grid(now=at)
+
+    payload = event(
+        source="grid-live-strategy", transition="RECOVERED", reason="long_risk_gate_clear",
+        action="xgboost_buy_gate_recovered_immediate_refresh",
+        occurred_at="2026-11-23T01:05:07.004357+00:00", correlation_id="next-hour",
+    )
+    unresolved = dict(payload)
+    report.annotate(unresolved)
+    assert "模型买入限制已解除" in format_event(unresolved)
+
+    # v22 can publish the new closed hour before BTC v23 is allowed to act on it.
+    observed(boundary - 3600, effective - 20, "next-hour", native_hour=boundary)
+    observed(boundary, effective + 12, "next-hour")
+    source = tmp_path / "alerts.jsonl"
+    append_event(source, payload)
+    outbox = TelegramOutbox(tmp_path / "outbox.sqlite")
+    assert outbox.ingest(source, event_context=report.annotate) == 1
+    queued = outbox.connection.execute("select text from outbox").fetchone()[0]
+    outbox.close()
+    assert "BTC v23 本小时信号已就绪" in queued
+    assert json.loads(source.read_text(encoding="utf-8")) == payload
+
+    observed(boundary - 3600, effective - 20, "previous-hour", v23_buy=False)
+    v23_released = dict(payload)
+    report.annotate(v23_released)
+    assert "BTC v23 买入限制已解除" in format_event(v23_released)
+    mismatched = {**payload, "correlation_id": "previous-hour"}
+    report.annotate(mismatched)
+    assert "模型买入限制已解除" in format_event(mismatched)
+
+
+def test_report_requires_matching_controller_evidence_for_legacy_dca_permissions(tmp_path):
+    report = ChannelEventContext(tmp_path / "bots", tmp_path / "dca")
+    report.dca_state.parent.mkdir()
+    payload = event(
+        source="dca-live-guard", strategy="dca", bot="dca-live-btcusdt-200", pair="BTC-USDT",
+        transition="RECOVERED", action="await_remaining_gates",
+        occurred_at="2026-11-23T01:05:07+00:00", correlation_id="current-v22-decision",
+        details={"effective_buy_enabled": True, "effective_sell_enabled": True,
+                 "recovery_phase": "ACTIVE", "execution_applied": True},
+    )
+    unchecked = dict(payload)
+    report.annotate(unchecked)
+    assert "实际买卖权限还需查看机器人状态" in format_event(unchecked)
+
+    row = {
+        "pair": "BTC-USDT", "v22_event_id": "current-v22-decision", "controller_applied": True,
+        "buy_enabled": True, "sell_enabled": True, "reasons": {"recovery_phase": "ACTIVE"},
+    }
+    report.dca_state.write_text(json.dumps({"gate_aggregate": {"bots": {payload["bot"]: row}}}), encoding="utf-8")
+    recorded = datetime.fromisoformat("2026-11-23T01:05:09+00:00").timestamp()
+    os.utime(report.dca_state, (recorded, recorded))
+    report.annotate(payload)
+    assert "普通买入已放行，普通卖出已放行" in format_event(payload)
 
 
 def test_param_publish_waits_for_delivery_and_does_not_claim_orders_have_changed():
@@ -773,7 +849,7 @@ def test_profit_png_failure_does_not_block_event_ingest_or_mark_slot(tmp_path):
         def mark_slot(self, slot):
             self.marked = True
 
-        def ingest(self, source, attachment_builder=None):
+        def ingest(self, source, attachment_builder=None, event_context=None):
             self.ingested.append(Path(source))
 
         def drain(self, client):
@@ -809,6 +885,7 @@ def test_profit_png_failure_does_not_block_event_ingest_or_mark_slot(tmp_path):
     reporting.inventory_status_path = tmp_path / "inventory" / "account_inventory_status.json"
     reporting.grid_state = tmp_path / "grid"
     reporting.bots_path = tmp_path / "bots"
+    reporting.channel_event_context = ChannelEventContext(reporting.bots_path, reporting.dca_state)
     reporting.outbox = FakeOutbox()
     reporting.parameter_worker = FakeWorker()
     reporting.management_parameters = FakePublisher()

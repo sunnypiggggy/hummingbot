@@ -479,6 +479,11 @@ RISK_NAMES = {
 }
 REENTRY_ACTIONS = {"risk_reentry_complete", "recoverable_reentry_complete", "portfolio_reentry_committed"}
 GRID_MODEL_REFRESH = "xgboost_buy_gate_recovered_immediate_refresh"
+GRID_BTC_PAIR = "BTC-FDUSD"
+GRID_LIVE_BOT = "grid-live-fdusd-400"
+MODEL_HOUR_SECONDS = 3600
+V23_SIGNAL_DELAY_SECONDS = 300
+ALERT_EVIDENCE_WINDOW_SECONDS = 150
 ALERT_ZONE = ZoneInfo("Asia/Taipei")
 STRATEGY_LABELS = {
     "grid": "Grid", "dca": "DCA", "grid+dca": "Grid / DCA",
@@ -519,6 +524,123 @@ ALERT_REASONS = {
 def _alert_details(event: Mapping[str, Any]) -> Mapping[str, Any]:
     details = event.get("details")
     return details if isinstance(details, Mapping) else {}
+
+
+def _read_notification_state(path: Path) -> tuple[float, dict[str, Any]]:
+    try:
+        with path.open(encoding="utf-8") as stream:
+            written_at = os.fstat(stream.fileno()).st_mtime
+            row = json.load(stream)
+        if isinstance(row, dict):
+            return written_at, row
+    except (OSError, ValueError):
+        pass
+    return 0.0, {}
+
+
+def _state_section(row: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    found = row.get(key)
+    return found if isinstance(found, Mapping) else {}
+
+
+class ChannelEventContext:
+    """Use published execution evidence to label events from older producers."""
+
+    def __init__(self, bots_path: Path, dca_state: Path) -> None:
+        self.grid_state = bots_path / "instances" / GRID_LIVE_BOT / "data" / "live_grid_runtime_state.json"
+        self.dca_state = dca_state / "guard_state.json"
+        self.grid_hours: dict[int, dict[str, Any]] = {}
+
+    def observe_grid(self, *, now: float | None = None) -> None:
+        observed, state = _read_notification_state(self.grid_state)
+        now = time.time() if now is None else now
+        if not 0 <= now - observed <= ALERT_EVIDENCE_WINDOW_SECONDS:
+            return
+        technical = _state_section(state, "technical_buy_gate")
+        pair = _state_section(_state_section(technical, "pairs"), GRID_BTC_PAIR)
+        native = _state_section(pair, "signal")
+        v23 = _state_section(native, "btc_v23")
+        closed_hour = int(observed // MODEL_HOUR_SECONDS) * MODEL_HOUR_SECONDS
+        hour = int((observed - V23_SIGNAL_DELAY_SECONDS) // MODEL_HOUR_SECONDS) * MODEL_HOUR_SECONDS
+        if (
+            pair.get("healthy") is not True
+            or v23.get("enabled") is not True or v23.get("healthy") is not True
+            or native.get("signal_ts") not in (closed_hour, closed_hour - MODEL_HOUR_SECONDS)
+            or v23.get("signal_ts") != hour
+            or not isinstance(native.get("event_id"), str) or not native["event_id"]
+            or not re.fullmatch(r"[a-f0-9]{64}", str(v23.get("release_sha256") or ""))
+            or type(v23.get("generated_at")) is not int
+            or not hour + V23_SIGNAL_DELAY_SECONDS <= v23["generated_at"] <= observed
+            or not 0 <= observed - v23["generated_at"] <= 90
+            or type(native.get("v22_buy_enabled")) is not bool
+            or type(v23.get("buy_enabled")) is not bool
+        ):
+            return
+        self.grid_hours[hour] = {
+            "observed": observed, "v22_id": native["event_id"], "v23_release": v23["release_sha256"],
+            "v22_buy": native["v22_buy_enabled"], "v23_buy": v23["buy_enabled"],
+        }
+        for previous in sorted(self.grid_hours)[:-2]:
+            self.grid_hours.pop(previous)
+
+    def annotate(self, event: dict[str, Any]) -> None:
+        try:
+            occurred = datetime.fromisoformat(str(event.get("occurred_at")).replace("Z", "+00:00"))
+            if occurred.tzinfo is None:
+                return
+            when = occurred.timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return
+        details = dict(_alert_details(event))
+        if (
+            event.get("source") == "grid-live-strategy" and event.get("pair") == GRID_BTC_PAIR
+            and event.get("action") == GRID_MODEL_REFRESH and "released_models" not in details
+        ):
+            self._annotate_grid(event, details, when)
+        elif (
+            event.get("source") == "dca-live-guard"
+            and event.get("mechanism") == "v22_weekly_buy_gate"
+            and event.get("action") in {"aggregate_gate_blocks_orders", "await_remaining_gates"}
+            and details.get("execution_applied") is True
+        ):
+            self._confirm_dca_permissions(event, details, when)
+        else:
+            return
+        event["details"] = details
+
+    def _annotate_grid(self, event: Mapping[str, Any], details: dict[str, Any], when: float) -> None:
+        hour = int((when - V23_SIGNAL_DELAY_SECONDS) // MODEL_HOUR_SECONDS) * MODEL_HOUR_SECONDS
+        effective = hour + V23_SIGNAL_DELAY_SECONDS
+        previous = self.grid_hours.get(hour - MODEL_HOUR_SECONDS)
+        current = self.grid_hours.get(hour)
+        if (
+            previous is None or current is None
+            or not 0 <= when - effective <= ALERT_EVIDENCE_WINDOW_SECONDS
+            or not 0 < effective - previous["observed"] <= ALERT_EVIDENCE_WINDOW_SECONDS
+            or not 0 <= current["observed"] - when <= ALERT_EVIDENCE_WINDOW_SECONDS
+            or previous["v23_release"] != current["v23_release"]
+            or current["v22_id"] != event.get("correlation_id")
+            or not (current["v22_buy"] and current["v23_buy"])
+        ):
+            return
+        released = [name for key, name in (("v22_buy", "v22"), ("v23_buy", "btc_v23")) if not previous[key]]
+        details["released_models"] = released
+        if not released:
+            details["v23_data_restored"] = True
+
+    def _confirm_dca_permissions(self, event: Mapping[str, Any], details: dict[str, Any], when: float) -> None:
+        observed, state = _read_notification_state(self.dca_state)
+        aggregate = _state_section(state, "gate_aggregate")
+        row = _state_section(_state_section(aggregate, "bots"), str(event.get("bot")))
+        same_update = (
+            0 <= observed - when <= ALERT_EVIDENCE_WINDOW_SECONDS
+            and row.get("pair") == event.get("pair")
+            and row.get("v22_event_id") == event.get("correlation_id")
+            and _state_section(row, "reasons").get("recovery_phase") == details.get("recovery_phase")
+            and row.get("buy_enabled") is details.get("effective_buy_enabled")
+            and row.get("sell_enabled") is details.get("effective_sell_enabled")
+        )
+        details["execution_applied"] = row.get("controller_applied") if same_update else None
 
 
 def _alert_time(value: Any) -> str:
@@ -1321,7 +1443,8 @@ class TelegramOutbox:
         self.connection.close()
 
     def ingest(self, source: Path, *,
-               attachment_builder: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None) -> int:
+               attachment_builder: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+               event_context: Callable[[dict[str, Any]], None] | None = None) -> int:
         source_key = str(source.resolve())
         row = self.connection.execute(
             "SELECT offset FROM source_cursor WHERE source_path=?", (source_key,),
@@ -1349,6 +1472,8 @@ class TelegramOutbox:
                 offset = stream.tell()
                 if event.get("schema") != SCHEMA or not mechanism_enabled(str(event.get("mechanism"))):
                     continue
+                if event_context is not None:
+                    event_context(event)
                 if attachment_builder is not None:
                     try:
                         event["attachments"] = [
