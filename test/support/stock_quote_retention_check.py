@@ -29,7 +29,7 @@ async def check():
     store=CompactQuoteStore(s)
     await store.initialize(db)
     await db.execute(f"TRUNCATE {s}.paper_quote_events,{s}.paper_trades,{s}.paper_quote_latest,"
-                     f"{s}.paper_quote_summaries,{s}.paper_fill_quote_evidence,{s}.paper_quote_migration,{s}.paper_equity_snapshots")
+                     f"{s}.paper_fill_quote_evidence,{s}.paper_quote_migration,{s}.paper_equity_snapshots")
     now=datetime.now(timezone.utc)
     def quote(at,ask="101"):
         return PaperQuote.from_payload(dict(symbol="AAPL",bid="100",ask=ask,bidQty="1",askQty="0.5",eventTime=at.timestamp()))
@@ -50,7 +50,7 @@ async def check():
     assert not await restarted.accept(db,"run",fresh)
     assert await restarted.accept(db,"run",quote(now,"102"))
     assert not await restarted.accept(db,"run",quote(now-timedelta(seconds=1)))
-    # Crash/rollback does not advance watermark or add summary samples.
+    # Crash/rollback does not advance the quote watermark.
     future=quote(now+timedelta(seconds=1))
     try:
         async with db.transaction():
@@ -73,7 +73,7 @@ async def check():
     receipt=await verify(db)
     assert receipt["safe_to_reclaim"],receipt
     assert await db.fetchval(f"SELECT count(*) FROM {s}.paper_fill_quote_evidence WHERE event_id=$1",old.event_id) == 1
-    assert await db.fetchval(f"SELECT count(*) FROM {s}.paper_quote_summaries WHERE seconds=3600") == 1
+    assert await db.fetchval("SELECT to_regclass($1)::text", f"{s}.paper_quote_summaries") is None
     await db.execute(f"TRUNCATE {s}.paper_quote_events")
     assert not await store.accept(db,"run",fresh)
     value=await store.maintenance(db)

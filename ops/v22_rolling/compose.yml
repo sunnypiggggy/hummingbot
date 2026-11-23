@@ -1,0 +1,33 @@
+services:
+  sunnypiggy-trade-bot:
+    environment:
+      V22_ROLLING_ROOT: /rolling
+    volumes:
+      - ${V22_ROLLING_DATA:-./v22-rolling-evidence}/requests:/rolling/requests
+      - ${V22_ROLLING_DATA:-./v22-rolling-evidence}/results:/rolling/results:ro
+      - ${V22_ROLLING_DATA:-./v22-rolling-evidence}/status:/rolling/status:ro
+
+  v22-rolling-evidence:
+    image: ${V22_ROLLING_IMAGE:-hummingbot/v22-rolling-evidence:local}
+    profiles: [telegram]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cpus: 0.80
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 64
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=96m,mode=1777"]
+    networks: [rolling-market-data]
+    volumes:
+      - ${V22_ROLLING_DATA:-./v22-rolling-evidence}/requests:/rolling/requests:ro
+      - ${V22_ROLLING_DATA:-./v22-rolling-evidence}/results:/rolling/results
+      - ${V22_ROLLING_DATA:-./v22-rolling-evidence}/status:/rolling/status
+      - ${V22_ROLLING_DATA:-./v22-rolling-evidence}/cache:/cache
+      - ${V22_ROLLING_DATA:-./v22-rolling-evidence}/seed:/seed:ro
+      - ./release_packages/ethbtc-forced-exit/releases:/releases/releases:ro
+networks:
+  rolling-market-data: {}

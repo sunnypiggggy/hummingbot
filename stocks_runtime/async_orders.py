@@ -119,6 +119,10 @@ class AsyncStocksOrderScheduler:
         symbol = pair.rsplit("-", 1)[0]
         price = Decimal(str(config.get("price") or config.get("entry_price") or self.policy.prices.get(symbol, 0)))
         amount = Decimal(str(config.get("amount", 0)))
+        if price <= 0 and amount > 0 and quote_budget is not None and config.get("market_total_budget"):
+            # The authorized principal is enough to reserve a market buy.
+            # Actual sizing still waits for the next regular-session ask.
+            price = Decimal(quote_budget) / amount
         if amount <= 0 or price <= 0:
             raise ValueError("queued order requires a positive reference quantity and price for reservation")
         basis = "QUOTE_BUDGET" if quote_budget is not None else "FIXED_SHARES"

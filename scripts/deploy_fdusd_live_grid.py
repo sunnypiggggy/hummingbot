@@ -378,6 +378,8 @@ def main() -> int:
                  scripts_dir / "grid_macro_gate.py")
     shutil.copy2(Path(__file__).with_name("grid_xgboost_risk_gate.py"),
                  scripts_dir / "grid_xgboost_risk_gate.py")
+    shutil.copy2(Path(__file__).with_name("btc_v23_buy_guard.py"),
+                 scripts_dir / "btc_v23_buy_guard.py")
     shutil.copy2(Path(__file__).with_name("risk_recovery.py"),
                  scripts_dir / "risk_recovery.py")
     shutil.copy2(Path(__file__).with_name("continuous_risk_budget.py"),

@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title><!--TITLE--></title>
+  <style>
+    :root {
+      --ink:#203247; --sub:#526577; --muted:#647587; --navy:#304f73;
+      --line:#d9e1e8; --faint:#ebeff3; --paper:#fff; --ground:#f4f6f8;
+      --v22:#3268a8; --v23:#ae5b19; --v22-risk:#4f82b5; --v23-risk:#d18b3d; --v23-extra:#a65319;
+      --rise:#186651; --fall:#a34036;
+      --font:Inter,"Source Sans 3","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif;
+      color-scheme:light; font-family:var(--font); font-size:15px; color:var(--ink);
+      background:var(--ground); -webkit-text-size-adjust:100%;
+    }
+    *,*::before,*::after {box-sizing:border-box}
+    body {margin:0; line-height:1.55}
+    button,select,input {font:inherit}
+    button,select,label[for="risk"],summary {cursor:pointer}
+    button,select {line-height:1.25}
+    button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible {
+      outline:3px solid #086ab0; outline-offset:3px;
+    }
+    .wrap {width:min(1456px,100%); margin-inline:auto; padding-inline:clamp(14px,3.4vw,54px)}
+    .skip {position:absolute; inset-inline-start:14px; top:-70px; z-index:20; padding:7px 12px; background:white; color:var(--ink)}
+    .skip:focus {top:7px}
+    .mast {background:var(--paper); border-top:4px solid var(--navy)}
+    .mast .wrap {display:flex; justify-content:space-between; align-items:center; gap:16px; padding-block:22px 17px}
+    h1,h2,h3,p {margin:0}
+    h1 {font-size:clamp(1.56rem,2.25vw,2.15rem); line-height:1.22; letter-spacing:-.035em; color:#213a54}
+    .subtitle {color:var(--sub); font-size:.93rem; margin-top:5px}
+    .dates {font-variant-numeric:tabular-nums; text-align:right; color:var(--sub); font-size:.84rem; white-space:nowrap}
+    .dates strong {display:block; color:var(--ink); font-weight:600; font-size:.92rem}
+    .tab-rail {background:var(--paper); border-bottom:1px solid #cbd6df}
+    #tabs {display:flex; align-items:stretch; gap:4px}
+    #tabs button {color:var(--sub); background:transparent; border:0; border-bottom:3px solid transparent;
+      border-radius:5px 5px 0 0; padding:10px 13px 9px; font-size:.90rem; font-weight:600; white-space:nowrap}
+    #tabs button:hover {color:var(--navy); background:#f0f4f8}
+    #tabs button.active,#tabs button.is-active,#tabs button[aria-pressed="true"],#tabs button[aria-selected="true"] {
+      border-bottom-color:var(--navy); color:var(--navy); background:#eaf0f6;
+    }
+    .tab-strategy {margin-right:.27em}
+    main.wrap {padding-block:16px 36px}
+    .card {background:var(--paper); border:1px solid var(--line); border-radius:8px}
+    .control-bar {display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:9px 16px;
+      padding:10px 13px; margin-bottom:10px}
+    .fields,#quick {display:flex; align-items:center; flex-wrap:wrap; gap:7px}
+    .fields {gap:8px 15px; min-width:0; max-width:100%}
+    .field {display:inline-flex; align-items:center; gap:6px; color:var(--sub); font-size:.82rem; white-space:nowrap}
+    select,.secondary,#quick button {border:1px solid #c7d2dc; border-radius:5px; color:var(--ink); background:#fff}
+    select {max-width:100%; padding:5px 4px 5px 7px; min-height:31px; font-size:.86rem}
+    .secondary,#quick button {padding:5px 9px; min-height:31px; font-size:.82rem}
+    .secondary:hover,#quick button:hover {border-color:#8ea3b5; background:#f3f6f9}
+    #quick button.active,#quick button.is-active,#quick button[aria-pressed="true"] {border-color:var(--navy); color:var(--navy); background:#eaf0f6}
+    #reset {color:var(--navy)}
+    .tick {display:inline-flex; align-items:center; gap:5px; font-size:.83rem; color:var(--sub)}
+    #risk {width:16px; height:16px; margin:0; accent-color:var(--navy)}
+    .period-meta {display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 12px; margin:7px 2px}
+    .period-meta strong {color:var(--ink); font-size:.91rem; font-weight:650}
+    .period-line {color:var(--sub); font-size:.84rem}
+    #period-caption:empty {display:none}
+    #summary {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(176px,100%),1fr)); gap:9px; margin-bottom:11px}
+    #summary:empty {display:none}
+    #summary > *,.metric {min-width:0; background:var(--paper); border:1px solid var(--line); border-radius:7px; padding:9px 13px}
+    .metric-label,.metric .label,.metric>span:first-child,.metric>small:first-child {display:block; color:var(--sub); font-size:.8rem}
+    .metric-value,.metric strong,.metric b {display:block; font-size:clamp(1.08rem,1.7vw,1.44rem); color:var(--ink);
+      font-variant-numeric:tabular-nums; font-weight:650; line-height:1.3; overflow-wrap:anywhere}
+    .metric-note,.metric .note,.metric>small:last-child {color:var(--muted); font-size:.77rem}
+    .good,.positive,.metric .good,.metric .positive {color:var(--rise)}
+    .bad,.negative,.metric .bad,.metric .negative {color:var(--fall)}
+    .chart-card {padding:12px clamp(5px,1.3vw,19px) 11px}
+    .figure-head {display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:3px 12px; padding-inline:3px}
+    h2 {font-size:1.13rem; font-weight:650; color:var(--ink); letter-spacing:-.012em}
+    #legend-key {display:flex; flex-wrap:wrap; gap:4px 6px}
+    .legend-item {display:inline-flex; align-items:center; gap:5px; min-height:30px; padding:4px 7px;
+      border:1px solid var(--line); border-radius:5px; background:#f5f8fb; color:var(--ink);
+      font-size:.8rem; white-space:nowrap}
+    .legend-item:hover {border-color:#8ea3b5; background:#eaf0f6}
+    .legend-item[aria-pressed="false"] {border-style:dashed; background:#fff; color:var(--sub)}
+    .legend-item[aria-pressed="false"] .swatch {opacity:.35}
+    .legend-item[aria-pressed="false"] .legend-label {text-decoration:line-through}
+    .legend-item:disabled {opacity:.5; cursor:default}
+    .legend-item[hidden] {display:none}
+    .swatch {display:inline-block; flex:none; width:19px; height:3px; border-radius:3px}
+    .swatch.v22 {background:var(--v22)} .swatch.v23 {background:repeating-linear-gradient(to right,var(--v23) 0 6px,transparent 6px 9px)}
+    .swatch.native-risk,.swatch.protection {width:15px; height:9px; border-radius:2px}
+    .swatch.native-risk {background:var(--v22-risk)}
+    .swatch.protection {background:linear-gradient(to right,var(--v23-risk) 55%,var(--v23-extra) 55%)}
+    .swatch.sale {width:10px; height:9px; background:var(--v23); clip-path:polygon(0 0,100% 0,50% 100%)}
+    .swatch.sale.pause {width:8px; height:8px; clip-path:none; border-radius:1px}
+    .swatch.sale.lifecycle,.swatch.recovery {width:10px; height:9px; background:linear-gradient(to right,var(--v22) 50%,var(--v23) 50%)}
+    .swatch.recovery {clip-path:polygon(50% 0,100% 100%,0 100%)}
+    .action-version.v22 {color:var(--v22)}
+    .action-version.v23 {color:var(--v23)}
+    .cursor-control {display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    .cursor-control input {flex:1 1 200px;accent-color:var(--navy)}
+    #time-reading {font-weight:600;font-variant-numeric:tabular-nums}
+    #bar-reader table {margin-top:8px}
+    #chart {width:100%; min-width:0; min-height:480px; position:relative}
+    #chart .modebar {max-width:100%}
+    #chart-caption {padding:8px 3px 0; border-top:1px solid var(--faint); color:var(--sub); font-size:.84rem}
+    #chart-caption:empty {display:none}
+    .eth-score-note {display:none; color:var(--sub); font-size:.85rem; padding:3px; margin-top:3px}
+    body:has(#tabs button[data-asset="eth"]:is(.active,.is-active,[aria-pressed="true"],[aria-selected="true"])) .eth-score-note {display:block}
+    .support {display:grid; gap:9px; margin-top:12px}
+    details>summary {padding:10px 14px; font-weight:600; font-size:.94rem; color:#2f4e6c}
+    details[open]>summary {border-bottom:1px solid var(--faint)}
+    details .inside {padding:12px 15px}
+    .table-wrap {overflow-x:auto}
+    table {border-collapse:collapse; width:100%; font-size:.87rem; font-variant-numeric:tabular-nums; text-align:left}
+    th,td {border-bottom:1px solid var(--faint); padding:8px 13px; vertical-align:top}
+    thead th {white-space:nowrap; background:#f6f8fa; color:var(--sub); font-weight:600}
+    tbody tr:last-child>* {border-bottom:0}
+    th:first-child,td:first-child {padding-left:15px}
+    tbody tr:hover {background:#f8fafc}
+    #method p {font-size:.88rem; color:var(--sub)}
+    #method p+p {margin-top:.48em}
+    #status {color:var(--sub); font-size:.85rem; margin:4px 2px}
+    #status:empty {display:none}
+    @media (max-width:800px) {
+      .mast .wrap {padding-block:14px 12px} .dates {font-size:.75rem} .dates strong {font-size:.8rem}
+      .control-bar {gap:9px; padding:9px 10px} #quick {gap:5px} .fields {gap:7px 12px}
+    }
+    @media (max-width:590px) {
+      :root {font-size:14px} .wrap {padding-inline:10px}
+      .mast .wrap {display:block} .dates {text-align:left; margin-top:6px} .dates strong {display:inline; margin-left:.4em}
+      #tabs {gap:2px} #tabs button {flex:1; min-width:0; padding:6px 1px; font-size:.82rem}
+      .tab-strategy {display:block; font-weight:500; font-size:.73rem; margin:0}
+      main.wrap {padding-block:9px 22px} .field {gap:3px} .fields {gap:6px 9px}
+      select,.secondary,#quick button {min-height:32px} .control-bar {flex-direction:column; align-items:stretch}
+      #summary {grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px}
+      #summary>* {padding:8px 10px}
+      .figure-head {align-items:flex-start} .legend-item {min-height:34px} th,td {padding:7px 10px} #chart {min-height:400px}
+    }
+    @media print {
+      :root {background:#fff} .wrap {width:100%; padding-inline:8px} .skip,.control-bar,.modebar {display:none!important}
+      .card {break-inside:avoid} #tabs button:not(.active):not([aria-pressed="true"]):not([aria-selected="true"]) {display:none}
+    }
+  </style>
+  <!--PLOTLY-->
+</head>
+<body>
+  <a class="skip" href="#chart-section">跳至回测图</a>
+  <header class="mast">
+    <div class="wrap">
+      <div>
+        <h1><!--TITLE--></h1>
+        <p class="subtitle"><!--INTRO--></p>
+      </div>
+      <p class="dates">台北时间<strong>2025-11-27 17:00 至 2026-11-22 17:00</strong></p>
+    </div>
+  </header>
+  <div class="tab-rail">
+    <div class="wrap" id="tabs" role="group" aria-label="选择策略和交易对">
+      <button type="button" data-strategy="grid" data-asset="btc"><span class="tab-strategy">Grid</span> BTC-FDUSD</button>
+      <button type="button" data-strategy="grid" data-asset="eth"><span class="tab-strategy">Grid</span> ETH-FDUSD</button>
+      <button type="button" data-strategy="dca" data-asset="btc"><span class="tab-strategy">DCA</span> BTC-USDT</button>
+      <button type="button" data-strategy="dca" data-asset="eth"><span class="tab-strategy">DCA</span> ETH-USDT</button>
+    </div>
+  </div>
+  <main class="wrap">
+    <div class="control-bar card">
+      <div class="fields">
+        <label class="field" for="period">期间 <select id="period"></select></label>
+        <label class="field" for="cost">滑点 <select id="cost">
+          <option value="2">2 基点</option><option value="4">4 基点</option>
+        </select></label>
+        <label class="field" for="scope">权益曲线 <select id="scope">
+          <option value="portfolio">组合权益</option><option value="pair">单机器人权益</option>
+        </select></label>
+        <label class="field" for="layout-mode">图表布局 <select id="layout-mode">
+          <option value="overlay" selected>同图双线</option><option value="separate">分开查看</option>
+        </select></label>
+        <label class="tick" for="risk"><input type="checkbox" id="risk" checked>两版保护期</label>
+        <button class="secondary" type="button" id="reset">重置视图</button>
+      </div>
+      <div id="quick" role="group" aria-label="快捷期间">
+        <button type="button" data-period="full">全期</button>
+        <button type="button" data-period="pre_incident" data-grid-history hidden>10/23 前验收</button>
+        <button type="button" data-period="october_review" hidden>10/13 复盘</button>
+        <button type="button" data-period="november">11 月</button>
+        <button type="button" data-period="nov12_drop">11/12–15 主跌</button>
+        <button type="button" data-period="nov18_drop">11/18–21 主跌</button>
+      </div>
+    </div>
+    <div class="period-meta"><strong>组合指标</strong><p class="period-line" id="period-caption"></p></div>
+    <section id="summary" aria-label="所选区间指标"></section>
+    <p id="status" role="status" aria-live="polite">正在加载回测数据…</p>
+    <section class="card chart-card" id="chart-section" aria-labelledby="chart-title" tabindex="-1">
+      <div class="figure-head">
+        <h2 id="chart-title">市场行情与组合表现</h2>
+        <div id="legend-key" role="group" aria-label="显示或隐藏图层">
+          <button type="button" class="legend-item" data-layer="v22" aria-controls="chart" aria-pressed="true">
+            <i class="swatch v22" aria-hidden="true"></i><span class="legend-label">v22 原生</span>
+          </button>
+          <button type="button" class="legend-item" data-layer="v23" aria-controls="chart" aria-pressed="true">
+            <i class="swatch v23" aria-hidden="true"></i><span class="legend-label"><!--CANDIDATE--></span>
+          </button>
+          <button type="button" class="legend-item" data-layer="v22Risk" aria-controls="chart" aria-pressed="true">
+            <i class="swatch native-risk" aria-hidden="true"></i><span class="legend-label">v22 保护期</span>
+          </button>
+          <button type="button" class="legend-item" data-layer="v23Risk" aria-controls="chart" aria-pressed="true" title="浅橙为继承 v22，深橙为 v23 新增">
+            <i class="swatch protection" aria-hidden="true"></i><span class="legend-label">v23 保护期</span>
+          </button>
+          <button type="button" class="legend-item" data-layer="exit" aria-controls="chart" aria-pressed="true">
+            <i class="swatch sale" aria-hidden="true"></i><span class="legend-label">BTC 新增退出</span>
+          </button>
+          <button type="button" class="legend-item" data-layer="recovery" aria-controls="chart" aria-pressed="true" hidden>
+            <i class="swatch recovery" aria-hidden="true"></i><span class="legend-label">恢复交易</span>
+          </button>
+        </div>
+      </div>
+      <p class="eth-score-note" id="eth-execution-note"><!--ETH_NOTE--></p>
+      <div id="chart" aria-label="共享时间轴的回测图" aria-describedby="chart-caption eth-execution-note"></div>
+      <p id="chart-caption"></p>
+    </section>
+    <div class="support">
+      <details class="card" id="october-gaps" hidden>
+        <summary>10 月原版 v23 的保护空档</summary>
+        <div class="table-wrap"><table aria-label="10 月保护空档">
+          <thead><tr><th scope="col">原空档 · 台北时间</th><th scope="col">时长</th><th scope="col">新版覆盖</th><th scope="col">仍无保护</th></tr></thead>
+          <tbody id="gap-rows"></tbody>
+        </table></div>
+      </details>
+      <details class="card" id="bar-reader">
+        <summary>逐五分钟查看账本</summary>
+        <div class="inside">
+          <div class="cursor-control"><label for="bar-index">账本时点</label><input id="bar-index" type="range" step="1"><output id="time-reading" for="bar-index"></output></div>
+          <div class="table-wrap"><table aria-label="所选时点账本"><thead><tr><th>所选时点</th><th>v22 原生</th><th><!--CANDIDATE--></th></tr></thead><tbody id="bar-rows"></tbody></table></div>
+        </div>
+      </details>
+      <details class="card">
+        <summary>组合区间指标明细</summary>
+        <div class="table-wrap"><table id="comparison" aria-label="组合区间指标对照">
+          <thead><tr><th scope="col">指标</th><th scope="col">v22 原生</th><th scope="col"><!--CANDIDATE--></th><th scope="col">变化</th></tr></thead>
+          <tbody id="compare-rows"></tbody>
+        </table></div>
+      </details>
+      <details class="card">
+        <summary id="execution-title">模拟保护动作</summary>
+        <div class="table-wrap"><table id="sales" aria-label="模拟保护动作">
+          <thead><tr id="execution-columns"><th scope="col">台北时间</th><th scope="col">策略</th><th scope="col">成交数量</th><th scope="col">成交价</th><th scope="col">归属或原因</th></tr></thead>
+          <tbody id="sale-rows"></tbody>
+        </table></div>
+      </details>
+      <details class="card" id="method">
+        <summary>口径与数据来源</summary>
+        <div class="inside">
+          <p>行情取自币安现货已收盘 K 线。Grid 使用 FDUSD 行情并以 FDUSD 计价，DCA 使用 USDT 行情并以 USDT 计价。两套策略的 BTC、ETH 仓位分别计入各自组合。</p>
+          <p>蓝色实线为 v22，橙色虚线为 v23。得分图的点线为模型阈值。图例按钮可分别开关曲线、保护期和动作标记。权益与回撤可切换为组合或单机器人，顶部指标与明细表按组合计算。</p>
+          <p>保护时间条共用行情时间轴。蓝色为 v22，橙色为 v23，其中浅橙表示沿用 v22 保护，深橙表示 v23 增加的覆盖。两行同时有色表示两版同时处于保护。点击时间条可查看该段起点的账本。</p>
+          <p><!--POLICY--></p>
+          <p>图中交易来自策略归属库存的离线回放。小时风控信号在收盘五分钟后进入模拟执行。筛选期间沿用之前的持仓，各期回撤按本期起始权益及之后的高点计算。</p>
+          <p><!--CONTEXT--></p>
+        </div>
+      </details>
+    </div>
+    <noscript><p>需要启用 JavaScript 才能查看本文件内的交互图和区间数据。</p></noscript>
+  </main>
+  <!--PAYLOAD-->
+  <!--APP-->
+</body>
+</html>

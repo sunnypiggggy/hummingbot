@@ -5,12 +5,17 @@ import json
 import re
 import sqlite3
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from urllib.parse import quote, urlencode
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
 
 import requests
+
+_expected_stock_mode = ContextVar("expected_stock_mode", default=None)
 
 
 class ServiceError(RuntimeError):
@@ -28,8 +33,11 @@ class JsonClient:
 
     def request(self, method: str, path: str, payload: Optional[dict] = None) -> Any:
         try:
+            headers = {}
+            if path.startswith("/stocks/") and method.upper() != "GET" and _expected_stock_mode.get():
+                headers["X-Stock-Expected-Mode"] = _expected_stock_mode.get()
             response = self.session.request(
-                method.upper(), f"{self.base_url}{path}", json=payload, timeout=self.timeout
+                method.upper(), f"{self.base_url}{path}", json=payload, timeout=self.timeout, headers=headers
             )
         except requests.RequestException as exc:
             raise ServiceError(f"{method.upper()} {path} connection failed: {type(exc).__name__}") from exc
@@ -83,6 +91,54 @@ class HummingbotClient(JsonClient):
 
 
 class StocksClient(JsonClient):
+    def desk_read(self, route, **params):
+        if route not in {"portfolio", "ticket", "session-orders", "session-rounds"}:
+            raise ValueError("未知的交易台查询")
+        prefix = "/stocks/desk/" if route in {"portfolio", "ticket"} else "/stocks/"
+        return self.request("GET", prefix + route + ("?" + urlencode(params) if params else ""))
+
+    def session_rule(self, action, operation, value, *, operation_id=None):
+        route = {"session_order": "session-orders", "session_round": "session-rounds"}[action]
+        path = "/stocks/" + route
+        if operation == "get":
+            return self.request("GET", path + "/" + quote(value, safe=""))
+        if operation in {"stop", "resume", "cancel"}:
+            control = {"id": operation_id} if operation in {"stop","resume"} else {}
+            return self.request("POST", path + "/" + quote(value, safe="") + "/" + operation, control)
+        if operation not in {"preview", "confirm"}:
+            raise ValueError("未知的 24 小时意向操作")
+        return self.request("POST", path + ("/preview" if operation == "preview" else ""), value)
+
+    @contextmanager
+    def expect_mode(self, mode: str):
+        token = _expected_stock_mode.set(mode)
+        try:
+            yield
+        finally:
+            _expected_stock_mode.reset(token)
+
+    def account_positions(self) -> dict:
+        return self.request("GET", "/stocks/account-positions")
+
+    def performance(self, window: str) -> dict:
+        if window not in {"4h", "24h", "7d"}:
+            raise ValueError("收益窗口无效")
+        return self.request("GET", "/stocks/account-performance?" + urlencode({"window": window}))
+
+    def history(self, kind: str, symbol: str = "") -> dict:
+        routes = {"open": "open-orders", "orders": "order-history", "trades": "trade-history"}
+        params = {"symbol": symbol} if symbol else {}
+        return self.request("GET", "/stocks/" + routes[kind] + ("?" + urlencode(params) if params else ""))
+
+    def preview_adopt(self, payload: dict) -> dict:
+        return self.request("POST", "/stocks/adoptions/preview", payload)
+
+    def adopt(self, payload: dict) -> dict:
+        return self.request("POST", "/stocks/adoptions", payload)
+
+    def adoption(self, adoption_id: str) -> dict:
+        return self.request("GET", "/stocks/adoptions/" + quote(adoption_id, safe=""))
+
     def health(self) -> dict:
         return self.request("GET", "/stocks/health")
 

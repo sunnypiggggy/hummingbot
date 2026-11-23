@@ -71,6 +71,10 @@ class Settings:
     parameter_catalog_path: Path = Path("/reports/management_parameter_catalog.json")
     model_evidence_catalog_path: Path = Path("/reports/model_evidence_catalog.json")
     reports_root: Path = Path("/reports")
+    rolling_root: Path = Path("/rolling")
+    stocks_miniapp_public_url: str = ""
+    stocks_miniapp_bind: str = "127.0.0.1"
+    stocks_miniapp_port: int = 8091
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -150,6 +154,10 @@ class Settings:
                 "MODEL_EVIDENCE_CATALOG_PATH", "/reports/model_evidence_catalog.json"
             )),
             reports_root=Path(os.getenv("MANAGEMENT_REPORTS_ROOT", "/reports")),
+            rolling_root=Path(os.getenv("V22_ROLLING_ROOT", "/rolling")),
+            stocks_miniapp_public_url=os.getenv("STOCKS_MINIAPP_PUBLIC_URL", "").rstrip("/"),
+            stocks_miniapp_bind=os.getenv("STOCKS_MINIAPP_BIND", "127.0.0.1"),
+            stocks_miniapp_port=int(os.getenv("STOCKS_MINIAPP_PORT", "8091")),
         )
 
     def read_token(self) -> str:

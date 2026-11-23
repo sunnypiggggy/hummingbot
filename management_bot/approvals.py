@@ -91,6 +91,18 @@ class ApprovalStore:
                 return candidate
         return None
 
+    def is_rolling_candidate(self, release: str) -> bool:
+        state = self.request_root / "automation_state.json"
+        # A transient read error is different from a confirmed withdrawal.
+        current = json.loads(state.read_text(encoding="utf-8"))
+        if not isinstance(current, dict) or not current.get("phase"):
+            raise ValueError("审批状态合同不可用")
+        decision_path = self.decision_root / f"{release}.json"
+        if decision_path.exists() and json.loads(decision_path.read_text(encoding="utf-8")).get("decision") == "reject":
+            return False
+        return (current.get("candidate_release_sha256") == release and current.get("phase") in
+                {"AWAITING_APPROVAL", "APPROVED_PENDING_PREWARM", "PREWARMED_PENDING_ACTIVATION"})
+
     def evidence(self, candidate: dict) -> dict:
         release = candidate["release_sha256"]
         model = candidate["model_sha256"]

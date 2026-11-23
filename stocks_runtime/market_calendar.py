@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -16,9 +16,12 @@ class MarketCalendarState:
     observed_at: datetime
     valid_until: datetime
     source: str = "XNYS"
+    session_open: datetime | None = None
+    session_close: datetime | None = None
+    day_close: datetime | None = None
 
 
-def xnys_market_state(now: datetime | None = None) -> MarketCalendarState:
+def xnys_market_state(now: datetime | None = None, *, session: str = "24H") -> MarketCalendarState:
     """Return the XNYS session phase including extended-hours boundaries.
 
     exchange_calendars owns holidays, DST and early closes.  The runtime image
@@ -29,38 +32,48 @@ def xnys_market_state(now: datetime | None = None) -> MarketCalendarState:
 
     instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     local = instant.astimezone(NEW_YORK)
-    label = pd.Timestamp(local.date())
+    # The evening session belongs to the following New York trading day.
+    # Friday/holiday eves therefore do not open an overnight session.
+    candidate = local.date() + timedelta(days=int(local.time() >= time(20)))
     calendar = _xnys_calendar(local.year)
-    is_session = bool(calendar.is_session(label))
-    if is_session:
-        market_open = calendar.session_open(label).to_pydatetime().astimezone(timezone.utc)
-        market_close = calendar.session_close(label).to_pydatetime().astimezone(timezone.utc)
-        pre_open = datetime.combine(local.date(), time(4, 0), NEW_YORK).astimezone(timezone.utc)
-        post_close = datetime.combine(local.date(), time(20, 0), NEW_YORK).astimezone(timezone.utc)
-        if instant < pre_open:
-            phase, valid_until = "MARKET_CLOSED", pre_open
-        elif instant < market_open:
-            phase, valid_until = "PRE_MARKET", market_open
-        elif instant < market_close:
-            phase, valid_until = "MARKET_OPEN", market_close
-        elif instant < post_close:
-            phase, valid_until = "POST_MARKET", post_close
-        else:
-            phase, valid_until = "MARKET_CLOSED", _next_pre_open(calendar, label, after_session=True)
+    label = calendar.date_to_session(pd.Timestamp(candidate), direction="next")
+    day = label.date()
+    evening = datetime.combine(day - timedelta(days=1), time(20), NEW_YORK).astimezone(timezone.utc)
+    pre_open = datetime.combine(day, time(4), NEW_YORK).astimezone(timezone.utc)
+    market_open = calendar.session_open(label).to_pydatetime().astimezone(timezone.utc)
+    market_close = calendar.session_close(label).to_pydatetime().astimezone(timezone.utc)
+    post_close = datetime.combine(day, time(20), NEW_YORK).astimezone(timezone.utc)
+    if instant < evening:
+        phase, session_open, valid_until = "MARKET_CLOSED", evening, evening
+    elif instant < pre_open:
+        phase, session_open, valid_until = "OVERNIGHT", evening, pre_open
+    elif instant < market_open:
+        phase, session_open, valid_until = "PRE_MARKET", pre_open, market_open
+    elif instant < market_close:
+        phase, session_open, valid_until = "MARKET_OPEN", market_open, market_close
     else:
-        phase, valid_until = "MARKET_CLOSED", _next_pre_open(calendar, label)
+        phase, session_open, valid_until = "POST_MARKET", market_close, post_close
+    if session == "RTH":
+        if instant >= market_close:
+            label = calendar.next_session(label)
+            day = label.date()
+            market_open = calendar.session_open(label).to_pydatetime().astimezone(timezone.utc)
+            market_close = calendar.session_close(label).to_pydatetime().astimezone(timezone.utc)
+        return MarketCalendarState(
+            phase=phase, trading_date=day.isoformat(), observed_at=instant, valid_until=valid_until,
+            session_open=market_open, session_close=market_close, day_close=market_close,
+        )
+    if session != "24H":
+        raise ValueError("Unknown stock DAY session")
     return MarketCalendarState(
         phase=phase,
-        trading_date=str(local.date()),
+        trading_date=day.isoformat(),
         observed_at=instant,
         valid_until=valid_until,
+        session_open=session_open,
+        session_close=pre_open if phase == "MARKET_CLOSED" else valid_until,
+        day_close=post_close,
     )
-
-
-def _next_pre_open(calendar, label, after_session: bool = False) -> datetime:
-    next_label = calendar.next_session(label) if after_session else calendar.date_to_session(label, direction="next")
-    next_date = next_label.date()
-    return datetime.combine(next_date, time(4, 0), NEW_YORK).astimezone(timezone.utc)
 
 
 @lru_cache(maxsize=4)

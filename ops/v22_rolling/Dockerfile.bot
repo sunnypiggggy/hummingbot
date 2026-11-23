@@ -1,0 +1,5 @@
+ARG MANAGEMENT_IMAGE=hummingbot/trading-management-bot:local
+FROM ${MANAGEMENT_IMAGE}
+COPY management_bot/app.py management_bot/approvals.py management_bot/config.py management_bot/parameter_display.py management_bot/rolling_evidence.py /app/management_bot/
+COPY scripts/v22_rolling_identity.py /app/scripts/v22_rolling_identity.py
+COPY ops/v22_rolling/smoke.py /app/ops/v22_rolling/smoke.py

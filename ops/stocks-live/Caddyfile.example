@@ -1,0 +1,13 @@
+trading-control.sunnypiggy.website:10443 {
+    tls {
+        dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+    }
+
+    @stocks path /stocks /stocks/*
+    handle @stocks {
+        reverse_proxy 127.0.0.1:8091
+    }
+    handle {
+        respond 404
+    }
+}

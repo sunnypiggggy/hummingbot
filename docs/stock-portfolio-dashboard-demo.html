@@ -1,0 +1,2095 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' file:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light">
+<title>美股交易台 · 持仓与交易</title>
+<style>
+:root{--back:#f5f5f1;--paper:#fff;--ink:#161e20;--sub:#596465;--line:#dfe3dc;--accent:#f3cb47;--green:#08644c;--up:#005c46;--red:#a74437;--pad:clamp(14px,4vw,30px);font:15px/1.45 Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:var(--ink);background:var(--back);font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}body{margin:0}button,select{font:inherit;color:inherit}button{cursor:pointer;touch-action:manipulation}button,a{ -webkit-tap-highlight-color:transparent}button:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid #a47700;outline-offset:2px}
+button{border:0;background:transparent}button:disabled{cursor:default;opacity:.48}h1,h2,h3,h4,p,dl,dd{margin:0}a{color:var(--green);text-underline-offset:3px}svg{display:block} [hidden]{display:none!important}
+header{border-bottom:1px solid var(--line);background:var(--paper)}.wrap{max-width:1060px;margin:auto;padding-inline:var(--pad)}
+.top{height:65px;display:flex;align-items:center;justify-content:space-between;gap:12px}.brand,.inline,.cluster,.pair,.between,.actions,.cash-foot,.stock-id,.marketflag{display:flex;align-items:center}.between,.pair{justify-content:space-between;gap:12px}.brand{gap:10px}.brand h1{font-size:19px;letter-spacing:-.06em}.logo{border-radius:10px;background:var(--ink);width:34px;height:34px;display:grid;place-items:center;color:var(--accent)}.logo svg{width:24px}
+.marketflag{gap:7px;font-size:12px;color:var(--sub);font-weight:620}.dot{width:7px;height:7px;background:#899292;display:inline-block;border-radius:50%}.marketflag .dot{background:#7e8783}
+main{padding-block:18px 100px;min-height:calc(100vh - 66px)}.cash{background:#1b2426;color:white;position:relative;overflow:hidden;padding:21px 23px 15px;border-radius:18px;isolation:isolate}
+.cash .balance-title{font-size:13px;font-weight:550;color:#dce4e0}.cash .unit{font-size:15px;color:#d8dfd9;letter-spacing:.01em;margin-left:7px;font-weight:520}.cash .amount{font-size:clamp(35px,6vw,49px);letter-spacing:-.06em;font-weight:700;line-height:1.25}.cash .badge{color:#f4d760;background:#34382f;border:1px solid #57513b}.cash-foot{justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:14px;border-top:1px solid #3e4846;padding-top:10px;color:#ced5d2;font-size:11px}
+.badge{display:inline-flex;align-items:center;gap:5px;border-radius:7px;padding:4px 8px;font-size:11px;font-weight:650;line-height:1.4;background:#edf0eb;color:#44534d}.section-title{display:flex;align-items:baseline;justify-content:space-between;margin:20px 1px 9px;gap:12px}.section-title h2,.page-title{font-size:20px;letter-spacing:-.055em}.section-title small,.small,.hint,.muted{color:var(--sub)}.small,.section-title small,.hint{font-size:12px}.hint{line-height:1.55}
+.cards{display:grid;gap:11px}.card,.panel,.catalog,.order{border:1px solid var(--line);background:var(--paper);border-radius:16px}.card{overflow:hidden}.card-head{display:flex;justify-content:space-between;align-items:center;padding:14px 16px 11px;gap:8px}.stock-id{gap:9px;min-width:0}.stock-id strong{display:block;font-size:16px;line-height:1.18}.stock-id small{display:block;color:var(--sub);font-size:11px;margin-top:2px}.mark{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:#eef0ea;color:#45534a;font-weight:750;font-size:13px;letter-spacing:-.05em}.mark.mu{background:#e4eff9;color:#1c5a8a}.mark.sk{background:#ffebe4;color:#95432e}.mark.sd{background:#fae8e8;color:#a33b32}.mark.nv{background:#ebf1d4;color:#4e6916}
+.shares{text-align:right;font-size:15px;font-weight:680}.shares small{font-size:11px;color:var(--sub);font-weight:500}
+.rating-box{display:grid;grid-template-columns:40% 1fr;gap:10px;align-items:center;margin:0 15px;padding:11px 8px 8px;background:#f7f8f4;border-radius:10px}.meter{text-align:center;min-width:0}.meter small,.target small{color:#4b5953;font-size:11px}.meter svg{width:92px;max-width:100%;height:39px;margin:1px auto 1px}.meter b{font-size:12px;display:block}.target{border-left:1px solid #dce1d8;padding-left:13px}.target strong{display:block;letter-spacing:-.045em;font-size:25px;line-height:1.2}.target strong span{font-weight:450;font-size:10px;letter-spacing:0;color:var(--sub)}.delta{display:block;font-size:11px;font-weight:630;margin-top:3px}.positive{color:var(--up)}.negative{color:var(--red)}.nodata{font-size:12px;color:var(--sub);padding:12px 14px;margin:0 15px;border-radius:10px;background:#f7f8f4}
+.details{margin:0 16px}.details summary{color:var(--sub);padding-block:8px;font-size:11px;list-style:none;display:flex;align-items:center;justify-content:space-between;cursor:pointer;gap:5px}.details summary::-webkit-details-marker{display:none}.details .arrow{font-size:12px}.details[open] .arrow{transform:rotate(180deg)}.kv>div{display:flex;align-items:baseline;justify-content:space-between;gap:14px;padding:4px 0;font-size:12px}.kv dt{color:var(--sub)}.kv dd{font-weight:600;text-align:right;overflow-wrap:anywhere}.source-links{font-size:11px;display:flex;gap:12px;flex-wrap:wrap;margin:5px 0 9px}
+.actions{gap:7px;padding:0 15px 13px}.action,.pill,.mini,.primary{border:1px solid var(--line);border-radius:9px;min-height:39px;padding:7px 13px;font-size:13px;font-weight:640}.action{flex:1}.buy{background:#e9f3ec;border-color:#e1eee5;color:#185c43}.sell{background:#fbf0eb;border-color:#f3e3da;color:#954633}.primary{background:var(--accent);border-color:var(--accent);color:#201d12}.primary.sellmain{background:#a14236;color:#fff;border-color:#a14236}.actions .action:only-child{flex:0 1 100%}.pill[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:#fff}.page-head{margin:2px 0 14px}.page-head p{margin-top:4px}.filters{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}.pill{min-height:34px;padding:5px 13px;border-radius:30px;background:var(--paper);font-size:12px}
+.catalog{overflow:hidden}.catalog-row{display:grid;grid-template-columns:minmax(100px,1fr) minmax(80px,auto) auto;gap:10px;align-items:center;padding:12px 15px}.catalog-row+.catalog-row{border-top:1px solid var(--line)}.quote-label{text-align:right;font-size:14px;font-weight:640}.quote-label small{display:block;font-weight:400;font-size:10px;color:var(--sub)}.orders{display:grid;gap:10px}.order,.panel{padding:14px 16px}.order h3{font-size:16px}.order .kv{margin:8px 0}.order footer{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}.mini{background:var(--paper);font-size:12px;min-height:36px}.mini.dark{color:#fff;background:#253330}.order .id{font:11px/1.4 ui-monospace,monospace;color:var(--sub);margin-top:5px}.empty{padding:30px 20px;text-align:center}.empty h3{font-size:16px;margin-bottom:6px}.empty button{margin-top:14px}
+nav{position:fixed;z-index:3;bottom:0;left:0;right:0;background:rgba(255,255,255,.98);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}.navinner{display:flex;max-width:570px;margin:auto}.navinner button{position:relative;min-height:57px;flex:1;display:grid;align-content:center;justify-items:center;gap:3px;font-size:11px;color:var(--sub)}.navinner svg{width:19px;height:19px}.navinner [aria-current=page]{color:var(--ink);font-weight:720}.navinner [aria-current=page]::before{content:"";position:absolute;top:0;width:28px;height:3px;background:#ce9e0a;border-radius:0 0 4px 4px}
+dialog{padding:0;border:0;color:var(--ink);background:var(--paper)}dialog::backdrop{background:rgba(18,24,24,.45)}#ticket{width:min(100%,456px);max-width:100vw;max-height:min(90dvh,790px);margin:auto auto 0;border-radius:20px 20px 0 0;box-shadow:0 -12px 60px #12202028}#ticket[open]{display:flex;flex-direction:column}#sheetHead{padding:12px 18px 10px;border-bottom:1px solid var(--line)}.handle{width:36px;height:4px;border-radius:8px;background:#d4d8d2;margin:0 auto 11px}.close{align-self:flex-start;font-size:22px;line-height:1;width:34px;height:34px;border-radius:50%;background:#f2f4ef}
+#sheetBody{overflow:auto;padding:4px 18px 10px;overscroll-behavior:contain}.field-title{font-size:13px;font-weight:630;line-height:1.4;margin:13px 0 7px}.seg{display:grid;grid-template-columns:repeat(2,1fr);gap:3px;border-radius:11px;padding:3px;background:#f0f2ed}.seg button{min-height:37px;border-radius:8px;font-size:13px;font-weight:630}.seg [aria-pressed=true]{color:#172220;background:white;box-shadow:0 1px 4px #14252018}.pct-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}.pct-grid button{border:1px solid var(--line);border-radius:9px;padding:7px 1px;font-size:13px;min-height:47px;font-weight:650}.pct-grid button small{display:block;font-size:10px;font-weight:500;white-space:nowrap}.pct-grid [aria-pressed=true]{border-color:#b18a17;background:#fff8dc}.bar{display:flex;height:9px;border-radius:5px;overflow:hidden;margin-top:11px;background:#e5e8e0}.bar>span{background:#d7ae34}.bar.selling>span{background:#c68068}.bar-labels{display:flex;justify-content:space-between;margin:5px 0 10px;gap:7px;color:var(--sub);font-size:11px}.bar-labels span:last-child{text-align:right}.price-note{font-size:12px;margin:5px 0;color:var(--sub)}.alert{background:#fcf2df;color:#785412;border-radius:8px;padding:8px 9px;font-size:12px;margin:8px 0}.sheet-kv{border-top:1px solid var(--line);padding-top:5px}#sheetFoot{padding:9px 18px max(12px,env(safe-area-inset-bottom));border-top:1px solid var(--line);background:white}#sheetFoot .primary{width:100%;font-size:15px;min-height:44px}
+.notice{font-size:12px;background:#fff5ce;border:1px solid #ece2b8;border-radius:9px;padding:9px 12px;margin:9px 0}.notice:empty{display:none}.home-note{font-size:11px;color:var(--sub);margin:12px 2px}.receipt{margin-top:9px;font-size:12px;color:var(--green)}
+@media(min-width:680px){main{padding-top:24px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.cash{padding:24px 28px 18px}.cash-foot{font-size:12px}.top{height:71px}#ticket{margin:auto;border-radius:20px}.handle{display:none}.order{max-width:760px}}
+@media(min-width:990px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:375px){.rating-box{gap:4px}.target{padding-left:9px}.cash{padding:17px 15px 12px}.cash-foot{font-size:10px}.top{height:57px}}
+</style>
+<style>
+.equities {margin:0 0 14px;padding:18px clamp(15px,3vw,28px) 13px;border:1px solid #cfdfd6;border-radius:18px;background:#edf5ef;color:#163e31}
+.equity-head {display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:3px 10px}
+.equity-head h2 {font-size:16px}
+.equity-head small,.equity-note {font-size:11px;color:#4c6358}
+.equity-main {display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:61px}
+.equity-value {font-size:clamp(29px,6.5vw,45px);font-weight:720;letter-spacing:-.05em;line-height:1.25;white-space:nowrap}
+.equity-value small {margin-left:5px;font-size:12px;font-weight:550;letter-spacing:0}
+.equity-plot {flex:1;min-width:52px;max-width:55%;height:56px;color:#267256}
+.equity-split {display:flex;flex-wrap:wrap;gap:4px 24px;padding-top:8px;border-top:1px solid #cfdfd6}
+.equity-split div {display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 6px}
+.equity-split dt {font-size:12px;color:#4c6358}
+.equity-split dd {font-size:13px;font-weight:650}
+.equity-note {margin-top:7px}
+.cost-strip {display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 16px 8px;font-size:12px}
+.cost-strip span:first-child {color:var(--sub)}
+.cost-preview {background:#f3f6f0;border-radius:10px;padding:9px 12px;margin:7px 0 10px}
+.cost-preview .pair {font-size:12px;align-items:flex-start}
+.cost-preview .pair>div:last-child {text-align:right}
+.cost-preview strong {display:block;font-size:15px;color:var(--ink)}
+.cost-preview .hint {margin-top:5px;font-size:11px}
+.fixed-presets button {min-height:40px}
+.ticket-options {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.ticket-options .seg button {min-width:0;padding-inline:3px}
+.limit-choice {margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:12px;background:#fafbf8}
+.limit-choice .field-title {margin:0}
+.limit-offsets {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:7px 0}
+.limit-offsets button {min-width:0;min-height:43px;padding:4px 2px;border:1px solid var(--line);border-radius:8px;background:#fff;text-align:center;color:var(--sub);font-size:10px}
+.limit-offsets strong {display:block;color:var(--ink);font-size:12px;line-height:1.4}
+.limit-offsets strong small {font-size:8px;font-weight:530}
+.limit-offsets [aria-pressed=true] {background:#e7f1e9;border:2px solid var(--green);padding:3px 1px;color:var(--green)}
+.limit-offsets [aria-pressed=true] strong {color:var(--green)}
+.catalog-position-actions {display:grid;gap:4px}
+.catalog-indicator {font-size:11px;color:var(--sub);margin:5px 0 0}
+.catalog-indicator summary {cursor:pointer;min-height:27px;width:fit-content;padding:4px 2px;color:var(--ink)}
+.catalog-indicator[open] .kv>div {display:block;padding:2px 0}
+.catalog-indicator[open] dd {text-align:left}
+.catalog-indicator a {display:inline-block;padding:4px 0}
+@media(max-width:440px){.equity-split{gap:4px 14px}.catalog-row{gap:6px}.catalog-row .stock-id small{overflow-wrap:anywhere}}
+</style>
+<style>
+.strategy-layout {display:grid;gap:12px;align-items:start;grid-template-areas:"picker" "preview" "settings"}
+.str-picker {grid-area:picker}.str-settings {grid-area:settings}.strategy-preview {grid-area:preview}
+.str-settings,.strategy-preview {scroll-margin-top:80px}
+.str-jump {display:inline-block;padding:6px 0;font-size:12px;color:inherit;text-underline-offset:3px}
+.strategy-sheet,.round-card {padding:clamp(14px,3vw,21px);border:1px solid var(--line);border-radius:16px;background:var(--paper);min-width:0}
+.strategy-sheet h3,.round-card h3 {font-size:16px}
+.strategy-sheet label,.str-field legend {font-size:13px;font-weight:640}
+.strategy-sheet select {display:block;width:100%;margin:6px 0 12px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+.str-field {margin:12px 0 0;padding:0;border:0;min-width:0}.str-field legend {margin-bottom:5px}
+.str-choices {display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:5px}
+.str-choices button {min-height:37px;border:1px solid var(--line);border-radius:8px;font-size:13px;background:white;padding:4px}
+.str-choices [aria-pressed=true] {color:#533f09;background:#fff6d4;border-color:#b8972c;font-weight:700}
+.strategy-preview {background:#19392f;color:#fff;border-radius:16px;padding:18px;min-width:0}
+.strategy-preview h3 {font-size:14px;color:#d6e8dd}.str-budget {font-size:30px;letter-spacing:-.04em;line-height:1.4}.str-budget small {font-size:13px;letter-spacing:0}
+.strategy-preview .hint {color:#cbdfd2}.strategy-preview .primary {width:100%;margin-top:13px}
+.str-ladder {list-style:none;margin:12px 0;padding:0}.str-ladder li {position:relative;display:grid;grid-template-columns:10px 1fr auto;align-items:center;gap:10px;padding:6px 0;font-size:13px}
+.str-ladder li::before {content:"";width:6px;height:6px;background:#e8c34f;border-radius:50%;z-index:1}
+.str-ladder li:not(:last-child)::after {content:"";position:absolute;left:2.5px;top:50%;bottom:-50%;width:1px;background:#8eaa9a}
+.str-ladder b {font-weight:650}.str-ladder small {color:#c7ddcf;font-size:11px;margin-left:5px}
+.str-projection {margin:14px 0 12px;padding:12px 11px 10px;border:1px solid #4a675a;border-radius:12px;background:#153027;color:#f2f7f3}
+.str-projection figcaption,.proj-legend,.proj-legend span {display:flex;align-items:center}
+.str-projection figcaption {justify-content:space-between;gap:8px}
+.str-projection figcaption strong {font-size:14px;font-weight:690}
+.str-projection figcaption small {flex:none;font-size:10px;color:#c1d6c8}
+.proj-legend {flex-wrap:wrap;gap:5px 16px;margin:7px 0 3px;color:#def0e4;font-size:11px}
+.proj-legend span {gap:6px}.proj-legend i {position:relative;width:21px;border-top:2px solid #f7d76e}
+.proj-legend i::after {position:absolute;content:"";left:8px;top:-4px;width:5px;height:5px;background:#f7d76e;transform:rotate(45deg)}
+.proj-legend .proj-key-base {border-top:2px dashed #b9e1d2}
+.proj-legend .proj-key-base::after {left:7px;top:-5px;width:6px;height:6px;border:1.5px solid #b9e1d2;border-radius:50%;background:#153027}
+.str-projection svg {width:100%;height:auto;max-height:158px;overflow:visible;font-variant-numeric:tabular-nums}
+.proj-grid line {stroke:#496656;stroke-width:.65}.proj-grid text,.proj-axis text {font:9px system-ui,sans-serif;fill:#c9ded0}
+.proj-base polyline,.proj-goal polyline {fill:none;stroke-width:2;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.proj-base polyline {stroke:#b9e1d2;stroke-dasharray:5 4}.proj-base circle {stroke:#b9e1d2;stroke-width:1.8;fill:#153027}
+.proj-goal polyline {stroke:#f7d76e}.proj-goal path {fill:#f7d76e;stroke:#153027;stroke-width:1}
+.str-projection table {width:100%;border-collapse:collapse;font-size:12px;text-align:right;line-height:1.45}
+.str-projection th,.str-projection td {padding:3px 0;white-space:nowrap}
+.str-projection th:first-child {text-align:left}.str-projection thead th {font-size:10px;font-weight:540;color:#c1d6c8}
+.str-projection tbody th {font-weight:530}.str-projection tbody tr {border-top:1px solid #365246}
+.str-projection tbody td:last-child {color:#f7d76e;font-weight:650}
+.str-projection p.hint {margin:7px 0 0;font-size:10px;line-height:1.55}
+.run-projection {margin-top:12px}.run-projection p.hint {color:#c4dbce}
+.run-prices,.run-references {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px}
+.run-prices {margin:10px 0 9px}.run-prices dt,.run-references dt {font-size:11px;color:#c4dbce}
+.run-prices dd {font-size:clamp(18px,3vw,23px);font-weight:700;letter-spacing:-.025em;line-height:1.25}
+.run-prices dd,.run-references dd {margin:2px 0 0;font-variant-numeric:tabular-nums}
+.run-prices div:last-child dd {color:#f7d76e}
+.run-references {padding:7px 0;border-block:1px solid #365246}
+.run-references dt {display:flex;align-items:center;gap:5px}
+.run-references dd {font-size:13px;font-weight:650}.run-references dd small {font-weight:400;font-size:10px;color:#cbdbd1}
+.run-references dt::before {content:"";flex:none;width:13px;border-top:2px dashed #8bd4f0}
+.run-references div:last-child dt::before {width:0;border:4px solid transparent;border-bottom:7px solid #e4b9fb;border-top:0}
+.proj-book {stroke:#8bd4f0;stroke-width:1.4;stroke-dasharray:5 3}
+.proj-book.reference {stroke:#b6c0bb;stroke-dasharray:2 3}
+.proj-quote-tag rect,.proj-quote-tag circle {fill:#a5e4fb}
+.proj-quote-tag.reference rect,.proj-quote-tag.reference circle {fill:#cbd5cf}
+.proj-quote-tag text {font:700 12px system-ui,sans-serif;fill:#0d3441}
+.proj-quote-tag .proj-quote-label {font-size:10px;font-weight:550}
+.proj-entry {fill:#e4b9fb;stroke:#153027;stroke-width:1}
+.run-projection .proj-axis .filled {fill:#d7efdf;font-weight:700}.run-projection .proj-axis .partial {fill:#f7d76e;font-weight:700}
+.run-projection .proj-grid text,.run-projection .proj-axis text {font-size:11px}
+.run-projection td small,.run-projection th small {display:block;font-size:10px;line-height:1.4;font-weight:400;color:#bed4c8}
+.run-projection tbody th {max-width:140px;white-space:normal}.run-projection td {vertical-align:middle}
+.run-projection .proj-estimate {opacity:.66}.run-projection svg {max-height:177px}
+.run-projection svg.proj-with-distances {max-height:230px}
+.proj-distances line {stroke:#496656;stroke-width:.65}
+.proj-distances text {fill:#d4e4db;font:12px system-ui,sans-serif}
+.proj-distances .distance-value {font-size:16px;font-weight:680}
+.proj-distances [data-distance="buy"] .distance-value {fill:#e4b9fb}
+.proj-distances [data-distance="sell"] .distance-value {fill:#f7d76e}
+.run-locked {margin-top:6px;font-size:12px;color:#fff0c5}
+@media(max-width:375px){.str-projection{padding-inline:8px}.str-projection svg{min-height:96px}}
+.str-projection svg.proj-anchor-wait {min-height:0;max-height:55px}
+.str-board {display:grid;gap:11px}.str-metrics {margin:12px 0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:#f1f6f1;border-radius:10px;overflow:hidden}
+.str-metrics div {padding:10px 7px;min-width:0}.str-metrics div+div {border-left:1px solid #dce6de}
+.str-metrics dt {font-size:11px;color:#4b6556}.str-metrics dd {font-size:clamp(13px,2.8vw,18px);font-weight:700;color:#214d3c;overflow-wrap:anywhere}
+.str-controls {display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.str-controls button {flex:1 1 auto}
+.str-details {margin-top:10px}.str-details summary {cursor:pointer;color:var(--sub);font-size:12px;padding:5px 0}
+.str-top {margin-bottom:12px}.str-top .mini {white-space:nowrap}
+.str-inventory {font-size:12px;color:var(--green);margin:0 16px 8px}
+@media(min-width:720px){.strategy-layout {grid-template-columns:minmax(0,1fr) minmax(265px,.8fr);grid-template-areas:"picker preview" "settings preview"}.strategy-preview {position:sticky;top:85px}.str-jump {display:none}.str-board {grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr))}}
+</style>
+</head>
+<body>
+<header><div class="wrap top"><div class="brand"><span class="logo" aria-hidden="true"><svg viewBox="0 0 28 28" fill="currentColor"><path d="M4 18h4v6H4zm8-7h4v13h-4zm8-7h4v20h-4z"/></svg></span><h1>美股交易台</h1></div><span class="marketflag"><i class="dot"></i>周末休市</span></div></header>
+<main class="wrap"><div id="notice" class="notice" role="status"></div><section id="screen" aria-label="持仓"></section></main>
+<nav aria-label="主导航"><div class="navinner" id="nav"></div></nav>
+<dialog id="ticket" aria-labelledby="ticketTitle"><div id="sheetHead"></div><div id="sheetBody"></div><div id="sheetFoot"></div></dialog>
+<script>
+/* Public instruments and published consensus only. Prices are USD per US-listed share/ADS. */
+const DeskMarket = (() => {
+  "use strict";
+  const catalog = ["AAPL", "QQQ", "SPY", "TSLA", "NVDA", "MU", "SKHY", "AMD", "MSFT", "GOOGL", "AVGO", "META", "SNDK", "ANT"];
+  const referenceDate = "2026-11-20";
+  const observedDate = "2026-11-22";
+  const replayClockMs = Date.parse("2026-11-20T21:00:00Z");
+  const metadataUrl = "https://developers.binance.com/en/docs/catalog/advanced-trading-stocks-trading/api/rest-api/market-data#exchange-info";
+  const issuerSplitUrl = "https://www.sec.gov/Archives/edgar/data/2023554/000162828026075127/sndk-20261119.htm";
+  const symbolChangeUrl = "https://www.nasdaqtrader.com/TraderNews.aspx?id=ETA2026-40";
+  const sessionDates = ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20"];
+  const namesAndDailyCloses = {
+    AAPL: ["苹果", [352.78, 351.91, 352.45, 349.21, 342.56]],
+    QQQ: ["Invesco QQQ 纳斯达克 100 ETF", [661.75, 656.95, 659.51, 645.04, 608.45]],
+    SPY: ["SPDR 标普 500 ETF", [739.95, 732.44, 730.2, 715.87, 689.81]],
+    TSLA: ["特斯拉", [379.74, 380.11, 383.72, 374.41, 345.82]],
+    NVDA: ["英伟达", [156.14, 155.46, 150.96, 145.98, 125.53]],
+    MU: ["美光科技", [719.02, 712.42, 705.27, 690.44, 594.51]],
+    AMD: ["超威半导体", [504.28, 503.41, 530.14, 489.19, 424.39]],
+    MSFT: ["微软", [517.99, 506.24, 508.29, 498.3, 484.52]],
+    GOOGL: ["Alphabet A", [283.72, 280.2, 282.44, 272.66, 265.29]],
+    AVGO: ["博通", [333.4, 341.6, 354.05, 346.65, 304.41]],
+    META: ["Meta Platforms", [626.41, 618.87, 616.38, 596.22, 560.84]],
+    SNDK: ["闪迪", [101.1388, 99.655, 97.0275, 94.395, 79.24]],
+    ANT: ["Anthropic", [null, null, null, 97.17, 88.91]],
+    SKHY: ["SK 海力士美国存托股", [122.18, 122.61, 122.47, 119.2, 103.57]]
+  };
+  const forecasts = {};
+  // TradingView 技术指标汇总，依次为日线、周线、月线；等级由 1（强烈卖出）至 5（强烈买入）。
+  const technicalRatings = {
+    AAPL:[2,4,4], QQQ:[1,2,3], SPY:[1,2,4], TSLA:[1,2,2], NVDA:[1,1,2],
+    MU:[1,2,4], AMD:[1,2,4], MSFT:[2,3,4], GOOGL:[1,2,3], AVGO:[1,2,3],
+    META:[1,2,2], SNDK:[1,1,1]
+  };
+  function addFactSet(ticker, rating, ratingCount, targetCount, target, low, high) {
+    forecasts[ticker] = {
+      rating, ratingCount, targetCount, target, low, high,
+      ratingLabel: rating === 5 ? "强烈买入" : "买入",
+      source: "TradingView / FactSet",
+      url: "https://www.tradingview.com/symbols/NASDAQ-" + ticker + "/forecast-price-target/",
+      asOf: observedDate, providerUpdatedAt: null,
+      currency: "USD", horizonMonths: 12, ratingWindowMonths: 3,
+      basis: ticker === "SNDK" ? "2026-11-20 起，8 拆 1 后的每股美元" : "美国上市普通股，每股美元"
+    };
+  }
+  addFactSet("MU", 5, 56, 48, 1631.56, 1150, 3000);
+  addFactSet("SNDK", 5, 34, 20, 270.46, 163, 450);
+  addFactSet("NVDA", 4, 73, 60, 242.79, 130, 369);
+  addFactSet("AAPL", 4, 50, 39, 348.52, 250, 425);
+  addFactSet("TSLA", 4, 49, 37, 429.16, 230, 600);
+  addFactSet("AMD", 5, 58, 49, 662.39, 525, 1250);
+  addFactSet("MSFT", 5, 58, 50, 637.94, 440, 870);
+  addFactSet("GOOGL", 5, 71, 61, 389.26, 300, 500);
+  addFactSet("AVGO", 5, 56, 48, 523.48, 398.47, 660);
+  addFactSet("META", 5, 71, 58, 848.16, 600, 1050);
+  forecasts.SKHY = {
+    rating: 5, ratingLabel: "强烈买入", ratingCount: 8, targetCount: 8,
+    target: 268.50, low: 200, high: 400,
+    source: "TipRanks", url: "https://www.tipranks.com/stocks/skhy/forecast",
+    asOf: observedDate, providerUpdatedAt: null, currency: "USD",
+    horizonMonths: 12, ratingWindowMonths: 3, basis: "Nasdaq SKHY 美国存托股，每份 ADS 的美元价格"
+  };
+  const symbols = {};
+  for (const [ticker, [name, dailyCloses]] of Object.entries(namesAndDailyCloses)) {
+    const etf = ticker === "QQQ" || ticker === "SPY";
+    const pageType = etf ? "etf" : "stocks";
+    const referenceClose = dailyCloses[dailyCloses.length - 1];
+    const historyUrl = "https://api.nasdaq.com/api/quote/" + ticker + "/historical?assetclass=" + pageType + "&fromdate=2026-11-16&todate=2026-11-20&limit=5";
+    const points = sessionDates.map((date, i) => ({date, close: dailyCloses[i]}))
+      .filter(point => Number.isFinite(point.close));
+    const centerCents = Math.round(referenceClose * 100);
+    const entry = {
+      name, ticker, exchange: ticker === "SPY" ? "NYSE Arca" : "Nasdaq",
+      listingType: etf ? "ETF" : (ticker === "SKHY" ? "ADS" : "STOCK"), currency: "USD",
+      bid: (centerCents - 1) / 100, ask: (centerCents + 1) / 100,
+      quoteKind: "SIM_BBO", quoteAsOf: replayClockMs, quoteFresh: true,
+      quoteLabel: "模拟盘口", quoteSource: "以 11 月 20 日正常盘收盘为中心，买一减 0.01 USD，卖一加 0.01 USD",
+      quoteFreshScope: "REPLAY_CLOCK_ONLY",
+      simPriceBand:{down:0.90,up:1.10},
+      referenceClose, referenceDate, referenceAsOf: "2026-11-20T16:00:00-05:00",
+      referenceCurrency: "USD", referenceSource: "Nasdaq 历史行情，正常盘收盘",
+      referenceUrl: "https://www.nasdaq.com/market-activity/" + pageType + "/" + ticker.toLowerCase() + "/historical",
+      referenceApi: historyUrl,
+      closeHistory: {
+        points, source: "Nasdaq Historical · 正常盘收盘", url: historyUrl, currency: "USD", session: "RTH",
+        adjustment: ticker === "SNDK" ? "NASDAQ_ALREADY_SPLIT_ADJUSTED_8_FOR_1" : "AS_PUBLISHED",
+        basis: ticker === "SNDK" ? "Nasdaq 已将拆股前收盘折算为每股拆后价格。" : "采用 Nasdaq 历史行情的 close 字段。",
+        retrievedOn: observedDate
+      },
+      buyable: true, tradability: "BUY_SELL", overnight: ticker !== "SNDK",
+      fractional: true, fractionalExtended: true, step: 0.000000001, minNotional: 5,
+      minQty: ticker === "MU" ? 0.005 : null,
+      rulesAsOf: observedDate, rulesSource: "Binance Stocks exchangeInfo 市场目录只读快照", rulesUrl: metadataUrl,
+      forecast: forecasts[ticker] || null,
+      technical:technicalRatings[ticker] ? {
+        readings:technicalRatings[ticker], asOf:observedDate,
+        url:`https://www.tradingview.com/symbols/${ticker==="SPY"?"AMEX":"NASDAQ"}-${ticker}/technicals/`
+      } : null,
+      forecastStatus: forecasts[ticker] ? "AVAILABLE" : (etf ? "NO_PUBLISHED_FORECAST" : "NOT_INCLUDED"),
+      forecastNote: forecasts[ticker] ? "" : (etf ? "该 ETF 的 TradingView 基金页未提供个股分析师预测。" : "本快照未收录分析师共识。")
+    };
+    if (ticker === "SNDK") {
+      entry.corporateAction = {type: "FORWARD_SPLIT", newShares: 8, oldShares: 1, firstAdjustedTradingDay: referenceDate, url: issuerSplitUrl};
+    }
+    if (ticker === "SKHY") {
+      entry.symbolChange = {previous: "SKHYV", current: "SKHY", effective: "2026-07-13", url: symbolChangeUrl};
+    }
+    symbols[ticker] = entry;
+  }
+  return {
+    catalog, symbols, aliases: {SKHYV: "SKHY", EQ_SKHYV: "SKHY"},
+    publicDemoSymbols: ["MU", "NVDA", "QQQ"],
+    replayClockMs, replayClockIso: "2026-11-20T21:00:00Z", observedDate, referenceDate, sessionDates,
+    ratingScale: ["强烈卖出", "卖出", "持有", "买入", "强烈买入"],
+    notes: {
+      closeHistory: "各交易日的演算市值等于当前股数乘以当日正常盘收盘价。按固定股数回算，不包含历史持仓变动、资金流或分红。",
+      quotes: "回放时钟固定在美东 11 月 20 日 16:00；所有买一卖一均为模拟演示。参考收盘取自 Nasdaq。模拟盘口只对回放钟有效。",
+      forecasts: "分析师数据为 11 月 22 日公开页面快照；asOf 表示采集日期。潜在涨跌相对 11 月 20 日正常盘参考收盘计算。",
+      rules: "本地交易目录使用当前交易代码。资格、碎股与时段仍按各标的的市场规则检查。",
+      priceUnits: "股票、ETF 及 ADR 使用美国上市单位的 USD；SNDK 已采用拆股后单位。",
+      timestamps: "行情来源日期、预测采集日期及虚构盘口的回放时钟分别保留。"
+    }
+  };
+})();
+
+</script>
+<script>
+/* Local replay engine. Reads no accounts, clocks, storage or network. */
+const DeskEngine = (() => {
+  "use strict";
+  const moneyUnit = 1e8, epsilon = 1e-8;
+  const percentages = [25, 50, 75, 100];
+  const fixedBudgets = Object.freeze([50, 100, 200, 300]);
+  const phases = ["RTH", "PRE", "POST", "OVERNIGHT", "CLOSED"];
+  const active = o => ["queued","open","partial"].includes(o.status);
+  const round = v => Math.round(v * moneyUnit) / moneyUnit;
+  const valid = v => typeof v === "number" && Number.isFinite(v) && v >= 0 && Number.isSafeInteger(Math.round(v * moneyUnit));
+  const positive = v => valid(v) && v > 0;
+  const centsDown = v => Math.floor(round(v) * 100 + epsilon) / 100;
+  const centsUp = v => Math.ceil(round(v) * 100 - epsilon) / 100;
+  const feeFor = v => v > 0 ? Math.max(.35,centsUp(v * .001)) : 0;
+  // Portfolio quantities are decimal strings/numbers at an exchange increment of up to nine places.
+  // All position and step arithmetic is integral. The public, JSON-serializable values are decimal shares.
+  const NANO=1000000000n, MAX_NANO=BigInt(Number.MAX_SAFE_INTEGER);
+  function ratio(value) {
+    const m=String(value).match(/^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i);
+    if(!m || Math.abs(Number(m[4] || 0))>308) return null;
+    const digits=m[3] || "", power=digits.length-Number(m[4] || 0);
+    const numerator=BigInt((m[1] || "") + m[2] + digits);
+    return power>=0 ? [numerator,10n**BigInt(power)] : [numerator*10n**BigInt(-power),1n];
+  }
+  function nanos(value) {
+    const r=ratio(value);
+    if(!r || r[0]*NANO%r[1]!==0n) return null;
+    const n=r[0]*NANO/r[1];
+    return n>=-MAX_NANO && n<=MAX_NANO ? n : null;
+  }
+  function fromNanos(n) {
+    if(n<0n || n>MAX_NANO) return NaN;
+    const value=Number(n)/Number(NANO);
+    return nanos(value)===n ? value : NaN;
+  }
+  function sharesAdd(a,b) {
+    const x=nanos(a),y=nanos(b);
+    return x!==null && y!==null ? fromNanos(x+y) : NaN;
+  }
+  const qtyValid = v => Number.isFinite(v) && v>=0 && nanos(v)!==null;
+  function quantized(units,step) {
+    const u=nanos(step);
+    return u>0n && units>=0n ? fromNanos((units/u)*u) : NaN;
+  }
+  function qtyFromBudget(budget,price,step) {
+    const spend=ratio(budget),px=ratio(price);
+    if(!spend || !px || px[0]<=0n) return NaN;
+    return quantized(spend[0]*px[1]*NANO/(spend[1]*px[0]),step);
+  }
+  function meetsNotional(qty,price,minimum) {
+    const amount=ratio(qty),px=ratio(price),floor=ratio(minimum);
+    return amount && px && floor && amount[0]*px[0]*floor[1]>=floor[0]*amount[1]*px[1];
+  }
+  function qtyPortion(value,pct,step) {
+    const units=nanos(value);
+    return units===null?NaN:quantized(units*BigInt(pct)/100n,step);
+  }
+  const outstanding = o => sharesAdd(o.qty,-o.filled);
+  const net = (obj,key,value) => { obj[key] = round((obj[key] || 0) + value); };
+  const owned = (obj,k) => Object.prototype.hasOwnProperty.call(obj,k);
+  function checked(v,name) {
+    const n=typeof v==="number"?v:typeof v==="string" && v.trim()!==""?Number(v):NaN;
+    if (!valid(n)) throw new RangeError("无效的模拟账户字段："+name);
+    return round(n);
+  }
+  function canonical(symbol,aliases) {
+    return aliases && owned(aliases,symbol) ? aliases[symbol] : symbol;
+  }
+  function numberMap(raw,aliases) {
+    const out={};
+    for(const [source,v] of Object.entries(raw || {})) {
+      const key=canonical(source,aliases);
+      if(!/^[A-Z0-9][A-Z0-9.-]{0,19}$/.test(key)) throw new Error("无效模拟代码");
+      const qty=Number(v);
+      if(v==null || v==="" || !qtyValid(qty) || nanos(v)!==nanos(qty)) throw new RangeError("无效的九位模拟股数："+key);
+      if(owned(out,key) && out[key]!==qty) throw new RangeError("同一证券的新旧代码股数记录不一致："+key);
+      out[key]=qty;
+    }
+    return out;
+  }
+  function create(seed) {
+    const aliases={...seed.aliases};
+    const holdings=numberMap(seed.holdings,aliases),sellable=numberMap(seed.sellable ?? holdings,aliases);
+    const exposureHoldings=numberMap(seed.exposureHoldings ?? holdings,aliases);
+    for(const key of new Set([...Object.keys(sellable),...Object.keys(exposureHoldings)])) {
+      if ((sellable[key] || 0)>(holdings[key] || 0) || (exposureHoldings[key] || 0)>(holdings[key] || 0)) throw new RangeError("持仓数量不一致："+key);
+    }
+    const limits={};
+    for(const key of ["order","symbol","account"]) limits[key]=checked(seed.limits?.[key],key);
+    const phase=seed.phase ?? "CLOSED";
+    if (!phases.includes(phase)) throw new Error("无效模拟时段");
+    const seedCosts={},averageCosts={},costTotals={};
+    for(const [source,value] of Object.entries(seed.averageCosts || {})) {
+      if(value==null)continue;
+      const symbol=canonical(source,aliases),avg=checked(value,"averageCosts."+symbol);
+      if(owned(seedCosts,symbol) && seedCosts[symbol]!==avg)throw new RangeError("同一证券的新旧代码成本记录不一致："+symbol);
+      seedCosts[symbol]=avg;
+    }
+    for(const symbol of new Set([...Object.keys(seed.symbols || {}),...Object.keys(holdings)])) {
+      const qty=holdings[symbol] || 0;
+      const avg=qty===0 ? 0 : seedCosts[symbol] ?? null;
+      averageCosts[symbol]=avg;
+      costTotals[symbol]=avg===null ? null : round(qty*avg);
+    }
+    return {version:1, cash:checked(seed.cash,"cash"), aliases,holdings,sellable,exposureHoldings,averageCosts,costTotals,limits,
+      manualAverageCosts:{...averageCosts},manualCostTotals:{...costTotals},
+      symbols:JSON.parse(JSON.stringify(seed.symbols || {},(_,v)=>typeof v==="number" && !Number.isFinite(v)?"INVALID_NUMBER":v)),phase,asOf:seed.asOf ?? null, quoteMaxAgeMs:seed.quoteMaxAgeMs ?? 60000,
+      nextRth:seed.nextRth || "下一常规交易时段",nextOvernight:seed.nextOvernight || "下一合格交易时段",
+      orders:[], fills:[]};
+  }
+  function millis(value) {
+    if (typeof value==="number") return value;
+    return typeof value==="string" && value.trim()?Date.parse(value):NaN;
+  }
+  function bbo(s,a) {
+    if (!a)return null;
+    const bid=Number(a.bid), ask=Number(a.ask);
+    const kind=a.quoteKind, simTime=millis(s.asOf), t=millis(a.quoteAsOf);
+    if (!["SIM_BBO","REPLAY_BBO"].includes(kind) || !positive(bid) || !positive(ask) || ask<bid ||
+        a.quoteFresh===false || !Number.isFinite(simTime) || !Number.isFinite(t) ||
+        !(s.quoteMaxAgeMs>=0) || simTime<t || simTime-t>s.quoteMaxAgeMs) return null;
+    return {bid,ask,source:kind,asOf:a.quoteAsOf,local:true};
+  }
+  function quote(s,symbol,execution) {
+    const key=canonical(symbol,s.aliases);
+    const a=s.symbols[key];
+    if(!execution) return bbo(s,a);
+    const q=execution.quote;
+    if(!a || !q || q.fresh===false || q.quoteFresh===false || q.valid===false) return null;
+    if(q.symbol!=null && canonical(q.symbol,s.aliases)!==key) return null;
+    const asOf=execution.asOf ?? s.asOf, quoteTime=q.quoteAsOf ?? q.asOf ?? asOf;
+    return bbo({...s,asOf},{bid:q.bid,ask:q.ask,quoteKind:q.quoteKind ?? "SIM_BBO",quoteFresh:true,quoteAsOf:quoteTime});
+  }
+  function eligible(session,type,phase) {
+    return phase==="RTH" || (session==="24H" && type==="LIMIT" && ["PRE","POST","OVERNIGHT"].includes(phase));
+  }
+  function mark(s,a) {
+    if(!a)return 0;
+    const q=bbo(s,a);
+    if(q)return q.bid;
+    for(const field of ["referencePrice","referenceClose","close","last","price"]) if(positive(Number(a[field]))) return Number(a[field]);
+    return 0;
+  }
+  function balanceReserved(o) {
+    if(!active(o) || o.side!=="BUY") return {cash:0,principal:0};
+    if(o.firstQuoteIntent && !o.sent)return {cash:o.reservedBudget,principal:o.reservedPrincipal};
+    const p=o.orderType==="MARKET" ? round(Math.max(0,o.principal-o.filledPrincipal)) : round(outstanding(o)*o.price);
+    const fee=Math.max(0,feeFor(round(o.filledPrincipal+p))-o.feePaid);
+    return {cash:round(p+fee),principal:p};
+  }
+  function costsAfter(s,symbol,nextShares,buy,paid) {
+    if(nextShares===0) return {avg:0,total:0};
+    const before=s.holdings[symbol] || 0;
+    const avg=before===0 ? 0 : s.averageCosts?.[symbol] ?? null;
+    if(avg===null) return {avg:null,total:null};
+    const beforeCost=before===0 ? 0 : s.costTotals?.[symbol] ?? round(avg*before);
+    if(!buy) return {avg,total:round(beforeCost*(nextShares/before))};
+    const total=round(beforeCost+paid);
+    return {avg:round(total/nextShares),total};
+  }
+  function strategyShares(s) {
+    const totals={};
+    for(const f of s.fills) if(f.owner) totals[f.symbol]=sharesAdd(totals[f.symbol] || 0,f.side==="BUY"?f.qty:-f.qty);
+    return totals;
+  }
+  function nextBasis(before,signedQty,paid) {
+    const shares=sharesAdd(before.shares,signedQty);
+    if(!shares)return {shares:0,total:0,avg:0};
+    if(before.total===null)return {shares,total:null,avg:null};
+    if(signedQty<0)return {shares,total:round(before.total*(shares/before.shares)),avg:before.avg};
+    const total=round(before.total+paid);
+    return {shares,total,avg:round(total/shares)};
+  }
+  function ownerBooks(s,symbol) {
+    const books=new Map();
+    for(const f of s.fills) if(f.owner && f.symbol===symbol) {
+      const before=books.get(f.owner) || {shares:0,total:0,avg:0};
+      books.set(f.owner,nextBasis(before,f.side==="BUY"?f.qty:-f.qty,round(f.principal+f.fee)));
+    }
+    return books;
+  }
+  function attributedFill(s,o,signedQty,paid,newHolding) {
+    const symbol=o.symbol,books=ownerBooks(s,symbol);
+    let manualShares=s.holdings[symbol] || 0;
+    for(const b of books.values())manualShares=sharesAdd(manualShares,-b.shares);
+    const priorAvg=s.manualAverageCosts ?? s.averageCosts,priorTotal=s.manualCostTotals ?? s.costTotals;
+    let manual={shares:manualShares,avg:manualShares?(priorAvg?.[symbol] ?? null):0,total:manualShares?(priorTotal?.[symbol] ?? null):0};
+    if(o.owner) books.set(o.owner,nextBasis(books.get(o.owner) || {shares:0,total:0,avg:0},signedQty,paid));
+    else manual=nextBasis(manual,signedQty,paid);
+    if(newHolding===manual.shares || manual.total===null)return {manual,avg:manual.avg,total:manual.total};
+    let total=manual.total;
+    for(const b of books.values())total=round(total+b.total);
+    return {manual,total,avg:round(total/newHolding)};
+  }
+  function ownerPosition(s,owner,symbol) {
+    symbol=canonical(symbol,s.aliases);
+    const basis=ownerBooks(s,symbol).get(owner) || {shares:0,avg:0,total:0};
+    const shares=basis.shares,costTotal=basis.total;
+    let reserved=0,allReserved=0;
+    for(const o of s.orders) if(active(o) && o.side==="SELL" && o.symbol===symbol) {
+      allReserved=sharesAdd(allReserved,outstanding(o));
+      if(owner && o.owner===owner) reserved=sharesAdd(reserved,outstanding(o));
+    }
+    const physical=s.sellable[symbol] || 0;
+    const walletFree=allReserved>physical ? 0 : sharesAdd(physical,-allReserved);
+    const available=Math.min(reserved>shares?0:sharesAdd(shares,-reserved),walletFree);
+    return {shares,available,reserved,costTotal,avgCost:basis.avg};
+  }
+  function summary(s,quotedSymbol,currentQuote) {
+    const sellable={...s.sellable};
+    const accountSellable={...s.sellable},strategyHeld=strategyShares(s);
+    const bySymbol={};
+    const unpriced=[];
+    let reservedCash=0,openBuys=0;
+    for(const [symbol,qty] of Object.entries(s.exposureHoldings)) {
+      if(!qty)continue;
+      const px=symbol===quotedSymbol && currentQuote?currentQuote.bid:mark(s,s.symbols[symbol]);
+      if(!positive(px) || !valid(qty*px)) {unpriced.push(symbol);continue;}
+      bySymbol[symbol]=round(qty*px);
+    }
+    for(const o of s.orders) {
+      if(!active(o))continue;
+      if(o.side==="SELL") {
+        accountSellable[o.symbol]=sharesAdd(accountSellable[o.symbol] || 0,-outstanding(o));
+        if(!o.owner)sellable[o.symbol]=sharesAdd(sellable[o.symbol] || 0,-outstanding(o));
+      }
+      else {
+        const r=balanceReserved(o);
+        reservedCash=round(reservedCash+r.cash); openBuys=round(openBuys+r.principal);
+        net(bySymbol,o.symbol,r.principal);
+      }
+    }
+    for(const [symbol,shares] of Object.entries(strategyHeld)) {
+      const free=sellable[symbol] || 0;
+      sellable[symbol]=shares>free?0:sharesAdd(free,-shares);
+    }
+    const exposure=round(Object.values(bySymbol).reduce((v,n)=>v+n,0));
+    return {cash:s.cash,availableCash:round(s.cash-reservedCash),reservedCash,holdings:{...s.holdings},
+      averageCosts:{...s.averageCosts},costTotals:{...s.costTotals},
+      sellable,accountSellable,strategyHeld,exposure,exposureBySymbol:bySymbol,openBuys,unpriced};
+  }
+  function result(spec) {
+    return {ok:false,reason:"",symbol:spec?.symbol,side:spec?.side,session:spec?.session,
+      ...(spec?.pct!=null?{pct:spec.pct}:{}),...(spec?.amount!=null?{amount:spec.amount}:{}),
+      qty:0,price:null,principal:0,fee:0,total:0,budget:0,remaining:0,available:0,netProceeds:0,
+      targetSession:"",queued:false,capReason:"",evidence:null,local:true,currentAvgCost:null,nextAvgCost:null,nextShares:null};
+  }
+  function stepFor(a,session) {
+    const raw=Number(a.step);
+    const rawUnits=nanos(a.step);
+    if(!qtyValid(raw) || rawUnits===null || rawUnits<=0n || rawUnits!==nanos(raw)) return 0;
+    const fractional=a.fractional!==false && (session!=="24H" || (a.fractionalExtended ?? a.fractionableEh)===true);
+    // Whole-share-only permission must also satisfy the venue's quantity increment.
+    if(fractional)return raw;
+    let x=rawUnits,y=NANO;
+    while(y){const t=x%y;x=y;y=t;}
+    return fromNanos(rawUnits/x*NANO);
+  }
+  function maxPrincipal(budget) {
+    // Find the largest principal in whole cents that fits the order-level fee reserve.
+    let lo=0,hi=Math.max(0,Math.floor(budget*100+epsilon));
+    while(lo<hi) {
+      const mid=Math.floor((lo+hi+1)/2),principal=mid/100;
+      if(round(principal+feeFor(principal))<=budget+epsilon/4)lo=mid; else hi=mid-1;
+    }
+    return lo/100;
+  }
+  function details(s,spec,execution) {
+    const p=result(spec),reject=reason=>Object.assign(p,{reason});
+    p.symbol=canonical(p.symbol,s.aliases);
+    if(!spec || !["BUY","SELL"].includes(p.side) || !["RTH","24H"].includes(p.session) ||
+       typeof p.symbol!=="string" || !owned(s.symbols,p.symbol)) return reject("请选择有效标的、方向和时段。");
+    const fixed=p.amount!=null, exact=spec.shares!=null;
+    const owner=spec.owner;
+    if(owner!=null && (typeof owner!=="string" || !owner.trim() || owner.length>128))return reject("无效的策略轮次编号。");
+    if(owner) p.owner=owner;
+    if([fixed,p.pct!=null,exact].filter(Boolean).length!==1) return reject("请选择一种委托数量方式。");
+    if(fixed && p.side!=="BUY") return reject("固定金额只适用于买入，卖出请选择股数比例。");
+    if(fixed && (owner || execution?.confirmedSize ? !positive(p.amount) || centsDown(p.amount)!==p.amount : !fixedBudgets.includes(p.amount))) return reject("请选择有效的固定 USDC 金额。");
+    if(exact && ((!owner&&!execution?.confirmedSize) || p.side!=="SELL" || !qtyValid(spec.shares) || spec.shares<=0))return reject("卖出须指定有效的已确认股数。");
+    if(owner && p.side==="SELL" && !exact)return reject("策略卖出须指定本轮股数。");
+    if(!fixed && !exact && !percentages.includes(p.pct)) return reject("请选择有效的委托比例。");
+    const a=s.symbols[p.symbol],buy=p.side==="BUY",q=quote(s,p.symbol,execution);
+    const snap=summary(s,p.symbol,q),step=stepFor(a,p.session);
+    p.orderType=spec.orderType ?? (p.session==="RTH"?"MARKET":"LIMIT");
+    const limit=p.orderType==="LIMIT";
+    if(!["MARKET","LIMIT"].includes(p.orderType) || (p.session==="24H" && !limit))return reject("24 小时时段支持限价委托，市价委托仅限常规盘。");
+    if(!limit && spec.limitPrice!=null)return reject("市价委托不能指定限价。");
+    if(limit && (spec.orderType!=null || spec.limitPrice!=null) && !positive(spec.limitPrice))return reject("请输入有效的每股限价。");
+    if(limit && spec.limitPrice!=null && a.tickSize!=null) {
+      const priceRatio=ratio(spec.limitPrice),tickRatio=ratio(a.tickSize);
+      if(!tickRatio || tickRatio[0]<=0n || (priceRatio[0]*tickRatio[1])%(priceRatio[1]*tickRatio[0])!==0n)return reject("限价须符合标的的最小价格步长。");
+    }
+    const phase=execution?.phase ?? s.phase;
+    if(!phases.includes(phase))return reject("未知的模拟市场时段。");
+    if(buy) p.currentAvgCost=(s.holdings[p.symbol] || 0)===0 ? 0 : snap.averageCosts[p.symbol] ?? null;
+    p.available=buy?snap.availableCash:owner?ownerPosition(s,owner,p.symbol).available:(snap.sellable[p.symbol] || 0);p.remaining=p.available;
+    p.queued=!eligible(p.session,p.orderType,phase);
+    p.targetSession=p.session==="RTH" ? (p.queued?s.nextRth:"当前模拟常规盘") : (p.queued?s.nextOvernight:"当前模拟可交易时段");
+    if(buy && a.buyable!==true) return reject("此标的不在模拟买入白名单。");
+    if(buy && !limit && (a.fractional!==true || a.notionalMarket===false)) return reject("该标的未确认支持常规盘按 USDC 金额市价买入。");
+    if(!positive(step))return reject("缺少有效的模拟数量步长。");
+    const minQty=a.minQty==null ? step : Number(a.minQty);
+    if(!qtyValid(minQty) || minQty<=0 || (a.minQty!=null && nanos(a.minQty)!==nanos(minQty)))return reject("缺少有效的模拟最低委托股数。");
+    p.minQty=minQty;
+    const minNotional=Number(a.minNotional);
+    if(a.minNotional==null || a.minNotional==="" || !valid(minNotional)) return reject("缺少有效的模拟最低名义金额。");
+    if((execution || (spec.orderType && limit)) && !q)return reject("缺少有效的模拟双边盘口。");
+    if(p.session==="24H") {
+      if(a.overnight!==true) return reject("该标的未确认支持 24H 限价委托。");
+      if(!q) return reject("缺少有效的本地回放双边盘口，无法确定 24H 限价。");
+    }
+    const ref=limit && spec.limitPrice!=null?spec.limitPrice:q?(buy?q.ask:q.bid):mark(s,a);
+    if(!positive(ref)) return reject("缺少模拟参考价，无法计算股数。");
+    p.price=ref; p.step=step;
+    if(limit)p.limitPrice=ref;
+    p.evidence=q || {source:"REFERENCE_ONLY",asOf:a.referenceAsOf ?? null,local:true};
+    if(buy) {
+      p.budget=fixed ? p.amount : centsDown(p.available*p.pct/100);
+      if(fixed && p.available<p.budget) return reject("可用 USDC 不足以覆盖指定的 "+p.budget+" USDC 含费预算。");
+      if(!positive(p.available))return reject("没有可用 USDC。");
+      if(snap.unpriced.length) return reject("持仓缺少样例估值，无法校验总敞口。");
+      const requestedPrincipal=maxPrincipal(p.budget);
+      const caps=[
+        [requestedPrincipal,""],[s.limits.order,"单笔本金上限"],
+        [Math.max(0,s.limits.symbol-(snap.exposureBySymbol[p.symbol] || 0)),"单票敞口上限"],
+        [Math.max(0,s.limits.account-snap.exposure),"总敞口上限"]
+      ];
+      const ceiling=Math.min(...caps.map(([v])=>v));
+      const capReason=caps.filter(([v,name])=>name && Math.abs(v-ceiling)<epsilon).map(x=>x[1]).join("、");
+      if(!fixed && ceiling+epsilon/4<requestedPrincipal) p.capReason=capReason;
+      p.principal=fixed ? requestedPrincipal : centsDown(ceiling);
+      if(p.principal<=0) return reject(p.capReason || "预算不足以覆盖本金和费用。");
+      p.qty=qtyFromBudget(p.principal,ref,step);
+      if(!positive(p.qty))return reject("在当前预算与数量步长下，买不到一个可交易单位。");
+      if(limit) p.principal=round(p.qty*ref);
+      if(fixed && p.principal>ceiling+epsilon/4) {
+        p.capReason=capReason;
+        return reject("指定预算对应的委托本金超过"+capReason+"。");
+      }
+      p.fee=feeFor(p.principal);p.total=round(p.principal+p.fee);
+      p.remaining=round(p.available-p.total);
+      if(!valid(p.total) || p.total>p.budget+epsilon/4 || p.remaining<0)return reject("含费金额超出预算。");
+    } else {
+      if(!positive(p.available))return reject("该股票暂无可卖股数。");
+      if(exact && (spec.shares>p.available || nanos(spec.shares)%nanos(step)!==0n))return reject("指定卖出数量超过本轮可卖股数或不符合步长。");
+      const desiredUnits=exact?nanos(spec.shares)*100n:nanos(p.available)*BigInt(p.pct);
+      p.qty=exact?spec.shares:qtyPortion(p.available,p.pct,step);
+      if(!positive(p.qty))return reject("该比例低于可交易数量步长，无法卖出。");
+      if(nanos(p.qty)*100n<desiredUnits) p.capReason="已按本时段可交易数量步长向下取整";
+      p.principal=round(p.qty*ref);p.fee=feeFor(p.principal);
+      p.total=p.principal;p.netProceeds=round(p.principal-p.fee);
+      p.remaining=sharesAdd(p.available,-p.qty);
+      if(!valid(p.principal) || p.netProceeds<0) return reject("预计卖出金额不足以覆盖费用或金额超出范围。");
+    }
+    if(p.qty<minQty)return reject("低于该标的模拟最低委托股数 "+minQty+" 股。");
+    if(buy && !limit ? p.principal<minNotional : !meetsNotional(p.qty,ref,minNotional))return reject("低于该标的模拟最低名义金额。");
+    if(buy) {
+      const projected=sharesAdd(s.holdings[p.symbol] || 0,p.qty);
+      if(qtyValid(projected)) {
+        p.nextShares=projected;
+        p.nextAvgCost=costsAfter(s,p.symbol,projected,true,p.total).avg;
+      }
+    }
+    p.ok=true;
+    return p;
+  }
+  function preview(s,spec,execution) {return details(s,spec,execution);}
+  function lookup(s,id) {return s.orders.find(o=>o.id===id) || null;}
+  const no=(reason,order=null)=>({ok:false,reason,order});
+  const yes=(order,extra={})=>({ok:true,reason:"",order,...extra});
+  function fingerprint(spec,aliases) {
+    const parts=[canonical(spec?.symbol,aliases),spec?.side,spec?.session,spec?.pct];
+    if(spec?.amount!=null) parts.push("amount",spec.amount);
+    for(const k of ["orderType","limitPrice","owner","shares"]) if(spec?.[k]!=null)parts.push(k,spec[k]);
+    return JSON.stringify(parts);
+  }
+  function submit(s,spec,clientId,execution) {
+    if(typeof clientId!=="string" || !clientId.trim() || clientId.length>128) return no("缺少有效模拟确认编号。");
+    const old=lookup(s,clientId),key=fingerprint(spec,s.aliases);
+    if(old)return old.fingerprint===key ? yes(old,{replay:true}) : no("同一确认编号已用于其他委托。",old);
+    const p=preview(s,spec,execution);
+    if(!p.ok)return no(p.reason);
+    const o={...p,id:clientId,fingerprint:key,status:p.queued?"queued":"open",filled:0,filledPrincipal:0,
+      feePaid:0,avgFillPrice:null,simulation:true,...(spec.orderType?{explicitType:true}:{})};
+    s.orders.push(o);
+    return yes(o);
+  }
+  function advance(s,id,eventId,execution) {
+    const o=lookup(s,id);
+    if(!o)return no("找不到原模拟委托。");
+    if(eventId && (o.appliedEvents || []).includes(eventId))return yes(o,{replay:true});
+    if(!active(o))return no("委托已结束。",o);
+    if(o.owner && !execution)return no("策略委托需要本轮的模拟行情事件。",o);
+    const a=s.symbols[o.symbol],q=quote(s,o.symbol,execution),limit=o.orderType==="LIMIT",fromQueue=o.status==="queued";
+    const nextPhase=o.session==="RTH"?"RTH":"OVERNIGHT";
+    const phase=execution?execution.phase:(o.replayPhase || (fromQueue && !eligible(o.session,o.orderType,s.phase)?nextPhase:s.phase));
+    if(!phases.includes(phase) || !eligible(o.session,o.orderType,phase))return no("当前模拟时段不允许此委托成交。",o);
+    if(execution?.fill!=null && !["partial","full"].includes(execution.fill))return no("未知的模拟成交方式。",o);
+    if((execution || limit || (o.explicitType && !fromQueue)) && !q)return no("缺少本次成交的有效模拟双边盘口。",o);
+    if(!a)return no("暂未取得该标的的模拟资料。",o);
+    if(o.session==="24H" && (!q || a.overnight!==true))return no("模拟盘口或 24H 资格不可用，委托未推进。",o);
+    if(o.side==="BUY" && a.buyable!==true)return no("买入白名单已变化，委托未推进。",o);
+    const stamp=()=>{if(eventId)(o.appliedEvents ||= []).push(eventId);};
+    let step=o.step;
+    const activate=()=>{o.step=step;o.status="open";o.queued=false;if(!execution)o.replayPhase=phase;stamp();return yes(o,{event:"opened"});};
+    if(fromQueue) {
+      // Recheck the original allocation on a simulated opening, excluding only this order's reservation.
+      const otherOrders={...s,orders:s.orders.filter(other=>other.id!==o.id)},funds=summary(otherOrders,o.symbol,q);
+      if (!limit && o.side==="BUY" && (a.fractional!==true || a.notionalMarket===false)) return no("该标的当前不支持按金额市价买入。",o);
+      if (!positive(stepFor(a,o.session)) || !valid(Number(a.minNotional)) || a.minNotional==null || o.principal<Number(a.minNotional)) return no("开市时数量规则或最低金额无法通过复核。",o);
+      if(o.side==="BUY") {
+        if(funds.unpriced.length || o.total>funds.availableCash+epsilon/4 || o.principal>s.limits.order+epsilon/4 ||
+           (funds.exposureBySymbol[o.symbol] || 0)+o.principal>s.limits.symbol+epsilon/4 ||
+           funds.exposure+o.principal>s.limits.account+epsilon/4) return no("模拟开市复核未通过资金或本金限额，原委托继续等待。",o);
+      } else if(o.qty>(o.owner?ownerPosition(otherOrders,o.owner,o.symbol).available:(funds.sellable[o.symbol] || 0))) return no("模拟开市复核发现可卖股数不足。",o);
+      const stepNow=stepFor(a,o.session),minNow=a.minQty==null?stepNow:Number(a.minQty);
+      if (!qtyValid(minNow) || minNow<=0 || o.qty<minNow) return no("模拟开市复核未达到最低委托股数。",o);
+      if (limit || o.side==="SELL") {
+        if (nanos(o.qty)%nanos(stepNow)!==0n) return no("模拟开市复核发现股数不符合当前时段步长。",o);
+      }
+      step=stepNow;
+      if(!execution)return activate();
+    }
+    const buy=o.side==="BUY";
+    const px=q?(buy?q.ask:q.bid):Number(a.rthFillPrice);
+    if(!positive(px))return no("缺少独立的模拟成交报价，委托继续等待。",o);
+    if(limit && (buy?px>o.price:px<o.price))return fromQueue?activate():no("模拟盘口尚未达到限价，委托继续等待。",o);
+    const available=!limit && buy ? qtyFromBudget(round(o.principal-o.filledPrincipal),px,step) : outstanding(o);
+    if(!positive(available))return no("剩余预算不足一个交易单位，可撤销余量。",o);
+    let qty=available;
+    if(execution?.fill==="partial" || (execution?.fill!=="full" && !o.filled)) {
+      const part=qtyPortion(available,50,step);
+      if(positive(part) && (buy || part*px>=feeFor(part*px))) qty=part;
+    }
+    const gross=round(qty*px),total=round(o.filledPrincipal+gross),fee=feeFor(total),deltaFee=round(fee-o.feePaid);
+    const reserved=balanceReserved(o);
+    if(!valid(total) || !valid(fee) || (buy && round(gross+deltaFee)>reserved.cash+epsilon/4)) return no("模拟成交超出原委托预留。",o);
+    if(buy && round(gross+deltaFee)>s.cash+epsilon/4) return no("可用现金不足。",o);
+    if(!buy) {
+      const rest={...s,orders:s.orders.filter(other=>other.id!==o.id)};
+      const availableToOrder=o.owner?ownerPosition(rest,o.owner,o.symbol).available:(summary(rest).sellable[o.symbol] || 0);
+      if(qty>availableToOrder || qty>(s.holdings[o.symbol]||0) || qty>(s.sellable[o.symbol]||0) || s.cash+gross<deltaFee)return no("本单可卖股数或现金不足。",o);
+    }
+    const newCash=round(s.cash+(buy?-gross:gross)-deltaFee);
+    if(!valid(newCash))return no("成交后现金超出可表示范围。",o);
+    const signedQty=buy?qty:-qty, priorExposure=s.exposureHoldings[o.symbol] || 0;
+    const newHolding=sharesAdd(s.holdings[o.symbol] || 0,signedQty), newSellable=sharesAdd(s.sellable[o.symbol] || 0,signedQty);
+    const stillOwned=strategyShares(s)[o.symbol] || 0;
+    const minExposure=o.owner?sharesAdd(stillOwned,signedQty):stillOwned;
+    const newExposure=Math.max(minExposure,!buy && qty>=priorExposure?0:sharesAdd(priorExposure,signedQty));
+    const target=buy && !limit ? sharesAdd(o.filled,available) : o.qty;
+    const newFilled=sharesAdd(o.filled,qty);
+    if (![newHolding,newSellable,newExposure,target,newFilled].every(qtyValid)) return no("成交后股数超出可表示范围。",o);
+    const costs=attributedFill(s,o,signedQty,round(gross+deltaFee),newHolding);
+    s.cash=newCash; s.holdings[o.symbol]=newHolding;s.sellable[o.symbol]=newSellable;
+    (s.averageCosts ??= {})[o.symbol]=costs.avg;
+    (s.costTotals ??= {})[o.symbol]=costs.total;
+    (s.manualAverageCosts ??= {})[o.symbol]=costs.manual.avg;
+    (s.manualCostTotals ??= {})[o.symbol]=costs.manual.total;
+    s.exposureHoldings[o.symbol]=newExposure;
+    o.step=step;o.queued=false;o.qty=target;o.filled=newFilled;o.filledPrincipal=total;o.feePaid=fee;o.avgFillPrice=round(total/o.filled);
+    o.status=outstanding(o)===0?"filled":"partial";
+    s.fills.push({id:o.id+"-"+(s.fills.filter(x=>x.orderId===o.id).length+1),orderId:o.id,symbol:o.symbol,side:o.side,
+      qty,price:px,principal:gross,fee:deltaFee,evidence:q?.source || "SIM_RTH_FILL",local:true,...(o.owner?{owner:o.owner}:{})});
+    stamp();return yes(o,{event:o.status});
+  }
+  function cancel(s,id) {
+    const o=lookup(s,id);
+    if(!o)return no("找不到原模拟委托。");
+    if(o.status==="canceled")return yes(o,{replay:true});
+    if(!active(o))return no("已成交委托不可撤销。",o);
+    o.status="canceled";o.queued=false;return yes(o);
+  }
+
+  function reserve24(s,spec){
+    const symbol=canonical(spec.symbol,s.aliases),a=s.symbols[symbol],buy=spec.side==="BUY";
+    if(!a||a.overnight!==true||(!buy&&spec.side!=="SELL")||(buy&&!a.buyable))return no("标的或 24 小时交易资格不可用。");
+    if(![-5,-3,-2,-1,0,1,2,3,5].includes(spec.offset))return no("请选择有效价格偏移。");
+    const fixed=spec.amount!=null;
+    if(fixed ? !buy||spec.pct!=null||!fixedBudgets.includes(spec.amount) : !percentages.includes(spec.pct))return no("请选择有效的委托金额或比例。");
+    const snap=summary(s),available=buy?snap.availableCash:(snap.sellable[symbol]||0),step=stepFor(a,"24H");
+    if(!(step>0&&Number.isFinite(a.minNotional)))return no("缺少数量或最低金额规则。");
+    if(!buy){
+      const qty=qtyPortion(available,spec.pct,step);
+      if(!(qty>0 && qty>=(a.minQty??step)))return no("可卖股数不足。");
+      return {ok:true,symbol,available,qty,remaining:sharesAdd(available,-qty),reservedBudget:0,reservedPrincipal:0};
+    }
+    if(snap.unpriced.length)return no("持仓缺少价格，无法核对敞口。");
+    const wanted=fixed?spec.amount:centsDown(available*spec.pct/100);
+    const cap=centsDown(Math.min(s.limits.order,s.limits.symbol-(snap.exposureBySymbol[symbol]||0),s.limits.account-snap.exposure));
+    const initial=maxPrincipal(wanted),principal=Math.min(cap,initial);
+    if(fixed && (available<wanted||initial>cap))return no("可用资金或风控额度不足以覆盖固定含费预算。");
+    if(!(principal>0&&principal>=a.minNotional))return no("可用本金未达到最低金额。");
+    const reservedBudget=Math.min(wanted,round(principal+feeFor(principal)));
+    return {ok:true,symbol,available,qty:0,remaining:round(available-reservedBudget),reservedBudget,reservedPrincipal:principal};
+  }
+  return Object.freeze({fixedBudgets,create,summary,preview,submit,advance,cancel,lookup,ownerPosition,quote,feeFor,reserve24});
+})();
+globalThis.DeskEngine = DeskEngine;
+
+</script>
+<script>
+/* Single-cycle DCA rounds for the offline desk. The execution engine owns all
+   orders, reservations and fills. This module never makes network requests. */
+const DeskDay=(()=>{
+  "use strict";
+  const dates=["2026-11-20","2026-11-23","2026-11-24","2026-11-25","2026-11-27","2026-11-30","2026-12-01","2026-12-02","2026-12-03","2026-12-04"];
+  const open=phase=>["PRE","RTH","POST","OVERNIGHT"].includes(phase);
+  const next=date=>dates.includes(date)?dates[dates.indexOf(date)+1]||null:null;
+  // This offline fixture spans US Eastern standard time. The 27 November session closes early.
+  function replayWindow(day,phase){
+    if(!dates.includes(day)||!open(phase))return null;
+    const midnight=Date.parse(day+"T00:00:00Z"),early=day==="2026-11-27";
+    const hours={OVERNIGHT:[1,9],PRE:[9,14.5],RTH:[14.5,early?18:21],POST:[early?18:21,early?22:25]}[phase];
+    return hours.map(h=>midnight+h*3600000);
+  }
+  const clock=(s,symbol,mode="CLOSED")=>{
+    const a=s.symbols[symbol],day=dates[1],asOf=mode==="OPEN"?Date.parse(day+"T14:35:00Z"):Date.parse("2026-11-21T15:00:00Z");
+    return {phase:mode==="OPEN"?"RTH":"CLOSED",tradeDate:mode==="OPEN"?day:dates[0],targetDay:day,asOf,
+      quote:a?{symbol,bid:a.bid,ask:a.ask,quoteKind:a.quoteKind,quoteFresh:a.quoteFresh,quoteAsOf:mode==="OPEN"&&a.quoteFresh!==false&&a.quoteAsOf===s.asOf?asOf:a.quoteAsOf}:null};
+  };
+  function usable(s,symbol,m){
+    if(!m||!dates.includes(m.tradeDate)||!open(m.phase)||s.symbols[symbol]?.overnight!==true||m.accepting===false)return null;
+    const raw=m.quote,window=replayWindow(m.tradeDate,m.phase);
+    if(!raw||raw.symbol&&raw.symbol!==symbol||raw.phase&&raw.phase!==m.phase||raw.tradeDate&&raw.tradeDate!==m.tradeDate||
+      !Number.isFinite(raw.quoteAsOf??raw.asOf)||!Number.isFinite(m.asOf))return null;
+    const stamp=raw.quoteAsOf??raw.asOf;
+    if(stamp<window[0]||m.asOf>=window[1])return null;
+    const source=raw.quoteKind??raw.kind;if(source&&!["REPLAY_BBO","SIM_BBO"].includes(source))return null;
+    return DeskEngine.quote(s,symbol,m);
+  }
+  function inBand(s,symbol,px,q){
+    const band=s.symbols[symbol]?.simPriceBand;
+    return !!q&&Number.isFinite(px)&&Number.isFinite(band?.down)&&Number.isFinite(band?.up)&&band.down>0&&band.up>=1&&
+      px+1e-9>=q.ask*band.down&&px<=q.bid*band.up+1e-9;
+  }
+  function offsetPrice(s,symbol,side,offset,q){
+    const tick=s.symbols[symbol]?.tickSize||.01;
+    return Math.round(Math.round((side==="BUY"?q.ask:q.bid)*(100+offset)/(100*tick))*tick*1e8)/1e8;
+  }
+  function receipt(o){return {id:o.id,status:"EXPIRED",filled:o.filled,principal:o.filledPrincipal,fee:o.feePaid};}
+  function settled(o,r){return !!r&&r.id===o.id&&["EXPIRED","CANCELED"].includes(r.status)&&r.filled===o.filled&&r.principal===o.filledPrincipal&&r.fee===o.feePaid;}
+  function accept(s,spec,id,m){
+    const key=JSON.stringify([spec.symbol,spec.side,spec.amount??null,spec.pct??null,spec.offset]);
+    const prior=DeskEngine.lookup(s,id);
+    if(prior)return prior.intentKey===key?{ok:true,order:prior,replay:true}:{ok:false,reason:"编号已用于其他意向。"};
+    const p=DeskEngine.reserve24(s,spec);if(!p.ok)return p;
+    if(!id||!m||!dates.includes(m.tradeDate)||!Number.isFinite(m.asOf))return {ok:false,reason:"缺少有效交易日。"};
+    const day=open(m.phase)?m.tradeDate:(m.targetDay||next(m.tradeDate));
+    if(!dates.includes(day)||day<m.tradeDate)return {ok:false,reason:"演示日历未收录目标交易日。"};
+    const o={...p,side:spec.side,offset:spec.offset,...(spec.amount!=null?{amount:spec.amount}:{pct:spec.pct}),id,intentKey:key,firstQuoteIntent:true,sent:false,session:"24H",timeInForce:"DAY",orderType:"LIMIT",
+      targetDay:day,targetSession:day,filled:0,filledPrincipal:0,feePaid:0,avgFillPrice:null,status:"queued",queued:true,price:null,
+      filledAt:null,lock:null,lastMarket:m,appliedEvents:[],reason:"已预留，等目标交易日首个合资格盘口。"};
+    s.orders.push(o);
+    const q=usable(s,o.symbol,m);
+    if(m.tradeDate===day&&q)lock(s,o,m,q);
+    return {ok:true,order:o};
+  }
+  function lock(s,o,m,q){
+    o.price=o.limitPrice=offsetPrice(s,o.symbol,o.side,o.offset,q);
+    o.lock={bid:q.bid,ask:q.ask,asOf:q.asOf,tradeDate:m.tradeDate,phase:m.phase};
+    o.reason="限价已锁定，等待发单前重新读取盘口。";
+  }
+  function advance(s,id,event,m){
+    const o=DeskEngine.lookup(s,id);
+    if(!o?.firstQuoteIntent||!event||!m||!dates.includes(m.tradeDate)||!Number.isFinite(m.asOf))return {ok:false,reason:"缺少原意向或有效行情事件。"};
+    if(o.appliedEvents.includes(event)||["filled","expired","canceled"].includes(o.status))return {ok:true,order:o,replay:true};
+    const wait=reason=>{o.reason=reason;o.appliedEvents.push(event);return {ok:true,order:o};};
+    if(m.asOf<o.lastMarket.asOf||m.tradeDate<o.lastMarket.tradeDate)return wait("忽略较早的行情事件。");
+    o.lastMarket=m;
+    if(m.tradeDate>o.targetDay||m.tradeDate===o.targetDay&&m.dayEnded){
+      if(o.sent&&!settled(o,m.receipt)){o.reconciling=true;return wait("已过 DAY，待原单终态及累计成交、费用核对。");}
+      o.status="expired";o.queued=false;o.reconciling=false;return wait(o.sent?"DAY 已到期，已核对成交，释放余量。":"目标交易日已过，意向到期并释放预留。");
+    }
+    if(o.reconciling)return wait("等待原单终态核对。");
+    const q=usable(s,o.symbol,m);
+    if(m.tradeDate!==o.targetDay||!q)return wait("等待目标交易日可受理时段的新鲜双边盘口。");
+    if(!o.lock){lock(s,o,m,q);return wait(o.reason);}
+    if(q.asOf<=(o.lastQuoteAt??o.lock.asOf))return wait("等待新一笔盘口。");
+    o.lastQuoteAt=q.asOf;
+    if(!o.sent){
+      o.checkedQuote={bid:q.bid,ask:q.ask,asOf:q.asOf,phase:m.phase};
+      if(!inBand(s,o.symbol,o.limitPrice,q))return wait("锁价超出本次盘口的价格带，等待恢复。");
+      const rest={...s,orders:s.orders.filter(x=>x!==o)};
+      const size=o.side==="BUY"?{amount:o.reservedBudget}:{shares:o.qty};
+      const order=DeskEngine.submit(rest,{symbol:o.symbol,side:o.side,session:"24H",orderType:"LIMIT",limitPrice:o.limitPrice,...size},id,{...m,confirmedSize:true});
+      if(!order.ok)return wait(order.reason);
+      const original={pct:o.pct,amount:o.amount};
+      Object.assign(o,order.order,original,{sent:true,status:"open",queued:false,reason:"已按锁定限价提交 DAY 委托。"});
+      o.appliedEvents.push(event);return {ok:true,order:o};
+    }
+    const fill=DeskEngine.advance(s,id,event,m);
+    if(!fill.ok)return wait(fill.reason);
+    o.reason=o.status==="filled"?"已成交。":"部分成交，等待剩余股数。";return fill;
+  }
+  function replay(s,symbol,last,day,op,order={}){
+    const previous=last||clock(s,symbol), asset=s.symbols[symbol];
+    let date=day,phase=open(previous.phase)?previous.phase:"OVERNIGHT",dayEnded=false;
+    if(op==="end"||op==="receipt"){date=order.targetDay||day;phase="CLOSED";dayEnded=true;}
+    if(!dates.includes(date))return null;
+    const asOf=Math.max((previous.asOf||0)+1000,dayEnded?Date.parse(date+"T00:00:00Z")+25*3600000:replayWindow(date,phase)[0]+60000);
+    const base=previous.quote?.ask||asset?.referenceClose;
+    let ask=base,bid=previous.quote?.bid??(base-.01);
+    if(op==="open"&&previous.phase==="CLOSED"){ask=Math.round(base*1.012*100)/100;bid=ask-.01;}
+    if(op==="outside"&&order.price>0){ask=Math.round(order.price*1.22*100)/100;bid=ask-.01;}
+    if(op==="inside"&&order.price>0){bid=order.side==="SELL"?order.price:order.price-.01;ask=bid+.01;}
+    const quote=dayEnded||op==="missing"?null:{symbol,phase,tradeDate:date,bid:Math.round(bid*100)/100,ask:Math.round(ask*100)/100,quoteAsOf:asOf,quoteKind:"SIM_BBO",quoteFresh:true};
+    return {phase,tradeDate:date,asOf,dayEnded,quote,...(op==="receipt"?{receipt:receipt(order)}:{})};
+  }
+  return Object.freeze({dates,next,clock,usable,inBand,offsetPrice,receipt,settled,accept,advance,replay});
+})();
+globalThis.DeskDay=DeskDay;
+const DeskStrategy = (() => {
+  "use strict";
+  const working = order => !!order && ["queued", "open", "partial"].includes(order.status);
+  const money = value => Math.round(value * 1e8) / 1e8;
+  const units = value => Math.round(value * 1e9) / 1e9;
+  const safeId = value => typeof value === "string" && value.length > 0 && value.length <= 180 &&
+    !["__proto__", "constructor", "prototype"].includes(value);
+  const lookup = (s, id) => s.strategies?.rounds && Object.hasOwn(s.strategies.rounds, id) ? s.strategies.rounds[id] : null;
+  const rateOptions = [1, 2, 3, 5], amountOptions = [50, 100, 200, 300];
+  const phases = ["RTH", "PRE", "POST", "OVERNIGHT", "CLOSED"];
+  const toMillis = value => typeof value === "number" ? value : (typeof value === "string" ? Date.parse(value) : NaN);
+  const error = reason => ({ok:false, reason});
+  function quoteSnapshot(s, symbol, input) {
+    const a = s.symbols[symbol];
+    const raw = input === undefined ? a : input?.quote;
+    if (!a || !raw) return null;
+    const time = toMillis(input?.asOf ?? s.asOf);
+    const quoted = toMillis(raw.quoteAsOf ?? raw.asOf ?? (input?.quote ? time : a.quoteAsOf));
+    const phase = input?.phase ?? s.phase;
+    const {bid, ask} = raw;
+    const kind = raw.quoteKind ?? raw.kind ?? raw.source ?? (input?.quote ? "SIM_BBO" : a.quoteKind);
+    if (!phases.includes(phase) || !["SIM_BBO", "REPLAY_BBO"].includes(kind) ||
+        !Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask < bid ||
+        !Number.isFinite(time) || !Number.isFinite(quoted) || quoted > time ||
+        time - quoted > (s.quoteMaxAgeMs ?? 60000) || raw.quoteFresh === false || raw.fresh === false) return null;
+    return {phase, asOf:time,tradeDate:input?.tradeDate,targetDay:input?.targetDay,quoteId:input?.quoteId ?? raw.quoteId ?? null,
+      quote:{bid, ask, quoteAsOf:quoted, quoteKind:kind, quoteFresh:true}};
+  }
+  // The event ID and the simulated wall clock can change while the source BBO stays the same.
+  const quoteKey = m => m?.quote?JSON.stringify([m.tradeDate,m.quote.quoteAsOf,m.quote.bid,m.quote.ask]):null;
+  const forwardQuote = (m,last) => !!m && m.asOf>=last.asOf && (!last.quote||m.quote.quoteAsOf>=last.quote.quoteAsOf);
+  const sessionOpen = (s,r,m) => m.phase === "RTH" || (r.config.session === "24H" &&
+    (m.phase === "PRE" || m.phase === "POST" || (m.phase === "OVERNIGHT" && s.symbols[r.symbol].overnight === true)));
+  function markPrice(s, symbol, value, up) {
+    const tick = s.symbols[symbol].tickSize || 0.01;
+    return money((up ? Math.ceil(value / tick - 1e-9) : Math.floor(value / tick + 1e-9)) * tick);
+  }
+  function draft(s, config, market) {
+    if (!config || !s.symbols[config.symbol]?.buyable) return error("请选择已启用的股票。");
+    const {symbol, session, firstDrop, firstAmount, spacing, addAmount, adds, takeMode, takeValue} = config;
+    if (!["RTH","24H"].includes(session) || (session === "24H" && s.symbols[symbol].overnight !== true))
+      return error("该股票未支持所选交易时段。");
+    if (!rateOptions.includes(firstDrop) || !rateOptions.includes(spacing) || !amountOptions.includes(firstAmount) ||
+        !amountOptions.includes(addAmount) || !Number.isInteger(adds) || adds < 0 || adds > 3)
+      return error("请使用可选的跌幅、间距、预算和补仓档数。");
+    if (!(takeMode === "NET" ? [5,10,20,50] : takeMode === "PERCENT" ? rateOptions : []).includes(takeValue))
+      return error("请选择有效的止盈方式及目标。");
+    const deferred=session==="24H" && config.firstQuotePolicy===true;
+    if(deferred&&(!market||!DeskDay.dates.includes(market.tradeDate)||!Number.isFinite(market.asOf)))return error("缺少回放交易日或时钟。");
+    const quote = deferred&&!DeskDay.usable(s,symbol,market)?null:quoteSnapshot(s, symbol, market);
+    if (!quote&&!deferred) return error("缺少有效模拟买一卖一，无法确定启动价。");
+    const anchor = quote?.quote.ask??null;
+    const levels = Array.from({length:adds + 1}, (_,index) => {
+      const drop = firstDrop + index * spacing;
+      return {index, drop, price:anchor===null?null:markPrice(s,symbol,anchor*(1-drop/100),false),
+        amount:index === 0 ? firstAmount : addAmount, orderId:null, status:"WAITING"};
+    });
+    if (levels.some(l => l.price!==null && l.price <= 0)) return error("有档位低于最小报价。");
+    return {ok:true, config:{symbol,session,firstDrop,firstAmount,spacing,addAmount,adds,takeMode,takeValue,...(deferred?{firstQuotePolicy:true}:{})},
+      anchor, levels, totalBudget:firstAmount + adds*addAmount, market:quote||{phase:market.phase,asOf:market.asOf,tradeDate:market.tradeDate,targetDay:market.targetDay,quote:null}};
+  }
+  function levelStatus(order) {
+    return ({queued:"OPEN",open:"OPEN",partial:"PARTIAL",filled:"FILLED",canceled:"CANCELED"})[order?.status] || "WAITING";
+  }
+  function accounting(s,r) {
+    let bought=0, sold=0, buyCost=0, buyFees=0, saleNet=0, sellPrincipal=0, sellFees=0;
+    for (const o of s.orders) {
+      if (o.owner !== r.id || !o.filled) continue;
+      if (o.side === "BUY") {
+        bought=units(bought+o.filled);
+        buyCost=money(buyCost+o.filledPrincipal+o.feePaid);
+        buyFees=money(buyFees+o.feePaid);
+      } else {
+        sold=units(sold+o.filled);
+        sellPrincipal=money(sellPrincipal+o.filledPrincipal);
+        sellFees=money(sellFees+o.feePaid);
+      }
+    }
+    saleNet=money(sellPrincipal-sellFees);
+    const qty=units(bought-sold), averageCost=bought>0 ? buyCost/bought : null;
+    return {qty,bought,sold,buyCost,buyFees,saleNet,sellFees,averageCost,
+      realizedPnl:averageCost===null ? 0 : money(saleNet-(qty===0 ? buyCost : averageCost*sold))};
+  }
+  function netAt(s,r,a,price) {
+    if (!a.bought) return null;
+    if (!a.qty) return a.realizedPnl;
+    if (!(price>0)) return null;
+    const active=DeskEngine.lookup(s,r.exitOrderId);
+    const prior=working(active) ? active.filledPrincipal : 0;
+    const paid=working(active) ? active.feePaid : 0;
+    const gross=money(a.qty*price);
+    return money(a.saleNet+gross-(DeskEngine.feeFor(money(prior+gross))-paid)-a.buyCost);
+  }
+  function floorTarget(s,r,a) {
+    if (r.lockedExitPrice!==null) return r.lockedExitPrice;
+    if (!a.qty || !a.averageCost) return null;
+    if (r.config.takeMode==="PERCENT")
+      return markPrice(s,r.symbol,a.averageCost*(1+r.config.takeValue/100),true);
+    // Find the first venue tick whose liquidation proceeds cover every buy fee
+    // and the cumulative sell commission, including its minimum charge.
+    const tick=s.symbols[r.symbol].tickSize || .01;
+    const raw=(a.buyCost-a.saleNet+r.config.takeValue)/a.qty;
+    let lo=0, hi=Math.max(1,Math.ceil(raw/tick));
+    while (netAt(s,r,a,money(hi*tick)) < r.config.takeValue) {
+      if (hi > Number.MAX_SAFE_INTEGER/2) return null;
+      hi*=2;
+    }
+    while(lo+1<hi) {
+      const mid=lo+Math.floor((hi-lo)/2);
+      if(netAt(s,r,a,money(mid*tick))>=r.config.takeValue) hi=mid;
+      else lo=mid;
+    }
+    return money(hi*tick);
+  }
+  function fundingState(s,r) {
+    const pausedForFunds = r.state==="PAUSED" && (r.pauseCause==="FUNDS" || (r.pauseCause==null && r.shortfall>0));
+    const pending = pausedForFunds && r.levels.find(level=>level.status==="WAITING" && !level.orderId);
+    return pending ? {waitingForFunds:true,shortfall:money(Math.max(0,(pending.remainingBudget??pending.amount)-DeskEngine.summary(s).availableCash))}
+      : {waitingForFunds:false,shortfall:0};
+  }
+  function view(s,id,market) {
+    const r=lookup(s,id);
+    if (!r) return null;
+    const a=accounting(s,r), targetPrice=floorTarget(s,r,a);
+    const funds=fundingState(s,r);
+    const current=market ? quoteSnapshot(s,r.symbol,market) : r.lastMarket;
+    const levels=r.levels.map(l=>({...l,status:l.orderId ? levelStatus(DeskEngine.lookup(s,l.orderId)) : l.status}));
+    const exit=DeskEngine.lookup(s,r.exitOrderId);
+    const active=working(exit) ? exit : levels.map(l=>DeskEngine.lookup(s,l.orderId)).find(working);
+    return {id:r.id, config:{...r.config}, symbol:r.symbol, anchor:r.anchor, totalBudget:r.totalBudget, levels,
+      state:r.state, ...a, targetPrice, lockedExitPrice:r.lockedExitPrice,
+      expectedNetAtTarget:netAt(s,r,a,targetPrice), estimatedNetNow:netAt(s,r,a,current?.quote?.bid),
+      ...funds, reason:funds.waitingForFunds && funds.shortfall===0 ? "本档资金已足，可以恢复观察。" : r.reason,
+      activeOrderId:active?.id || null, exitOrderId:r.exitOrderId,
+      tradeDate:r.tradeDate,lockedAt:r.lockedAt,reconciling:r.reconciling||null,lastMarket:{...r.lastMarket,quote:r.lastMarket.quote?{...r.lastMarket.quote}:null}, exitOrderIds:[...r.exitOrderIds]};
+  }
+  const result=(s,r,extra={})=>({ok:true,round:view(s,r.id),...extra});
+  function start(s,id,config,market) {
+    if (!safeId(id) || !id.trim() || id.length>108) return error("缺少有效的轮次编号。");
+    const prev=lookup(s,id);
+    if (prev) {
+      if (Object.entries(prev.config).some(([key,val])=>config?.[key]!==val))
+        return {ok:false,reason:"该轮编号已用于其他参数。",round:view(s,id)};
+      return result(s,prev,{replay:true});
+    }
+    const d=draft(s,config,market);
+    if(!d.ok) return d;
+    const r={id,config:d.config,symbol:d.config.symbol,anchor:d.anchor,totalBudget:d.totalBudget,levels:d.levels,state:"WAITING",
+      pauseCause:null,reason:"等待触及首档价格。",lockedExitPrice:null,exitOrderId:null,exitOrderIds:[],
+      lastMarket:d.market,lastTickKey:quoteKey(d.market),lastFillKey:null,lastExecutionQuoteKey:null,events:{}};
+    if(d.config.firstQuotePolicy){
+      r.tradeDate=d.market.phase==="CLOSED"?(market.targetDay||DeskDay.next(market.tradeDate)):market.tradeDate;
+      if(!DeskDay.dates.includes(r.tradeDate))return error("目标交易日超出演示日历。");
+      if(!d.anchor)r.reason="等待本轮首个合资格卖一，尚未锁定各档买价。";
+      else r.lockedAt=d.market.quote.quoteAsOf;
+    }
+    r.displayBook=chartBook(s,r,market??r.lastMarket);
+    s.strategies ||= {version:1,rounds:{}};
+    s.strategies.rounds[id]=r;
+    return result(s,r);
+  }
+  function sync(s,id,market) {
+    const r=lookup(s,id);
+    if (!r) return error("没有找到该轮策略。");
+    const m=market && quoteSnapshot(s,r.symbol,market);
+    let canceled=false;
+    for (const l of r.levels) {
+      if (!l.orderId) continue;
+      const status=levelStatus(DeskEngine.lookup(s,l.orderId));
+      if (status!==l.status) {
+        if (status==="FILLED" || status==="CANCELED") r.lastFillKey=quoteKey(m || r.lastMarket);
+        if (status==="CANCELED") canceled=true;
+        l.status=status;
+      }
+    }
+    const a=accounting(s,r);
+    if (r.lockedExitPrice!==null) {
+      r.state=a.qty>0 ? "EXITING" : "COMPLETED"; r.pauseCause=null;
+      if (!a.qty) r.reason="本轮持股已全部卖出。";
+    } else if(canceled) { r.state="PAUSED"; r.reason="买单余量已撤销，后续买入已暂停。";r.pauseCause="CANCELED"; }
+    else if(r.levels.some(l=>["OPEN","PARTIAL"].includes(l.status))) r.state="BUYING";
+    else if(r.state==="BUYING"){r.state="WAITING";r.reason="待下一笔新报价。";}
+    return result(s,r);
+  }
+  // The execution engine keeps its last actionable book. A later closed or empty
+  // market event must clear the displayed bid without changing execution evidence.
+  const transientBooks=new WeakMap();
+  function chartBook(s,r,input) {
+    const observedAt=toMillis(input?.asOf),book=quoteSnapshot(s,r.symbol,input);
+    const raw=input?.quote;
+    const eligible=book && forwardQuote(book,r.lastMarket) && !r.reconciling && !input?.dayEnded && input?.accepting!==false &&
+      (!raw?.symbol || raw.symbol===r.symbol) && (!raw?.phase || raw.phase===input.phase) &&
+      (!raw?.tradeDate || raw.tradeDate===input.tradeDate) && sessionOpen(s,r,book) &&
+      (!r.config.firstQuotePolicy || (input.tradeDate===r.tradeDate && DeskDay.usable(s,r.symbol,input)));
+    return {observedAt,closed:input?.phase==="CLOSED",tradeDate:input?.tradeDate,
+      bid:eligible?book.quote.bid:null,at:eligible?book.quote.quoteAsOf:null};
+  }
+  function record(s,r,event,kind,market,action) {
+    if (!safeId(event)) return {ok:false,reason:"缺少有效的演练事件编号。",round:view(s,r.id)};
+    if (Object.hasOwn(r.events,event)) {
+      const saved=r.events[event];
+      if (saved.kind!==kind) return {ok:false,reason:"事件编号已用于其他操作。",round:view(s,r.id)};
+      return {ok:saved.ok,reason:saved.reason,replay:true,round:view(s,r.id)};
+    }
+    const out=action();
+    if(out.ok && !out.replay) r.events[event]={kind,ok:true,reason:out.reason || ""};
+    if(market){
+      const previous=transientBooks.get(r) || r.displayBook;
+      const observed=chartBook(s,r,market);
+      if(Number.isFinite(observed.observedAt) && observed.observedAt>=Math.max(previous?.observedAt??0,r.lastMarket.asOf)){
+        // Rejected observations are UI-only. Successful events restore their
+        // displayed quote through the same persisted command replay as the round.
+        if(out.ok && !out.replay){r.displayBook=observed;transientBooks.delete(r);}
+        else transientBooks.set(r,observed);
+      }
+    }
+    return out;
+  }
+  function exit(s,r,m,a) {
+    if (!a.qty) return result(s,r);
+    const current=DeskEngine.lookup(s,r.exitOrderId);
+    if (working(current)) return result(s,r);
+    const spec={symbol:r.symbol,owner:r.id,side:"SELL",session:r.config.session,orderType:"LIMIT",limitPrice:r.lockedExitPrice,shares:a.qty};
+    if(r.config.firstQuotePolicy&&!DeskDay.inBand(s,r.symbol,r.lockedExitPrice,m.quote)){r.reason="止盈限价超出当前价格带，保持锁价等待。";return result(s,r);}
+    const id="DCA-"+r.id+"-S"+(r.exitOrderIds.length+1);
+    const placed=DeskEngine.submit(s,spec,id,m);
+    if (!placed.ok){r.reason=placed.reason;return result(s,r);}
+    if(r.config.firstQuotePolicy)Object.assign(placed.order,{targetDay:m.tradeDate,timeInForce:"DAY"});
+    r.exitOrderId=id;r.exitOrderIds.push(id);r.reason="止盈卖单已提交，等待实际成交。";
+    return result(s,r);
+  }
+  function dayGate(s,r,input){
+    if(!r.config.firstQuotePolicy)return null;
+    if(!input||!DeskDay.dates.includes(input.tradeDate)||!Number.isFinite(input.asOf)||input.asOf<r.lastMarket.asOf||input.tradeDate<r.tradeDate){
+      r.reason="等待目标交易日的新行情。";return result(s,r);
+    }
+    const activeId=view(s,r.id).activeOrderId,o=DeskEngine.lookup(s,activeId);
+    const expired=o&&(input.tradeDate>o.targetDay||input.tradeDate===o.targetDay&&input.dayEnded);
+    if(expired||r.reconciling){
+      if(!o||!DeskDay.settled(o,input.receipt)){r.reconciling=activeId;r.reason="待原单到期或撤销回执，并核对累计成交及费用。";return result(s,r);}
+      o.status=input.receipt.status==="CANCELED"?"canceled":"expired";o.queued=false;
+      const level=r.levels.find(l=>l.orderId===o.id);
+      if(level){
+        (level.priorOrders??=[]).push(o.id);
+        const spent=level.priorOrders.reduce((sum,id)=>{const x=DeskEngine.lookup(s,id);return sum+x.filledPrincipal+x.feePaid;},0);
+        level.remainingBudget=Math.max(0,Math.floor((level.amount-spent+1e-8)*100)/100);
+        level.orderId=null;level.status=level.remainingBudget>s.symbols[r.symbol].minNotional?"WAITING":"SKIPPED";
+      }
+      r.reconciling=null;r.tradeDate=input.dayEnded||input.tradeDate===o.targetDay?DeskDay.next(input.tradeDate):input.tradeDate;
+      r.state=r.lockedExitPrice!==null?"EXITING":"WAITING";
+      r.lastMarket={phase:"CLOSED",asOf:input.asOf,tradeDate:input.tradeDate,quote:null};
+      r.lastTickKey=null;r.reason="原单终态已核对，下一合格盘口仅处理未用资金或剩余股数。";return result(s,r);
+    }
+    if(input.dayEnded||!DeskDay.usable(s,r.symbol,input)){r.reason="等待合资格时段和新鲜双边盘口。";return result(s,r);}
+    r.tradeDate=input.tradeDate;
+    if(r.anchor===null){
+      const d=draft(s,r.config,input);
+      if(!d.ok||d.anchor===null){r.reason="尚未取得首个合格盘口。";return result(s,r);}
+      r.anchor=d.anchor;r.levels=d.levels;r.lockedAt=d.market.quote.quoteAsOf;r.lastMarket=d.market;r.lastTickKey=quoteKey(d.market);
+      r.reason="已用首个可受理卖一固定各档，等待下一笔独立报价。";return result(s,r);
+    }
+    return null;
+  }
+  function tick(s,id,event,market) {
+    const r=lookup(s,id);
+    if(!r) return error("没有找到该轮策略。");
+    return record(s,r,event,"TICK",market,()=>{
+      if (r.state==="COMPLETED") return result(s,r,{replay:true});
+      const gate=dayGate(s,r,market);if(gate)return gate;
+      const m=quoteSnapshot(s,r.symbol,market);
+      if (!market || !forwardQuote(m,r.lastMarket)) return {ok:false,reason:"需要更新且有效的模拟盘口。",round:view(s,id)};
+      const key=quoteKey(m);
+      if(key===r.lastTickKey || key===r.lastFillKey) return result(s,r,{replay:true});
+      sync(s,id);
+      if (r.state==="COMPLETED") return result(s,r);
+      r.lastMarket=m;r.lastTickKey=key;
+      if(!sessionOpen(s,r,m)){if(r.state!=="PAUSED")r.reason="当前时段不受理本轮委托。";return result(s,r);}
+      const a=accounting(s,r);
+      if(r.lockedExitPrice!==null) return exit(s,r,m,a);
+      const target=floorTarget(s,r,a);
+      if(a.qty>0 && target!==null && m.quote.bid>=target) {
+        r.lockedExitPrice=target;r.state="EXITING";r.reason="已触及止盈。";r.pauseCause=null;
+        for(const l of r.levels) {
+          const o=DeskEngine.lookup(s,l.orderId);
+          if(working(o)) DeskEngine.cancel(s,o.id);
+          else if(!l.orderId) l.status="SKIPPED";
+        }
+        sync(s,id,m);
+        return exit(s,r,m,accounting(s,r));
+      }
+      if(r.state==="PAUSED" || r.state==="BUYING") return result(s,r);
+      const l=r.levels.find(level=>level.status==="WAITING");
+      if(!l || m.quote.ask>l.price){r.reason=l ? "等待触及下一档价格。" : "所有买入档已处理，等待止盈。";return result(s,r);}
+      const cash=DeskEngine.summary(s).availableCash;
+      const amount=l.remainingBudget??l.amount;
+      if(money(amount-cash)>0){r.state="PAUSED";r.pauseCause="FUNDS";r.reason="本档可用资金不足，暂停后续买入。";return result(s,r);}
+      if(r.config.firstQuotePolicy&&!DeskDay.inBand(s,r.symbol,l.price,m.quote)){r.reason="已锁定的本档买价超出当前价格带，等待恢复。";return result(s,r);}
+      const spec={symbol:r.symbol,owner:r.id,side:"BUY",session:r.config.session,orderType:"LIMIT",limitPrice:l.price,amount};
+      const orderId="DCA-"+r.id+"-B"+(l.index+1)+(l.priorOrders?.length?"-R"+l.priorOrders.length:"");
+      const placed=DeskEngine.submit(s,spec,orderId,m);
+      if(!placed.ok){r.state="PAUSED";r.pauseCause="ORDER";r.reason=placed.reason;return result(s,r);}
+      l.orderId=orderId;l.status=levelStatus(DeskEngine.lookup(s,orderId));r.state="BUYING";
+      if(r.config.firstQuotePolicy)Object.assign(placed.order,{targetDay:m.tradeDate,timeInForce:"DAY"});
+      r.reason="本档买单已提交，等待实际成交。";
+      return result(s,r);
+    });
+  }
+  function advance(s,id,event,market) {
+    const r=lookup(s,id);
+    if(!r) return error("没有找到该轮策略。");
+    return record(s,r,event,"ADVANCE",market,()=>{
+      const gate=dayGate(s,r,market);if(gate)return gate;
+      const v=view(s,id);
+      if(!v.activeOrderId) return {ok:false,reason:"本轮没有待推进的委托。",round:v};
+      const m=quoteSnapshot(s,r.symbol,market);
+      if(!market || !forwardQuote(m,r.lastMarket)) return {ok:false,reason:"需要更新且有效的模拟盘口。",round:v};
+      const key=quoteKey(m);
+      if(key===r.lastExecutionQuoteKey) return result(s,r,{replay:true});
+      if(!sessionOpen(s,r,m)) return {ok:false,reason:"当前时段不受理本轮委托。",round:view(s,id)};
+      const fill=DeskEngine.advance(s,v.activeOrderId,event,{...m,fill:market.fill});
+      if(!fill.ok) return {ok:false,reason:fill.reason,round:view(s,id)};
+      if(fill.replay) return result(s,r,{replay:true});
+      r.lastMarket=m;r.lastExecutionQuoteKey=key;
+      return sync(s,id,m);
+    });
+  }
+  function resume(s,id,event,market) {
+    const r=lookup(s,id);
+    if(!r) return error("没有找到该轮策略。");
+    return record(s,r,event,"RESUME",market,()=>{
+      if(r.state!=="PAUSED") return {ok:false,reason:"本轮当前没有暂停买入。",round:view(s,id)};
+      const funds=fundingState(s,r);
+      if(funds.waitingForFunds && funds.shortfall>0) return {ok:false,reason:"本档可用资金仍不足，继续等待资金。",round:view(s,id)};
+      const m=market ? quoteSnapshot(s,r.symbol,market) : r.lastMarket;
+      if(!forwardQuote(m,r.lastMarket)) return {ok:false,reason:"恢复观察需要有效的模拟盘口。",round:view(s,id)};
+      r.state="WAITING";r.pauseCause=null;r.reason="等待下一笔新报价。";r.lastMarket=m;r.lastTickKey=quoteKey(m);
+      return result(s,r);
+    });
+  }
+  function exitPrices(s,r,held) {
+    if(!(held.qty>0))return {breakEven:null,target:null};
+    const position={...r,lockedExitPrice:null};
+    const atCost={...position,config:{takeMode:"NET",takeValue:0}};
+    return {breakEven:floorTarget(s,atCost,held),target:floorTarget(s,position,held)};
+  }
+  function accumulatedPrices(s,r,bought,buyCost){
+    // A buy-stage point shows the cost of every share bought through that
+    // stage, before any sales. The current exit calculation uses actual sales.
+    return exitPrices(s,{...r,exitOrderId:null},{qty:bought,bought,buyCost,saleNet:0,averageCost:bought?buyCost/bought:null});
+  }
+  function ladderSizer(s,symbol,session,budget){
+    const simulation=DeskEngine.create({cash:budget,holdings:{},symbols:{[symbol]:s.symbols[symbol]},
+      limits:{order:budget,symbol:budget,account:budget},phase:"RTH",asOf:s.asOf});
+    // A scenario prices the hypothetical fill at its fixed level and reuses
+    // the ticket's fee, minimum, and share-step rules without reserving cash.
+    return (price,amount)=>DeskEngine.preview(simulation,{symbol,side:"BUY",session,orderType:"LIMIT",limitPrice:price,amount},
+      {phase:"RTH",asOf:s.asOf,confirmedSize:true,quote:{bid:price,ask:price,quoteAsOf:s.asOf,quoteKind:"SIM_BBO"}});
+  }
+  function projectLadder(s,plan){
+    const out={rows:[],levels:[],anchor:null,reference:false,reason:""};
+    if(!plan?.ok){out.reason=plan?.reason||"缺少可用的策略预览。";return out;}
+    const {symbol,session}=plan.config;
+    out.reference=plan.anchor===null && plan.market.phase==="CLOSED";
+    const quote=out.reference?DeskEngine.quote(s,symbol):plan.market.quote;
+    if(!quote||!(Number.isFinite(quote.ask)&&quote.ask>0)){out.reason="缺少可用卖一报价，暂时无法估算卖价。";return out;}
+    const anchor=out.reference?quote.ask:plan.anchor;
+    if(!(Number.isFinite(anchor)&&anchor>0)){out.reason="等待首个合资格卖一报价。";return out;}
+    out.anchor=anchor;
+    out.levels=plan.levels.map(level=>({...level,price:level.price??markPrice(s,symbol,anchor*(1-level.drop/100),false)}));
+    // Simulate the configured fills, independently of the account's available cash and manual holdings.
+    const size=ladderSizer(s,symbol,session,plan.totalBudget);
+    const run={symbol,config:plan.config};
+    let bought=0,buyCost=0;
+    for(const level of out.levels){
+      const p=size(level.price,level.amount);
+      if(!p.ok){out.reason=(level.index===0?"首买":"补仓 "+level.index)+" 无法按此限价成交："+p.reason;break;}
+      bought=units(bought+p.qty);buyCost=money(buyCost+p.total);
+      const {breakEven,target}=accumulatedPrices(s,run,bought,buyCost);
+      if(!Number.isFinite(breakEven)||!Number.isFinite(target)){out.reason="未取得可用的卖价。";break;}
+      out.rows.push({index:level.index,qty:bought,buyCost,breakEven,target});
+    }
+    return out;
+  }
+  function runLadder(s,id){
+    const r=lookup(s,id);
+    if(!r)return null;
+    const held=accounting(s,r),completed=r.state==="COMPLETED",buyingOver=completed||r.lockedExitPrice!=null;
+    const current={...held,...exitPrices(s,r,held)};
+    const book=transientBooks.get(r) || r.displayBook || chartBook(s,r,r.lastMarket);
+    const showBid=Number.isFinite(book.bid) && !r.reconciling;
+    const asset=s.symbols[r.symbol];
+    const closeAt=typeof asset.referenceAsOf==="string" && !asset.referenceAsOf.includes("T")?NaN:toMillis(asset.referenceAsOf);
+    const showClose=book.closed && !r.reconciling && !showBid &&
+      asset.ticker===r.symbol && asset.referenceCurrency==="USD" && Number.isFinite(asset.referenceClose) && asset.referenceClose>0 &&
+      Number.isFinite(closeAt) && closeAt<=book.observedAt && (!book.tradeDate || book.tradeDate===asset.referenceDate) &&
+      asset.closeHistory?.currency==="USD" && asset.closeHistory?.session==="RTH" &&
+      asset.closeHistory.points?.some(point=>point.date===asset.referenceDate && point.close===asset.referenceClose);
+    const levels=r.levels.map(level=>({...level,status:level.orderId?levelStatus(DeskEngine.lookup(s,level.orderId)):level.status}));
+    const waiting=levels.find(level=>level.status==="WAITING" && !level.orderId);
+    const next=!buyingOver && !r.reconciling && waiting?.price>0?{index:waiting.index,price:waiting.price}:null;
+    const rows=[],size=ladderSizer(s,r.symbol,r.config.session,r.totalBudget);
+    let actualQty=0,actualCost=0,scenarioQty=0,scenarioCost=0,reason="";
+    for(const level of levels){
+      const order=DeskEngine.lookup(s,level.orderId);
+      let filledQty=0,paid=0;
+      // A partial DAY order can expire and be replaced under a new client ID.
+      for(const orderId of new Set([...(level.priorOrders||[]),level.orderId])){
+        const child=DeskEngine.lookup(s,orderId);
+        if(child?.owner!==id || child.symbol!==r.symbol || child.side!=="BUY" || !child.filled)continue;
+        filledQty=units(filledQty+child.filled);
+        paid=money(paid+child.filledPrincipal+child.feePaid);
+      }
+      actualQty=units(actualQty+filledQty);actualCost=money(actualCost+paid);
+      scenarioQty=units(scenarioQty+filledQty);scenarioCost=money(scenarioCost+paid);
+      const status=filledQty>0 && level.status!=="FILLED"?"PARTIAL":level.status;
+      const row={index:level.index,buyPrice:level.price,status,orderStatus:level.status,filledQty,
+        qty:null,buyCost:null,breakEven:null,target:null,basis:"NONE"};
+      if(filledQty>0)Object.assign(row,{basis:"ACTUAL",qty:actualQty,buyCost:actualCost},accumulatedPrices(s,r,actualQty,actualCost));
+      const pending=working(order) || level.status==="WAITING";
+      if(!buyingOver && !r.reconciling && pending && level.price>0 && !reason){
+        let additional;
+        if(working(order)){
+          // Complete the existing order at its own limit. A minimum commission
+          // already charged to that order is only paid once.
+          const qty=units(order.qty-order.filled),gross=money(qty*order.price);
+          additional={ok:true,qty,total:money(gross+DeskEngine.feeFor(money(order.filledPrincipal+gross))-order.feePaid)};
+        } else additional=size(level.price,level.remainingBudget??level.amount);
+        if(additional.ok){
+          scenarioQty=units(scenarioQty+additional.qty);scenarioCost=money(scenarioCost+additional.total);
+          if(!filledQty)Object.assign(row,{basis:"ESTIMATE",qty:scenarioQty,buyCost:scenarioCost},accumulatedPrices(s,r,scenarioQty,scenarioCost));
+        } else reason=additional.reason;
+      }
+      rows.push(row);
+    }
+    return {running:true,rows,levels,anchor:r.anchor,reason,currentBid:showBid?book.bid:null,
+      referenceClose:showClose?asset.referenceClose:null,referenceCloseAt:showClose?closeAt:null,
+      currentBidAt:showBid?book.at:null,next,current,lockedExitPrice:r.lockedExitPrice,completed};
+  }
+  return Object.freeze({draft,start,tick,advance,resume,sync,view,projectLadder,runLadder});
+})();
+globalThis.DeskStrategy = DeskStrategy;
+</script>
+<script>
+(async function stockDesk() {
+  "use strict";
+  const localPreview = location.protocol === "file:" && /\/StockDesk\/LocalPreview\/[^/]+$/i.test(location.pathname);
+  if (localPreview) await new Promise(resolve => {
+    const script = document.createElement("script");
+    script.src = new URL("./account.local.js", location.href).href;
+    script.onload = script.onerror = resolve;
+    document.head.append(script);
+  });
+  const demo = {id:"public-sample-1", cash:640, holdings:{MU:2,NVDA:1.25,QQQ:0.75},
+    averageCosts:{MU:510,NVDA:118,QQQ:550}, label:"虚拟账户"};
+  const privateSeed = localPreview ? window.StockDeskLocal : null;
+  const tradeCode=symbol=>DeskMarket.aliases[symbol] || symbol;
+  const market={...DeskMarket.symbols,...Object.fromEntries(Object.entries(DeskMarket.aliases).map(([old,now])=>[old,DeskMarket.symbols[now]]))};
+  const rules = {order:500,symbol:1000,account:2000};
+  const seeds = Object.fromEntries(Object.entries(DeskMarket.symbols).map(([symbol,item])=>[symbol,{
+    ...item, referencePrice:item.referenceClose,
+    buyable:item.buyable===true && DeskMarket.catalog.includes(symbol)
+  }]));
+  function createAccount(profile) {
+    return DeskEngine.create({cash:profile.cash,holdings:profile.holdings,sellable:profile.sellable ?? profile.holdings,
+      averageCosts:profile.averageCosts||{},exposureHoldings:{},aliases:DeskMarket.aliases,symbols:seeds,limits:rules,phase:"CLOSED",
+      asOf:DeskMarket.replayClockMs,
+      nextRth:"11/23 周一 22:30 台北",nextOvernight:"11/23 周一 09:00 台北"});
+  }
+  let profile = privateSeed?.version===1 ? privateSeed : demo;
+  let engine;
+  try { engine=createAccount(profile); } catch { profile=demo;engine=createAccount(demo); }
+  const walletCodes=Object.fromEntries(Object.keys(profile.holdings || {}).filter(symbol=>tradeCode(symbol)!==symbol)
+    .map(symbol=>[tradeCode(symbol),symbol.replace(/^EQ_/,"")]));
+  const personal=profile!==demo;
+  const storageKey=`stockDesk.mobile.v3.${personal?"local":"sample"}.${profile.id}`;
+  const $=id=>document.getElementById(id);
+  const esc=v=>String(v??"").replace(/[<>&"']/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;","'":"&#39;"}[c]));
+  const fmt=(v,d=2)=>Number.isFinite(v)?v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d}):"—";
+  const qty=v=>Number.isFinite(v)?v.toLocaleString("en-US",{maximumFractionDigits:9}):"—";
+  const usd=v=>Number.isFinite(v)?"$"+fmt(v):"—";
+  const roundedCash=v=>Math.floor((v+1e-9)*100)/100;
+  const navs={holdings:["持仓","M3 7h18v13H3z M4 6l12-3v4 M15 12h6v4h-6z"],
+    trade:["交易","M3 7h16m-4-4 4 4-4 4 M21 17H5m4-4-4 4 4 4"],
+    strategy:["策略交易","M3 4v15h18 M6 8h4v4h4v3h5 M17 13l2 2 3-4"],
+    orders:["订单","M6 3h12v18l-3-2-3 2-3-2-3 2z M9 8h6 M9 12h6"]};
+  const statuses={queued:"已排队",open:"已受理",partial:"部分成交",filled:"已成交",canceled:"已撤余量",expired:"DAY 已到期"};
+  const sideText=s=>s==="BUY"?"买入":"卖出";
+  const sessionText=s=>({RTH:"盘中", "24H":"24 小时"}[s]||"时段待核对");
+  const orderTypeText=type=>({MARKET:"市价",LIMIT:"限价"}[type]||"类型待核对");
+  const hasWork=o=>["queued","open","partial"].includes(o.status);
+  const safeLink=u=>{try{const a=new URL(u);return a.protocol==="https:"?esc(a.href):null;}catch{return null;}};
+  const detailPairs=rows=>`<dl class="kv">${rows.map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>`;
+  const initialTab=location.hash.slice(1);
+  let tab=Object.hasOwn(navs,initialTab)?initialTab:"holdings";
+  let category="全部",orderFilter="全部",ticket=null,lookupId="",commands=[],storageIssue="";
+  function apply(action){
+    if(action.kind==="confirm24")return DeskDay.accept(engine,action.spec,action.id,action.market);
+    if(action.kind==="event24")return DeskDay.advance(engine,action.id,action.event,action.market);
+    if(action.kind==="strategy"){
+      if(action.op==="start")return DeskStrategy.start(engine,action.id,action.config,action.market);
+      if(["tick","advance","resume"].includes(action.op))
+        return DeskStrategy[action.op](engine,action.id,action.event,action.market);
+      return {ok:false,reason:"未知的策略操作。"};
+    }
+    if(action.kind==="submit")return DeskEngine.submit(engine,action.spec,action.id);
+    if(action.kind==="advance")return DeskEngine.advance(engine,action.id,action.event);
+    if(action.kind==="cancel")return DeskEngine.cancel(engine,action.id);
+    return {ok:false,reason:"未知的演练记录。"};
+  }
+  function restore(text){
+    const saved=JSON.parse(text||"[]");
+    if(!Array.isArray(saved))throw new Error();
+    const previous=engine;
+    try{
+      engine=createAccount(profile);
+      for(const action of saved){
+        if(!action || !apply(action).ok)throw new Error("无效的模拟交易记录");
+      }
+    }catch(error){
+      engine=previous;throw error;
+    }
+    commands=saved;
+  }
+  try{restore(localStorage.getItem(storageKey));}
+  catch{storageIssue="先前进度暂时无法读取。本次仅在页面内演练，原记录已保留。";}
+  async function record(action){
+    const write=()=>{
+      if(!storageIssue){
+        try{
+          const latest=localStorage.getItem(storageKey)||"[]";
+          if(latest!==JSON.stringify(commands)){
+            restore(latest);
+            return {ok:false,reason:"其他页面已更新模拟账户，请按新的可用余额重新查看。"};
+          }
+        }catch{storageIssue="浏览器无法保存进度，本次演练仅在当前页面有效。";}
+      }
+      const r=apply(action);
+      if(!r.ok||r.replay)return r;
+      commands.push(action);
+      if(storageIssue)return r;
+      try{localStorage.setItem(storageKey,JSON.stringify(commands));}
+      catch{storageIssue="浏览器无法保存进度，本次演练仅在当前页面有效。";}
+      return r;
+    };
+    if(navigator.locks?.request)return navigator.locks.request(storageKey,write);
+    return write();
+  }
+  function notify(message=""){$("notice").textContent=[localPreview&&!personal?"本机快照暂不可用，当前为虚拟账户。":"",storageIssue,message].filter(Boolean).join(" ");}
+  function mark(symbol){
+    const [short,style]=({MU:["μ","mu"],SKHY:["SK","sk"],SNDK:["SD","sd"],NVDA:["NV","nv"]})[tradeCode(symbol)]||[symbol.slice(0,2),""];
+    return `<span class="mark ${style}" aria-hidden="true">${esc(short)}</span>`;
+  }
+  function nameWithCode(symbol){
+    const now=tradeCode(symbol), name=market[now]?.name || symbol;
+    const wallet=walletCodes[now];
+    if(symbol!==now)return name+" · 交易代码 "+now;
+    return wallet && wallet!==now ? name+" · 钱包代码 "+wallet : name;
+  }
+  function identity(symbol){return `<span class="stock-id">${mark(symbol)}<span><strong>${esc(symbol)}</strong><small>${esc(nameWithCode(symbol))}</small></span></span>`;}
+  function gauge(r){
+    const names=["强烈卖出","卖出","持有","买入","强烈买入"],colors=["#d87843","#eeaa3c","#aab1ad","#45a78b","#08664e"];
+    const point=(deg,rad)=>[56+Math.cos(deg*Math.PI/180)*rad,45-Math.sin(deg*Math.PI/180)*rad];
+    const arcs=colors.map((color,i)=>{
+      const start=point(179-i*36,40),end=point(147-i*36,40);
+      return `<path d="M${start} A40 40 0 0 1 ${end}" fill="none" stroke="${color}" stroke-width="5.5" stroke-linecap="round"/>`;
+    }).join("");
+    const value=names[r-1], angle=162-(r-1)*36, head=point(angle,32),left=point(angle+90,2.5),right=point(angle-90,2.5);
+    return `<div class="meter"><small>分析师评级</small><svg viewBox="10 0 92 50" aria-hidden="true">${arcs}<path d="M${head} L${left} L${right}Z" fill="#192220"/><circle cx="56" cy="45" r="3" fill="#192220"/></svg><b>${value}</b></div>`;
+  }
+  function forecast(symbol){
+    const s=market[symbol]||{},f=s.forecast;
+    if(!f||!(f.rating>=1&&f.rating<=5))return `<div class="nodata">暂无分析师评级与一年目标价<br><span class="small">${esc(s.forecastNote || "")}</span></div>`;
+    const comparable=Number.isFinite(f.target)&&f.target>0&&Number.isFinite(s.referenceClose)&&s.referenceClose>0&&f.currency===s.referenceCurrency&&f.currency==="USD"&&!!s.referenceDate&&!!f.basis;
+    const upside=comparable?(f.target/s.referenceClose-1)*100:null;
+    const ttl=Number.isFinite(upside)?`${upside>=0?"+":""}${fmt(upside)}% · 较参考收盘`:"缺少可比参考收盘价";
+    const source=safeLink(f.url),mapping=safeLink(s.symbolChange?.url),reference=safeLink(s.referenceUrl),split=safeLink(s.corporateAction?.url);
+    return `<div class="rating-box">${gauge(f.rating)}<div class="target"><small>一年平均目标价</small><strong>${fmt(f.target)} <span>USD</span></strong><span class="delta ${upside===null?"muted":upside<0?"negative":"positive"}">${ttl}</span></div></div>
+    <details class="details"><summary><span>${esc(f.source)} · ${esc(f.asOf)} 采集</span><span>评级详情 <span class="arrow">⌄</span></span></summary>
+    ${detailPairs([["评级 / 目标价覆盖人数",`${qty(f.ratingCount)} / ${qty(f.targetCount)} 人`],["一年目标区间",`${usd(f.low)} – ${usd(f.high)}`],
+      ["参考收盘",`${usd(s.referenceClose)} · ${s.referenceDate||"日期未知"}`],...(symbol==="SKHYV"?[["美国 ADR 行情代码","NASDAQ · SKHY"]]:[])])}
+    <div class="source-links">${source?`<a href="${source}" rel="noopener noreferrer" target="_blank">预测来源 ↗</a>`:""}${reference?`<a href="${reference}" rel="noopener noreferrer" target="_blank">参考收盘 ↗</a>`:""}${mapping?`<a href="${mapping}" rel="noopener noreferrer" target="_blank">证券代码变更 ↗</a>`:""}${split?`<a href="${split}" rel="noopener noreferrer" target="_blank">拆股口径 ↗</a>`:""}</div></details>`;
+  }
+  function actionBtn(symbol,side){
+    const label=side==="BUY" && engine.holdings[tradeCode(symbol)]>0?"补仓":sideText(side);
+    return `<button type="button" class="action ${side==="BUY"?"buy":"sell"}" data-open="${side}" data-symbol="${esc(symbol)}" aria-label="${label} ${esc(symbol)}">${label}</button>`;
+  }
+  function equityChart(days){
+    const known=days.filter(day=>Number.isFinite(day.total));
+    if(known.length<2)return "";
+    const totals=known.map(day=>day.total), low=Math.min(...totals), high=Math.max(...totals);
+    const start=days.indexOf(known[0]), end=days.indexOf(known.at(-1));
+    let previous=-2, path="", dots="";
+    for(let i=start;i<=end;i++){
+      const {date,total}=days[i];
+      if(!Number.isFinite(total))continue;
+      const x=(6+288*(i-start)/(end-start)).toFixed(2);
+      const y=(high===low?32:53-43*(total-low)/(high-low)).toFixed(2);
+      path+=`${previous===i-1?"L":"M"} ${x} ${y} `;
+      dots+=`<circle cx="${x}" cy="${y}" r="2.6"><title>${date} · ${usd(total)}</title></circle>`;
+      previous=i;
+    }
+    const description=known.map(day=>day.date+" "+usd(day.total)).join("，");
+    return `<svg class="equity-plot" viewBox="0 0 300 64" preserveAspectRatio="none" role="img" aria-label="总权益回算走势，${esc(description)}">
+      <path d="M6 57H294" stroke="currentColor" opacity=".19" stroke-dasharray="3 5"/>
+      <path d="${path}" stroke="currentColor" stroke-width="2.2" vector-effect="non-scaling-stroke" stroke-linejoin="round" fill="none"/><g fill="currentColor">${dots}</g></svg>`;
+  }
+  function totalEquityCard(cash,held){
+    const positions=held.map(([symbol,shares])=>{
+      const asset=market[symbol], history=asset?.closeHistory;
+      const quotes=history?.currency==="USD" && history.session==="RTH" && Array.isArray(history.points)?history.points:[];
+      const closes=new Map(quotes.filter(p=>Number.isFinite(p.close)&&p.close>0).map(p=>[p.date,p.close]));
+      return {symbol,shares,closes,asset};
+    });
+    const missing=positions.filter(({asset})=>asset?.referenceDate!==DeskMarket.referenceDate ||
+      asset.referenceCurrency!=="USD" || !(Number.isFinite(asset.referenceClose)&&asset.referenceClose>0));
+    const stocks=missing.length?null:positions.reduce((sum,{shares,asset})=>sum+shares*asset.referenceClose,0);
+    const total=stocks===null?null:cash+stocks;
+    const days=DeskMarket.sessionDates.map(date=>{
+      const covered=positions.every(position=>position.closes.has(date));
+      return {date,total:covered?positions.reduce((sum,{closes,shares})=>sum+shares*closes.get(date),cash):null};
+    });
+    const pricedDays=days.filter(day=>day.total!==null);
+    const shortDate=date=>date.slice(5).replace("-","/");
+    const range=pricedDays.length>1
+      ?shortDate(pricedDays[0].date)+"–"+shortDate(pricedDays.at(-1).date)+(held.length?" · "+pricedDays.length+" 个收盘":" · 仅有现金")
+      :shortDate(DeskMarket.referenceDate)+" 参考收盘";
+    const note=missing.length?"缺少同日美元收盘价："+missing.map(p=>p.symbol).join("、")+"。":
+      held.length && pricedDays.length<2?"收盘数据不足，暂无法绘制走势。":"";
+    return `<section class="equities" aria-label="总权益"><div class="equity-head"><h2>总权益</h2><small data-equity-window>${esc(range)}</small></div>
+      <div class="equity-main"><strong class="equity-value"><span data-total-equity>${total===null?"估值待补":usd(total)}</span>${total===null?"":'<small>USD</small>'}</strong>${equityChart(days)}</div>
+      <dl class="equity-split"><div><dt>股票市值</dt><dd data-equity-stocks>${stocks===null?"估值待补":usd(stocks)}</dd></div><div><dt>现金（含预留）</dt><dd data-equity-cash>${fmt(cash)} USDC</dd></div></dl>
+      <p class="equity-note">${esc(note)}${held.length?"按当前股数、现金和各日收盘价回算。":"按当前现金余额回算。"}1 USDC 按 1 USD 估算。</p></section>`;
+  }
+  function home(){
+    const bal=DeskEngine.summary(engine);
+    const held=Object.entries(bal.holdings).filter(([,n])=>n>0).map(([symbol,n])=>[walletCodes[symbol] || symbol,n]);
+    const cards=held.map(([symbol,n])=>`<article class="card" data-symbol="${esc(symbol)}"><div class="card-head">${identity(symbol)}<div class="shares">${qty(n)} <small>股</small></div></div>
+      <div class="cost-strip" title="${personal&&profile.costsAsOf?`起始成本已核对成交和买入费用 · ${esc(profile.costsAsOf)}`:"平均成本含买入费用"}"><span>平均持仓成本</span><b data-average-cost>${Number.isFinite(bal.averageCosts?.[tradeCode(symbol)])?usd(bal.averageCosts[tradeCode(symbol)])+" / 股":"成本待核实"}</b></div>
+      ${(bal.strategyHeld?.[tradeCode(symbol)]||0)>0?`<p class="str-inventory" data-stock-allocation>策略占用 ${qty(bal.strategyHeld[tradeCode(symbol)])} 股 · 手动可卖 ${qty(bal.sellable[tradeCode(symbol)]||0)} 股</p>`:""}
+      ${forecast(symbol)}<div class="actions"${market[symbol]?.forecast?"":' style="margin-top:10px"'}>${seeds[tradeCode(symbol)]?.buyable?actionBtn(symbol,"BUY"):""}${actionBtn(symbol,"SELL")}</div></article>`).join("");
+    return `${totalEquityCard(bal.cash,held)}<section class="cash"><div class="between"><h2 class="balance-title">可用资金</h2><span class="badge">${personal?"本机快照演练":"虚拟账户"}</span></div>
+      <div class="amount" data-testid="available-cash">${fmt(bal.availableCash)}<span class="unit">USDC</span></div>
+      <div class="cash-foot"><span>买单预留 ${fmt(bal.reservedCash)} USDC</span><span>${personal?`${esc(profile.displayAsOf)} 台北 · 起始快照`:"本地模拟资金"}</span></div></section>
+      <div class="section-title"><h2>我的持仓</h2><small>${held.length} 只标的</small></div><div class="cards">${cards||'<p class="panel hint">当前没有持仓。</p>'}</div>
+      ${personal?`<p class="home-note">本页按钱包股数演练卖出。采集时实盘 Bot 可卖 ${qty(profile.liveSellableShares)} 股。</p>`:""}`;
+  }
+  const catButtons=(names,selected,attr)=>names.map(n=>`<button class="pill" ${attr}="${n}" aria-pressed="${selected===n}">${n}</button>`).join("");
+  function catalogIndicators(asset){
+    const t=asset?.technical,f=asset?.forecast,labels=["强烈卖出","卖出","中性","买入","强烈买入"];
+    if(!t)return '<div class="catalog-indicator">TradingView 日线 · 暂无快照</div>';
+    const [day,week,month]=t.readings;
+    return `<details class="catalog-indicator"><summary>TradingView 日线 · <b class="${day<3?"negative":day>3?"positive":"muted"}">${labels[day-1]}</b></summary>
+      ${detailPairs([["周线 / 月线",`${labels[week-1]} / ${labels[month-1]}`],["分析师共识",f?.ratingLabel||"暂无覆盖"],
+        ["一年目标价",f?usd(f.target)+" USD":"—"],["快照采集",t.asOf]])}
+      <div class="source-links"><a href="${safeLink(t.url)}" rel="noopener noreferrer" target="_blank">技术指标 ↗</a>
+      ${f?`<a href="${safeLink(f.url)}" rel="noopener noreferrer" target="_blank">分析师预测 ↗</a>`:""}</div></details>`;
+  }
+  function trading(){
+    const rows=DeskMarket.catalog.filter(symbol=>category==="全部"||(category==="ETF")===["QQQ","SPY"].includes(symbol)).map(symbol=>{
+      const s=market[symbol];
+      const actions=engine.holdings[symbol]>0
+        ? `<div class="catalog-position-actions">${actionBtn(symbol,"BUY")}${actionBtn(symbol,"SELL")}</div>` : actionBtn(symbol,"BUY");
+      return `<div class="catalog-row" data-instrument="${symbol}"><div>${identity(symbol)}${catalogIndicators(s)}</div><div class="quote-label">${usd(s?.referenceClose)}<small>参考收盘</small></div>${actions}</div>`;
+    }).join("");
+    return `<div class="page-head"><h2 class="page-title">交易</h2><p class="hint">按金额或比例买入，按持仓比例卖出 · 指标快照 ${esc(DeskMarket.observedDate)}</p></div><div class="filters">${catButtons(["全部","个股","ETF"],category,"data-category")}</div><div class="catalog">${rows}</div>`;
+  }
+  let orderView="mine", exampleAccount=null, exampleLookup="", exampleIssues=[];
+  function createOrderExamples(){
+    const cases=[
+      {symbol:"AAPL",side:"BUY",session:"RTH",steps:0},
+      {symbol:"NVDA",side:"SELL",session:"24H",steps:1},
+      {symbol:"MU",side:"BUY",session:"RTH",steps:2},
+      {symbol:"MSFT",side:"SELL",session:"RTH",steps:3},
+      {symbol:"TSLA",side:"BUY",session:"24H",steps:2,cancel:true}
+    ];
+    const account=createAccount({cash:1000,holdings:{NVDA:8,MSFT:8}});
+    exampleIssues=[];
+    for(const [i,row] of cases.entries()){
+      const id="DEMO-"+row.symbol;
+      const size=row.side==="BUY"?{amount:100}:{pct:50};
+      let result=DeskEngine.submit(account,{symbol:row.symbol,side:row.side,session:row.session,...size},id);
+      for(let step=0;result.ok && step<row.steps;step++)
+        result=DeskEngine.advance(account,id,`sample-${i}-${step}`);
+      if(result.ok && row.cancel)result=DeskEngine.cancel(account,id);
+      if(!result.ok)exampleIssues.push({symbol:row.symbol,reason:result.reason});
+    }
+    return account;
+  }
+  function dayButtons(o){
+    if(!hasWork(o))return "";
+    const b=(op,title)=>`<button class="mini" data-day-op="${op}" data-id="${esc(o.id)}" data-version="${commands.length}">${title}</button>`;
+    if(o.reconciling)return b("receipt","核对日终回执");
+    const step=o.sent?b("inside",o.status==="partial"?"完成剩余成交":"模拟到价成交"):o.lock?b("inside","复核并提交 DAY"):b("open","模拟首个合格盘口");
+    return step+(!o.sent&&o.lock?b("outside","模拟超出价格带"):"")+b("end","模拟 DAY 结束")+`<button class="mini" data-sim-action="cancel" data-id="${esc(o.id)}">撤销余量</button>`;
+  }
+  function orderCard(o,example=false){
+    const work=hasWork(o),found=(example?exampleLookup:lookupId)===o.id;
+    const strategy=!!o.owner;
+    const orderType=o.orderType || (o.session==="RTH"?"MARKET":o.session==="24H"?"LIMIT":null);
+    const limitPrice=o.limitPrice ?? o.price;
+    const advanceLabel=o.status==="queued"?"演练开市":o.status==="open"?"演练成交":"完成剩余成交";
+    const remaining=Math.max(0,o.qty-o.filled),action=example?"data-example-action":"data-sim-action";
+    return `<article class="order" ${example?"data-example-id":"data-order-id"}="${esc(o.id)}"><div class="between"><h3>${esc(o.symbol)} · ${sideText(o.side)}</h3><span class="badge">${example?"示例":"模拟"} · ${statuses[o.status]||"待核对"}</span></div>${market[o.symbol]?.symbolChange?`<p class="hint">${esc(nameWithCode(o.symbol))}</p>`:""}<p class="id">${esc(o.id)}</p>
+    ${detailPairs([["交易时段",sessionText(o.session)],["订单类型",orderTypeText(orderType)],
+      ...(orderType==="LIMIT"?[["委托限价",Number.isFinite(limitPrice)?`${fmt(limitPrice)} USDC / 股`:"待首次合格盘口"]]:[]),
+      ...(o.targetDay?[["DAY 交易日",o.targetDay]]:[]),...(o.firstQuoteIntent?[["执行进度",o.reason],["确认预留",o.side==="BUY"?fmt(o.reservedBudget)+" USDC":qty(o.qty)+" 股"]]:[]),
+      ...(o.lock?[["首次锁价盘口",`买一 ${fmt(o.lock.bid)} / 卖一 ${fmt(o.lock.ask)}`],["锁价时间",new Date(o.lock.asOf).toISOString()]]:[]),
+      ...(o.checkedQuote?[["发单复核盘口",`买一 ${fmt(o.checkedQuote.bid)} / 卖一 ${fmt(o.checkedQuote.ask)}`]]:[]),
+      ...(strategy?[["归属策略",o.owner]]:[]),
+      ...(o.side==="BUY"&&(o.amount!=null||o.pct!=null)?[["买入预算",o.amount?`固定 ${fmt(o.amount)} USDC`:`${o.pct===100?"最大可买":o.pct+"%"} · 含费预留 ${fmt(o.reservedBudget??o.total)} USDC`]]:o.side==="SELL"&&o.pct!=null?[["卖出比例",o.pct===100?"全部可卖":o.pct+"%"]]:[["委托股数",qty(o.qty)+" 股"]]),
+      ["已成 / "+(work?"剩余":"未成"),`${qty(o.filled)} / ${o.firstQuoteIntent&&!o.sent&&o.side==="BUY"?"待定":qty(remaining)+" 股"}`],...(o.status==="queued"?[["预计激活",o.targetSession]]:[]),
+      ...(o.filled>0?[["成交均价 / 已计费用",`${usd(o.avgFillPrice)} / ${fmt(o.feePaid)} USDC`]]:[])])}
+    <footer>${strategy?`<button class="mini" data-tab="strategy">查看策略</button>`:o.firstQuoteIntent?dayButtons(o):work?`<button class="mini dark" ${action}="advance" data-id="${esc(o.id)}">${advanceLabel}</button><button class="mini" ${action}="cancel" data-id="${esc(o.id)}">撤销余量</button>`:""}
+      <button class="mini" ${action}="lookup" data-id="${esc(o.id)}">查询订单状态</button></footer>
+    ${found?`<p class="receipt" role="status">${esc(o.id)} · ${statuses[o.status]||"待核对"} · 累计成交 ${qty(o.filled)} 股 · 剩余待成交 ${work&&o.firstQuoteIntent&&!o.sent&&o.side==="BUY"?"待定":qty(work?remaining:0)+" 股"}${["canceled","expired"].includes(o.status)&&o.sent!==false?` · 已撤 ${o.firstQuoteIntent&&!o.sent&&o.side==="BUY"?"待定":qty(remaining)+" 股"}`:""}</p>`:""}</article>`;
+  }
+  function orders(){
+    const examples=orderView==="examples";
+    const tabs=`<div class="filters" role="group" aria-label="订单来源"><button class="pill" data-order-view="mine" aria-pressed="${!examples}">我的订单</button><button class="pill" data-order-view="examples" aria-pressed="${examples}">订单示例</button></div>`;
+    const head=`<div class="page-head"><h2 class="page-title">订单</h2></div>${tabs}`;
+    if(examples){
+      exampleAccount??=createOrderExamples();
+      return `${head}<div class="between"><p class="hint">虚拟案例，可演练开市、成交和撤销。</p><button class="mini" data-example-action="reset">重置示例</button></div>
+        ${exampleIssues.map(x=>`<p class="hint" data-example-issue="${esc(x.symbol)}">${esc(x.symbol)} 示例暂未就绪 · ${esc(x.reason)}</p>`).join("")}
+        <div class="orders">${exampleAccount.orders.map(o=>orderCard(o,true)).join("")}</div>`;
+    }
+    const list=engine.orders.filter(o=>orderFilter==="全部"||(orderFilter==="进行中")===hasWork(o)).slice().reverse();
+    return `${head}<div class="filters">${catButtons(["全部","进行中","已结束"],orderFilter,"data-order-filter")}</div><div class="orders">${list.map(o=>orderCard(o)).join("")||
+      `<div class="panel empty"><h3>${orderFilter==="全部"?"还没有模拟订单":"此分类暂无订单"}</h3><button class="mini" data-go="trade">选择股票</button></div>`}</div>`;
+  }
+  function interactWithOrderExample(d){
+    if(d.orderView){
+      orderView=d.orderView==="examples"?"examples":"mine";
+      screen();notify();
+      document.querySelector(`[data-order-view="${orderView}"]`)?.focus({preventScroll:true});
+      return;
+    }
+    if(orderView!=="examples" || !exampleAccount)return;
+    let message="";
+    if(d.exampleAction==="reset"){
+      exampleAccount=createOrderExamples();exampleLookup="";message="订单示例已重置。";
+    }else{
+      const o=DeskEngine.lookup(exampleAccount,d.id);
+      if(!o)return;
+      if(d.exampleAction==="lookup")exampleLookup=o.id;
+      else{
+        const r=d.exampleAction==="cancel"?DeskEngine.cancel(exampleAccount,o.id):DeskEngine.advance(exampleAccount,o.id);
+        exampleLookup="";message=r.ok?`示例 ${o.symbol} · ${statuses[o.status]}`:r.reason;
+      }
+    }
+    screen();notify(message);
+    const card=d.id?document.querySelector(`[data-example-id="${CSS.escape(d.id)}"]`):document;
+    (card?.querySelector(`[data-example-action="${CSS.escape(d.exampleAction)}"]`)||card?.querySelector('[data-example-action="lookup"]'))?.focus({preventScroll:true});
+  }
+  const strategyDefaults={symbol:DeskMarket.catalog[0],session:"RTH",firstDrop:2,firstAmount:100,spacing:3,addAmount:50,adds:2,takeMode:"NET",takeValue:10};
+  let strategyForm={...strategyDefaults}, strategyDraftId=id(), editingStrategy=false;
+  let strategyStartMode="CLOSED";
+  let strategyBusy=false, lastStrategyClick={key:"",at:0};
+  const strategyStates={WAITING:"等待触发",BUYING:"买入委托中",PAUSED:"买入已暂停",EXITING:"止盈卖出中",COMPLETED:"本轮已完成"};
+  const levelStates={WAITING:"等待",OPEN:"已委托",PARTIAL:"部分成交",FILLED:"已成交",CANCELED:"已撤余量",SKIPPED:"已跳过"};
+  const stageName=i=>i===0?"首买":"补仓 "+i;
+  function initialStrategyMarket(symbol){
+    const asset=engine.symbols[symbol];
+    const asOf=engine.asOf;
+    const quote=asset?{bid:asset.bid,ask:asset.ask,asOf:asset.quoteAsOf,kind:asset.quoteKind,fresh:asset.quoteFresh}:null;
+    return {phase:engine.phase,asOf,quote};
+  }
+  function strategyChoice(field,label,values,display=String){
+    const items=values.map(v=>`<button type="button" data-str-field="${field}" data-str-value="${v}" aria-pressed="${strategyForm[field]===v}">${esc(display(v))}</button>`);
+    return `<fieldset class="str-field"><legend>${esc(label)}</legend><div class="str-choices">${items.join("")}</div></fieldset>`;
+  }
+  function quoteDistances(projection){
+    const {running,completed,currentBid,next,current}=projection;
+    if(!running || completed || !Number.isFinite(currentBid) || currentBid<=0)return [];
+    const markers=[];
+    function add(side,label,level){
+      if(!Number.isFinite(level) || level<=0)return;
+      const buy=side==="buy";
+      const gap=buy?currentBid-level:level-currentBid;
+      let text;
+      if(gap===0)text=buy?"已到档价 · 0%":"已到目标 · 0%";
+      else if(gap<0)text=buy?"已低于档价 · 0%":"已高于目标 · 0%";
+      else {
+        const percent=gap/currentBid*100;
+        const amount=percent+1e-12<.01?"<0.01":fmt(percent);
+        text=`还需${buy?"跌":"涨"} ${amount}%`;
+      }
+      markers.push({side,label,text});
+    }
+    if(next)add("buy","距"+stageName(next.index),next.price);
+    if(current.qty>0)add("sell","距目标卖价",current.target);
+    return markers;
+  }
+  function ladderPlot(projection,tick,price){
+    const {rows,levels,running,current,next}=projection;
+    const hasSales=running && current.qty>0 && current.bought>current.qty;
+    const positions=levels.map(level=>({index:level.index,label:level.index?"补 "+level.index:"首买"}));
+    const points=rows.filter(row=>Number.isFinite(row.breakEven)&&Number.isFinite(row.target));
+    if(hasSales && Number.isFinite(current.breakEven) && Number.isFinite(current.target)){
+      const index=positions.length;
+      positions.push({index,label:"余仓"});
+      points.push({index,breakEven:current.breakEven,target:current.target,basis:"ACTUAL"});
+    }
+    const values=points.flatMap(row=>[row.breakEven,row.target]);
+    const hasBid=Number.isFinite(projection.currentBid);
+    const bookPrice=hasBid?projection.currentBid:projection.referenceClose;
+    if(Number.isFinite(bookPrice))values.push(bookPrice);
+    if(Number.isFinite(next?.price))values.push(next.price);
+    if(!values.length)return "";
+    const awaitingAnchor=running&&!points.length&&!Number.isFinite(next?.price)&&projection.anchor===null;
+    const lowest=Math.min(...values),highest=Math.max(...values);
+    const pad=Math.max((highest-lowest)*.12,tick),low=Math.max(0,lowest-pad),high=highest+pad;
+    const y=value=>+(14+(running?105:70)*(high-value)/(high-low)).toFixed(2);
+    const x=i=>positions.length===1?166:58+216*i/(positions.length-1);
+    const series=(key,kind)=>{
+      const segments=running?points.slice(1).map((row,index)=>{
+        const previous=points[index];
+        if(row.index!==previous.index+1 && positions[row.index]?.label!=="余仓")return "";
+        return `<polyline class="${running&&row.basis==="ESTIMATE"?"proj-estimate":""}" points="${x(previous.index)},${y(previous[key])} ${x(row.index)},${y(row[key])}"/>`;
+      }).join(""):points.length>1?`<polyline points="${points.map(row=>`${x(row.index)},${y(row[key])}`).join(" ")}"/>`:"";
+      const marks=points.map(row=>{
+        const cx=x(row.index),cy=y(row[key]);
+        const cls=running&&row.basis==="ESTIMATE"?"proj-estimate":"";
+        return kind==="base"?`<circle class="${cls}" cx="${cx}" cy="${cy}" r="3.4"/>`:`<path class="${cls}" d="M${cx} ${cy-4.3}l4.3 4.3-4.3 4.3-4.3-4.3z"/>`;
+      }).join("");
+      return `<g class="proj-${kind}" data-series="${key}">${segments}${marks}</g>`;
+    };
+    const grid=[high,(high+low)/2,low].map(value=>`<g><line x1="55" x2="282" y1="${y(value)}" y2="${y(value)}"/><text x="48" y="${y(value)+3}" text-anchor="end">${price(value)}</text></g>`).join("");
+    const ticks=positions.map(({index,label})=>{
+      const row=rows.find(item=>item.index===index);
+      const stage=running&&row?(row.status==="FILLED"?"已成交":row.filledQty>0?"部分成交":next?.index===index?"下一档":""):"";
+      const cls=row?.status==="FILLED"?"filled":row?.filledQty>0?"partial":"";
+      return `<text class="${cls}" x="${x(index)}" y="${running?134:102}" text-anchor="middle">${label}</text>${stage?`<text class="${cls}" x="${x(index)}" y="147" text-anchor="middle">${stage}</text>`:""}`;
+    }).join("");
+    let book="";
+    if(Number.isFinite(bookPrice)){
+      const cy=awaitingAnchor?22:y(bookPrice),kind=hasBid?"bid":"reference";
+      book=`<line class="proj-book ${kind}" data-price-marker="${kind}" x1="55" x2="283" y1="${cy}" y2="${cy}"/>
+        <g class="proj-quote-tag ${kind}" data-price-label="${kind}" transform="translate(283,${cy})">
+          <circle r="2.6"/><rect x="4" y="-15" rx="4" width="65" height="30"/>
+          <text class="proj-quote-label" x="10" y="-2">${hasBid?"现价":"参考收盘"}</text><text ${hasBid?"":'data-run-reference=""'} x="10" y="11">${price(bookPrice)}</text></g>`;
+    }
+    if(awaitingAnchor)return `<svg class="proj-anchor-wait" viewBox="0 0 356 44" role="img" aria-label="等待锁定首个合格卖一，图示最近参考价">${book}</svg>`;
+    const entry=Number.isFinite(next?.price)?`<path class="proj-entry" data-price-marker="next" d="M${x(next.index)} ${y(next.price)}l-4 7h8z"/>`:"";
+    const distances=quoteDistances(projection);
+    const distanceBand=distances.length?`<g class="proj-distances"><line x1="0" x2="355" y1="156" y2="156"/>
+      ${distances.map(({side,label,text})=>`<g data-distance="${side}" transform="translate(${side==="buy"?4:180},0)">
+        <text y="173">${esc(label)}</text><text class="distance-value" y="193">${esc(text)}</text></g>`).join("")}</g>`:"";
+    const description=running?"本轮逐档成交、当前模拟买一与下一档买价":"按各档累计成交估算的保本价和目标卖价";
+    const distanceSummary=distances.map(({label,text})=>label+"，"+text).join("；");
+    const viewBox=running?(distances.length?"0 0 356 200":"0 0 356 154"):"0 0 300 109";
+    return `<svg class="${distances.length?"proj-with-distances":""}" viewBox="${viewBox}" role="img" aria-label="${esc([description,distanceSummary,"逐档金额见下表"].filter(Boolean).join("。"))}">
+      <g class="proj-grid">${grid}</g>${book}${series("breakEven","base")}${series("target","goal")}${entry}<g class="proj-axis">${ticks}</g>${distanceBand}</svg>`;
+  }
+  function ladderChart(projection,config){
+    const {rows,reason,running,current,next}=projection;
+    const tick=engine.symbols[config.symbol]?.tickSize||.01;
+    const digits=Math.max(2,(tick.toLocaleString("en-US",{useGrouping:false,maximumFractionDigits:8}).split(".")[1]||"").length);
+    const price=value=>fmt(value,digits);
+    const head=`<figcaption><strong>${running?"本轮成交与卖价":"每档成交后的卖价"}</strong><small>USDC / 股</small></figcaption>`;
+    if(!rows.length&&!running)return `<figure class="str-projection" data-projection="unavailable">${head}<p class="hint">${esc(reason)}</p></figure>`;
+    const nextLabel=next?`下一档 · ${stageName(next.index)}`:"下一档买价";
+    const nextLevel=next?projection.levels.find(level=>level.index===next.index):null;
+    const nextBudget=nextLevel?.remainingBudget??nextLevel?.amount;
+    const closed=running&&!Number.isFinite(projection.currentBid)&&Number.isFinite(projection.referenceClose);
+    const top=running?`<dl class="run-prices">
+        <div><dt>当前含费保本价</dt><dd data-run-break-even>${price(current.breakEven)}</dd></div>
+        <div><dt>当前目标卖价</dt><dd data-run-target>${price(current.target)}</dd></div>
+      </dl><dl class="run-references">
+        <div><dt>当前价 · 模拟买一</dt><dd><strong data-run-bid>${price(projection.currentBid)}</strong>${Number.isFinite(projection.currentBid)?"":closed?" <small>休市</small>":" <small>暂无报价</small>"}</dd></div>
+        <div><dt>${nextLabel}</dt><dd><strong data-run-next>${price(next?.price)}</strong>${Number.isFinite(nextBudget)?` <small>买 ${fmt(nextBudget)} USDC</small>`:""}</dd></div>
+      </dl>`:"";
+    const locked=running&&!projection.completed&&Number.isFinite(projection.lockedExitPrice)?`<p class="run-locked">锁定卖单限价 <b data-run-locked>${price(projection.lockedExitPrice)}</b> USDC/股</p>`:"";
+    const amounts=rows.map(row=>{
+      const status=levelStates[row.status] || row.status;
+      const basis=row.basis==="ESTIMATE"?" · 估算":"";
+      const description=running?`<small>${esc(status)}${basis}${row.filledQty>0?` · ${qty(row.filledQty)} 股`:""}</small>`:"";
+      const attr=running?` data-level-state="${esc(row.status)}" data-basis="${esc(row.basis)}"`:"";
+      return `<tr data-projection-level="${row.index}"${attr}><th scope="row">${stageName(row.index)}${description}</th><td data-break-even>${price(row.breakEven)}</td><td data-target-price>${price(row.target)}</td></tr>`;
+    }).join("");
+    let note="假设各档依次按限价全部买入，再一次卖出本轮持股。保本价含买卖费用。";
+    if(running){
+      if(projection.completed)note="本轮已结束。表中保留买入各档时的价格。";
+      else if(current.qty>0)note=`已计买费 ${fmt(current.buyFees)} USDC · 卖费 ${fmt(current.sellFees)} USDC。保本价含预计剩余卖费，待成交档按限价估算。`;
+      else note="首笔成交后显示实际保本价与目标卖价。";
+      if(next && Number.isFinite(projection.currentBid))note+=" 距买档的跌幅按买一计算，买入以卖一触价为准。";
+    }
+    return `<figure class="str-projection${running?" run-projection":""}" data-projection="${running?"running":projection.reference?"reference":"estimate"}">${head}${top}${locked}
+      <div class="proj-legend"><span><i class="proj-key-base"></i>含费保本价</span><span><i class="proj-key-goal"></i>目标卖价</span></div>
+      ${ladderPlot(projection,tick,price)}<table aria-label="各档累计成交后的每股卖价"><thead><tr><th scope="col">累计成交至</th><th scope="col">保本价</th><th scope="col">目标卖价</th></tr></thead><tbody>${amounts}</tbody></table>
+      <p class="hint">${projection.reference?"待锁价 · 按回放参考卖一测算。":""}${note}</p>
+      ${reason?`<p class="hint">${esc(reason)}</p>`:""}</figure>`;
+  }
+  function strategyEditor(){
+    const f=strategyForm;
+    const deferred=f.session==="24H";
+    const p=DeskStrategy.draft(engine,{...f,...(deferred?{firstQuotePolicy:true}:{})},deferred?DeskDay.clock(engine,f.symbol,strategyStartMode):initialStrategyMarket(f.symbol));
+    const pct=v=>v+"%";
+    const cash=DeskEngine.summary(engine).availableCash;
+    const projection=DeskStrategy.projectLadder(engine,p);
+    const prices=(projection.levels.length?projection.levels:p.levels||[]).map((l,i)=>`<li><span>${stageName(i)} <small>−${l.drop}%</small></span><b>${usd(l.price)} <small>买 ${l.amount} USDC</small></b></li>`).join("");
+    const options=DeskMarket.catalog.map(s=>`<option value="${s}" ${s===f.symbol?"selected":""}>${esc(s+" · "+market[s].name)}</option>`).join("");
+    return `<div class="strategy-layout"><section class="strategy-sheet str-picker" aria-label="标的与时段">
+      <label for="strSymbol">股票</label><select id="strSymbol">${options}</select>
+      <fieldset class="str-field"><legend>交易时段</legend><div class="str-choices"><button data-str-field="session" data-str-value="RTH" aria-pressed="${f.session==="RTH"}">盘中</button><button data-str-field="session" data-str-value="24H" aria-pressed="${f.session==="24H"}" ${market[f.symbol].overnight===true?"":"disabled"}>24 小时</button></div></fieldset>
+      ${market[f.symbol].overnight===true?"":'<p class="hint">此标的未开放模拟夜盘。</p>'}
+    </section><section id="strPreview" class="strategy-preview" aria-label="本轮预览"><h3>本轮最多投入</h3><strong class="str-budget" data-str-budget>${fmt(p.ok?p.totalBudget:f.firstAmount+f.adds*f.addAmount)} <small>USDC</small></strong>
+      <p class="hint">${esc(f.symbol)} · ${f.session==="RTH"?"盘中":"24 小时"} · 单轮含费预算</p>
+      ${deferred?`<div class="seg"><button data-str-mode="CLOSED" aria-pressed="${strategyStartMode==="CLOSED"}">模拟休市</button><button data-str-mode="OPEN" aria-pressed="${strategyStartMode==="OPEN"}">模拟开市</button></div><p class="hint">确认后用首个可受理卖一固定本轮档位，跨日沿用。</p>`:""}
+      ${p.ok?`<p class="hint">${projection.reference&&projection.anchor!==null?"待锁价 · 回放参考卖一 "+usd(projection.anchor)+" / 股":p.anchor===null?"策略待开市锁价":"启动参考卖一 "+usd(p.anchor)+" / 股"}</p><ol class="str-ladder" aria-label="预计买入档位">${prices}</ol>`:""}
+      ${ladderChart(projection,f)}
+      <p>${f.takeMode==="NET"?"预计扣费后净赚 "+f.takeValue+" USDC":"买一较本轮含费均价上涨 "+f.takeValue+"%"} 时，卖出本轮股份。</p>
+      <p class="hint">每档触发时用款，可用 ${fmt(cash)} USDC。</p>
+      <button class="primary" data-str-op="start" data-round="${esc(strategyDraftId)}" ${p.ok?"":"disabled"}>启动模拟策略</button>
+      <button type="button" class="str-jump" data-str-jump="strSettings">调整买入与止盈参数 ↓</button>
+    </section><section id="strSettings" class="strategy-sheet str-settings" aria-label="买入与止盈设置"><h3>买入与止盈</h3>
+      ${strategyChoice("firstDrop","首买跌幅",[1,2,3,5],pct)}${strategyChoice("firstAmount","首买金额 · USDC",DeskEngine.fixedBudgets)}
+      ${strategyChoice("adds","最多补仓次数",[0,1,2,3],v=>v+" 次")}
+      ${f.adds?strategyChoice("spacing","每档再跌几个百分点",[1,2,3,5])+strategyChoice("addAmount","每次补仓金额 · USDC",DeskEngine.fixedBudgets):""}
+      ${strategyChoice("takeMode","何时卖出",["NET","PERCENT"],v=>v==="NET"?"按净赚金额":"按均价涨幅")}
+      ${f.takeMode==="NET"?strategyChoice("takeValue","本轮扣费后净赚 · USDC",[5,10,20,50]):strategyChoice("takeValue","相对本轮含费均价上涨",[1,2,3,5],pct)}
+      <button type="button" class="str-jump" data-str-jump="strPreview">查看本轮预览 ↑</button>
+    </section></div>`;
+  }
+  function strategyRun(roundId){
+    const r=DeskStrategy.view(engine,roundId);
+    const chart=DeskStrategy.runLadder(engine,roundId);
+    const active=r.activeOrderId?DeskEngine.lookup(engine,r.activeOrderId):null;
+    const done=r.state==="COMPLETED", exiting=r.state==="EXITING", paused=r.state==="PAUSED";
+    const next=r.levels.find(l=>l.status==="WAITING");
+    const hasBuy=active?.side==="BUY", hasSell=active?.side==="SELL";
+    const marketOpen=r.lastMarket?.phase && r.lastMarket.phase!=="CLOSED";
+    const button=(op,label,primary=false,disabled=false)=>`<button class="mini ${primary?"dark":""}" data-str-op="${op}" data-round="${esc(roundId)}" data-round-version="${commands.length}" ${disabled?"disabled":""}>${label}</button>`;
+    const target=r.lockedExitPrice??r.targetPrice;
+    const progress=r.levels.map((l,i)=>[stageName(i)+" · "+usd(l.price),fmt(l.amount)+" USDC · "+(levelStates[l.status]||l.status)]);
+    const addsLeft=r.levels.slice(1).filter(l=>l.status==="WAITING").length;
+    const statusText=paused && r.waitingForFunds
+      ?(r.shortfall>0?"本档还差 "+fmt(Math.ceil(r.shortfall*100-1e-9)/100)+" USDC。":"本档资金已足，可继续等待。")+(r.qty>0?"已成交股数继续监控止盈。":"")
+      :r.reason;
+    const fields=[["本轮编号",roundId],["启动卖一 / 交易时段",usd(r.anchor)+" / "+(r.config.session==="RTH"?"盘中":"24 小时")],
+      ["止盈条件",r.config.takeMode==="NET"?"净赚 "+r.config.takeValue+" USDC":"较本轮均价上涨 "+r.config.takeValue+"%"],
+      ...progress,["累计买入 / 当前持有",qty(r.bought)+" / "+qty(r.qty)+" 股"],["实际含费投入",fmt(r.buyCost)+" USDC"],
+      ["本轮含费均价",usd(r.averageCost)],...(target && Number.isFinite(r.expectedNetAtTarget)?[["目标价预计净赚",fmt(r.expectedNetAtTarget)+" USDC"]]:[])];
+    if(active)fields.push(["当前委托",statuses[active.status]+" · 已成 "+qty(active.filled)+" / "+qty(active.qty)+" 股"]);
+    if(Number.isFinite(r.lockedAt))fields.push(["首个合格盘口时间",new Date(r.lockedAt).toISOString()]);
+    let controls="";
+    if(!done){
+      if(r.reconciling)controls=button("receipt","核对原 DAY 委托",true);
+      else if(!marketOpen||r.anchor===null)controls=button("open","模拟开市",true);
+      else{
+        if(active)controls+=button("fill",active.status==="partial"?"完成剩余成交":"模拟部分成交",true);
+        if(paused)controls+=button("resume","继续等待",false,r.waitingForFunds && r.shortfall>0);
+        if(!active && !paused && !exiting && next)controls+=button("down","模拟下跌到下一档",true);
+        if(r.qty>0 && !hasSell)controls+=button("up","模拟反弹到止盈",!active);
+        if(active&&r.config.firstQuotePolicy)controls+=button("end","模拟 DAY 结束");
+      }
+    }
+    const gap=!done && marketOpen && !active && !exiting && !paused && r.levels.filter(l=>l.status==="WAITING").length>1;
+    const metrics=done?[["累计买入",qty(r.bought)+" 股"],["含费投入",fmt(r.buyCost)+" USDC"],["实际净赚",fmt(r.realizedPnl)+" USDC"]]:[];
+    return `<article class="round-card" data-str-round="${esc(roundId)}"><div class="between">${identity(r.symbol)}<span class="badge" data-str-state="${r.state}">${strategyStates[r.state]||esc(r.state)}</span></div>
+      ${metrics.length?`<dl class="str-metrics">${metrics.map(([label,value])=>`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>`:""}
+      ${ladderChart(chart,r.config)}
+      <p class="hint">本轮持有 <b data-str-qty>${qty(r.qty)}</b> 股 · 尚待触发的补仓 ${done||exiting?0:addsLeft} 次${r.tradeDate?" · 交易日 "+esc(r.tradeDate):""}</p>
+      ${!done && !marketOpen?'<p class="hint">当前回放休市，开市后按模拟盘口监控。</p>':""}
+      ${hasBuy?`<p class="hint">在途买单 · 限价 ${usd(active.price)} · 本档含费预算 ${fmt(active.amount)} USDC</p>`:""}
+      ${!done && statusText?`<p class="${paused?"alert":"hint"}">${esc(statusText)}</p>`:""}
+      ${controls?`<div class="str-controls">${controls}</div>`:""}
+      <details class="str-details"><summary>档位与成交明细</summary>${detailPairs(fields)}
+      ${gap?`<div class="str-controls">${button("gap","模拟跳跌至最深档")}</div>`:""}</details></article>`;
+  }
+  function strategyPage(){
+    const keys=Object.keys(engine.strategies?.rounds||{}).reverse();
+    const edit=editingStrategy||!keys.length;
+    return `<div class="between str-top"><div><h2 class="page-title">策略交易</h2><p class="hint">${edit?"单轮分批买入 · 达到目标后卖出本轮股份":"模拟策略 · 每轮单独核算成交和费用"}</p></div>
+      ${keys.length?`<button class="mini" data-str-editor="${edit?"back":"new"}">${edit?"返回策略":"新建一轮"}</button>`:""}</div>
+      ${edit?strategyEditor():`<div class="str-board">${keys.map(strategyRun).join("")}</div>`}`;
+  }
+  function replayMarket(r,op){
+    const last=r.lastMarket || initialStrategyMarket(r.symbol);
+    const active=DeskEngine.lookup(engine,r.activeOrderId);
+    const frame=r.config.firstQuotePolicy?DeskDay.replay(engine,r.symbol,last,r.tradeDate,op,active||{}):null;
+    if(r.config.firstQuotePolicy&&(!frame||frame.dayEnded))return frame;
+    const asOf=frame?.asOf??last.asOf+1000, phase=frame?.phase??(r.config.session==="RTH"?"RTH":"OVERNIGHT");
+    let ask=frame?.quote?.ask??last.quote?.ask, bid=frame?.quote?.bid??last.quote?.bid;
+    if(op==="down" || op==="gap"){
+      const waiting=r.levels.filter(l=>l.status==="WAITING");
+      const level=op==="gap"?waiting.at(-1):waiting[0];
+      if(level){ask=Math.min(ask,level.price);bid=Math.max(.01,Math.round((ask-.01)*100)/100);}
+    }else if(op==="up"){
+      const target=r.lockedExitPrice??r.targetPrice;
+      if(target>0){bid=Math.max(bid,target);ask=Math.round((bid+.01)*100)/100;}
+    }
+    return {phase,asOf,...(frame?{tradeDate:frame.tradeDate}:{}),quote:{bid,ask,asOf,kind:"SIM_BBO",fresh:true}};
+  }
+  async function runStrategyAction(b){
+    const {strOp:op,round:roundId,roundVersion}=b.dataset;
+    const key=roundId+"|"+op;
+    if(strategyBusy || (lastStrategyClick.key===key && performance.now()-lastStrategyClick.at<350))return;
+    let cmd={kind:"strategy",id:roundId,op};
+    if(op==="start"){
+      if(roundId!==strategyDraftId)return;
+      cmd.config={...strategyForm,...(strategyForm.session==="24H"?{firstQuotePolicy:true}:{})};cmd.market=cmd.config.firstQuotePolicy?DeskDay.clock(engine,cmd.config.symbol,strategyStartMode):initialStrategyMarket(cmd.config.symbol);
+    }else{
+      if(Number(roundVersion)!==commands.length || !engine.strategies?.rounds[roundId])return;
+      const round=DeskStrategy.view(engine,roundId);
+      cmd.op=op==="fill"?"advance":op==="resume"?"resume":"tick";
+      cmd.event=roundId+"-"+roundVersion+"-"+op;
+      cmd.market=replayMarket(round,op);
+    }
+    lastStrategyClick={key,at:performance.now()};strategyBusy=true;b.disabled=true;
+    try{
+      const result=await record(cmd);
+      if(result.ok && op==="start"){editingStrategy=false;strategyDraftId=id();window.scrollTo(0,0);}
+      screen();notify(result.ok?"":result.reason);
+    }finally{strategyBusy=false;b.disabled=false;}
+  }
+  document.addEventListener("change",e=>{
+    if(e.target.id!=="strSymbol" || !DeskMarket.catalog.includes(e.target.value))return;
+    strategyForm.symbol=e.target.value;
+    if(market[strategyForm.symbol].overnight!==true)strategyForm.session="RTH";
+    screen();$("strSymbol")?.focus({preventScroll:true});
+  });
+  function screen(){
+    $("screen").setAttribute("aria-label",navs[tab][0]);
+    $("screen").innerHTML=tab==="holdings"?home():tab==="trade"?trading():tab==="strategy"?strategyPage():orders();
+    $("nav").innerHTML=Object.entries(navs).map(([key,[title,path]])=>`<button data-tab="${key}" ${tab===key?'aria-current="page"':""}>
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7"><path d="${path}"/></svg>${title}</button>`).join("");
+  }
+  function go(t){
+    if(!Object.hasOwn(navs,t))return;
+    tab=t;
+    if(location.hash!=="#"+t)location.hash=t;
+    notify();screen();window.scrollTo(0,0);
+  }
+  window.addEventListener("hashchange",()=>{
+    const target=location.hash.slice(1)||"holdings";
+    if(Object.hasOwn(navs,target) && target!==tab)go(target);
+  });
+  function id(){return "SIM-"+(globalThis.crypto?.randomUUID?.()||(`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`)).toUpperCase();}
+  const priceOffsets=[-5,-3,-2,-1,0,1,2,3,5];
+  function ticketPrice(offset){
+    const basis=ticket.side==="BUY"?ticket.quote?.ask:ticket.quote?.bid;
+    if(!(Number.isFinite(basis)&&basis>0))return null;
+    const cents=Math.round(Math.round(basis*100)*(100+offset)/100);
+    return cents>0?cents/100:null;
+  }
+  function spec(size=ticket.size){
+    return {symbol:ticket.symbol,side:ticket.side,session:ticket.session,orderType:ticket.orderType,
+      ...(ticket.orderType==="LIMIT"?{limitPrice:ticketPrice(ticket.offset)}:{}),...size};
+  }
+  function openTicket(symbol,side){
+    symbol=tradeCode(symbol);
+    if(!market[symbol]||!["BUY","SELL"].includes(side))return;
+    ticket={symbol,side,session:"RTH",orderType:"MARKET",offset:0,mode:"CLOSED",quote:DeskEngine.quote(engine,symbol),size:null,previewSpec:null,id:id()};
+    updateSheet();$("ticket").showModal();
+    document.body.style.overflow="hidden";$("sheetBody").scrollTop=0;
+  }
+  function pricePanel(){
+    const anchor=ticket.side==="BUY"?"卖一":"买一",base=ticketPrice(0);
+    return `<div class="limit-choice"><div class="between"><h3 class="field-title">每股限价</h3><span class="small">${anchor} ${base===null?"暂无":fmt(base)+" USDC"}</span></div>
+      <div class="limit-offsets" role="group" aria-label="按${anchor}选择每股限价">${priceOffsets.map(n=>{
+        const price=ticketPrice(n),label=n===0?"现价":`${n>0?"+":""}${n}%`;
+        return `<button type="button" data-offset="${n}" aria-label="${label}，每股 ${price===null?"待报价":fmt(price)+" USDC"}" aria-pressed="${n===ticket.offset}" ${price===null&&ticket.session!=="24H"?"disabled":""}><span>${label}</span><strong>${price===null?"待报价":fmt(price)+' <small>USDC</small>'}</strong></button>`;
+      }).join("")}</div><p class="hint">${ticket.session==="24H"?"以上为参考价。确认后按首个合资格对手价和所选偏移锁价，再验盘口与价格带。":base===null?"缺少有效的演练双边报价，暂时无法选择限价。":"每股 USDC · 价格按本次打开订单票时的模拟盘口计算。"}</p></div>`;
+  }
+  function updateSheet(){
+    const {side,symbol,session,size,orderType}=ticket,buy=side==="BUY",s=market[symbol],bal=DeskEngine.summary(engine),av=buy?bal.availableCash:(bal.sellable[symbol]||0);
+    const pct=size?.pct,amount=size?.amount,selected=!!size,limit=orderType==="LIMIT";
+    const missingPrice=limit && ticketPrice(ticket.offset)===null;
+    const currentSpec=selected?spec():null;
+    const deferred=session==="24H";
+    const intent=selected&&deferred?{symbol,side,session,offset:ticket.offset,...size}:null;
+    const reserve=intent?DeskEngine.reserve24(engine,intent):null;
+    let p=selected?(missingPrice?{ok:false,reason:"缺少有效的演练双边报价，无法预检限价单。"}:DeskEngine.preview(engine,currentSpec)):null;
+    if(deferred&&selected){
+      if(!reserve.ok)p=reserve;
+      else p={...(p?.ok?p:{}),ok:true,total:reserve.reservedBudget,qty:buy?p?.qty||null:reserve.qty,remaining:reserve.remaining,
+        targetSession:"目标交易日 "+DeskDay.dates[1]+" · DAY"};
+    }
+    ticket.previewSpec=p?.ok?(intent||currentSpec):null;
+    const adding=buy && bal.holdings[symbol]>0,action=adding?"补仓":sideText(side);
+    const extReady=s.overnight===true;
+    const extMsg=extReady?"":s.overnight===false?"该股票不支持夜盘。":s.overnight!==true?"尚未取得该股票的夜盘资格。":"缺少有效的演练双边报价。";
+    const unit=buy?"USDC":"股",format=buy?fmt:qty;
+    $("sheetHead").innerHTML=`<div class="handle"></div><div class="between"><div class="stock-id">${mark(symbol)}<div><h2 id="ticketTitle" style="font-size:18px">${action} ${symbol}</h2><small>${esc(nameWithCode(symbol))} · 模拟订单</small></div></div><button class="close" data-close aria-label="关闭订单票">×</button></div>`;
+    const split=p?.ok?(buy?p.total:p.qty):0;
+    const fraction=av>0?Math.max(0,Math.min(100,split/av*100)):0;
+    const timing=session==="24H"?"24 小时仅支持限价。":"市价仅在盘中执行。";
+    const clock=deferred?(ticket.mode==="CLOSED"?"当前回放休市，目标日开市后才锁价。":"当前回放开市，确认时重新读取可受理盘口。"):engine.phase==="CLOSED"?"当前休市，提交后排队至常规盘。":"";
+    const percentages=[25,50,75,100].map(n=>{
+      const opt=missingPrice?{ok:false}:DeskEngine.preview(engine,spec({pct:n}));
+      const value=buy?(n===100?opt.principal:roundedCash(av*n/100)):(opt.ok?opt.qty:av*n/100);
+      return `<button data-percent="${n}" aria-pressed="${n===pct}">${n===100?(buy?"最大可买":"全部可卖"):n+"%"}<small>${Number.isFinite(value)?format(value):"—"}${buy?"":" 股"}</small></button>`;
+    }).join("");
+    const fixed=buy?`<h3 class="field-title">固定金额 <small class="muted">· USDC，含费用</small></h3><div class="pct-grid fixed-presets">${DeskEngine.fixedBudgets.map(n=>`<button data-amount="${n}" aria-label="固定 ${n} USDC" aria-pressed="${amount===n}">${n}</button>`).join("")}</div>`:"";
+    const current=bal.averageCosts?.[symbol];
+    const costPanel=adding?`<section class="cost-preview"><div class="pair"><div><span class="small">当前平均成本</span><strong data-current-average>${Number.isFinite(current)?usd(current)+" / 股":"待核实"}</strong></div>
+        <div><span class="small">补仓后预计均价</span><strong data-next-average>${!selected?"待选金额":p?.ok&&Number.isFinite(p.nextAvgCost)?usd(p.nextAvgCost)+" / 股":!Number.isFinite(current)?"原成本待核实":"—"}</strong></div></div>
+        <p class="hint">${p?.ok?`预计持有 ${qty(p.nextShares)} 股 · `:""}均价含买入费用，按成交股数更新。</p></section>`:"";
+    const rows=selected&&p.ok?[
+      [buy?"预计本金":"预计卖出金额",`${fmt(p.principal)} USDC`],
+      [deferred?"每股参考限价":limit?"每股限价":"每股参考价",`${fmt(p.price)} USDC`],
+      [buy?"预计股数":"卖出股数",`${qty(p.qty)} 股`],
+      ["预计费用",`${fmt(p.fee)} USDC`],
+      [buy?"含费预留":"预计净收入",`${fmt(buy?p.total:p.netProceeds)} USDC`],
+      ["预计激活",p.targetSession]
+    ]:[];
+    $("sheetBody").innerHTML=`${costPanel}<div class="ticket-options"><div><h3 class="field-title">交易时段</h3><div class="seg" role="group" aria-label="交易时段"><button data-session="RTH" aria-pressed="${session==="RTH"}">盘中</button><button data-session="24H" aria-pressed="${session==="24H"}" ${extReady?"":"disabled"}>24 小时</button></div></div>
+      <div><h3 class="field-title">订单类型</h3><div class="seg" role="group" aria-label="订单类型"><button data-order-type="MARKET" aria-pressed="${!limit}" ${session==="24H"?"disabled":""}>市价</button><button data-order-type="LIMIT" aria-pressed="${limit}">限价</button></div></div></div>
+      ${deferred?`<div class="seg" role="group" aria-label="演练开市状态"><button data-ticket-mode="CLOSED" aria-pressed="${ticket.mode==="CLOSED"}">模拟休市</button><button data-ticket-mode="OPEN" aria-pressed="${ticket.mode==="OPEN"}">模拟开市</button></div>`:""}
+      <p class="price-note">${timing}${clock}</p>${extMsg?`<p class="hint">24 小时不可用 · ${esc(extMsg)}</p>`:""}${limit?pricePanel():""}
+      <div class="between"><h3 class="field-title">${buy?"投入比例":"卖出比例"}</h3><span class="small">可用 ${format(av)} ${unit}</span></div><div class="pct-grid">${percentages}</div>
+      ${fixed}<div class="bar ${buy?"":"selling"}" role="img" aria-label="${selected?"已选 "+(amount?amount+" USDC":pct===100?"最大":pct+"%"):"尚未选择"}"><span style="width:${fraction}%"></span></div>
+      <div class="bar-labels"><span>${buy?"本次含费":"本次卖出"} ${selected&&p.ok?format(split):"—"} ${unit}</span><span>${buy?"买后可用":"卖后可卖"} ${selected&&p.ok?format(p.remaining):format(av)} ${unit}</span></div>
+      ${p?.capReason?`<p class="hint">${esc(p.capReason)}</p>`:""}${selected&&!p.ok?`<div role="status" class="alert">${esc(p.reason)}</div>`:""}
+      <div class="sheet-kv">${selected&&p.ok?detailPairs(rows):!selected?`<p class="hint">点选${buy?"比例或金额":"卖出比例"}查看预计成交明细。</p>`:""}</div>`;
+    $("sheetFoot").innerHTML=`<button class="primary ${buy?"":"sellmain"}" data-sim-action="submit" ${p?.ok?"":"disabled"}>模拟${action}</button>`;
+  }
+  function close(){if($("ticket").open)$("ticket").close();}
+  $("ticket").addEventListener("close",()=>{ticket=null;document.body.style.overflow="";});
+  $("ticket").addEventListener("click",e=>{if(e.target===$("ticket")){const r=$("ticket").getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)close();}});
+  document.addEventListener("click",async e=>{
+    const b=e.target.closest("button");if(!b||b.disabled)return;
+    const d=b.dataset;
+    if(d.strJump){const section=$(d.strJump);section?.scrollIntoView({block:"start"});section?.querySelector("button")?.focus({preventScroll:true});return;}
+    if(d.strEditor){
+      editingStrategy=d.strEditor==="new";
+      if(editingStrategy){strategyForm={...strategyDefaults};strategyDraftId=id();}
+      screen();window.scrollTo(0,0);return;
+    }
+    if(d.strMode){strategyStartMode=d.strMode;screen();return;}
+    if(d.dayOp){
+      const o=DeskEngine.lookup(engine,d.id);
+      if(!o?.firstQuoteIntent||o.owner||Number(d.version)!==commands.length)return;
+      b.disabled=true;
+      const m=DeskDay.replay(engine,o.symbol,o.lastMarket,o.targetDay,d.dayOp,o);
+      const r=await record({kind:"event24",id:o.id,event:o.id+"-"+d.version+"-"+d.dayOp,market:m});
+      screen();notify(r.ok?r.order.reason:r.reason);return;
+    }
+    if(d.strField){
+      const numeric=!["session","takeMode"].includes(d.strField);
+      if(strategyForm[d.strField]=== (numeric?Number(d.strValue):d.strValue))return;
+      strategyForm[d.strField]=numeric?Number(d.strValue):d.strValue;
+      if(d.strField==="takeMode")strategyForm.takeValue=d.strValue==="NET"?10:3;
+      screen();document.querySelector(`[data-str-field="${d.strField}"][aria-pressed="true"]`)?.focus({preventScroll:true});return;
+    }
+    if(d.strOp){await runStrategyAction(b);return;}
+    if(d.close!==undefined){close();return;}
+    if(d.tab||d.go){go(d.tab||d.go);return;}
+    if(d.open){openTicket(d.symbol,d.open);return;}
+    if(d.category){category=d.category;screen();return;}
+    if(d.orderView||d.exampleAction){interactWithOrderExample(d);return;}
+    if(d.orderFilter){orderFilter=d.orderFilter;screen();return;}
+    if(ticket && (d.session||d.orderType||d.ticketMode||d.offset!==undefined||d.percent||d.amount)){
+      if(d.session){
+        ticket.session=d.session;
+        if(d.session==="24H")ticket.orderType="LIMIT";
+      }else if(d.ticketMode)ticket.mode=d.ticketMode;
+      else if(d.orderType)ticket.orderType=d.orderType;
+      else if(d.offset!==undefined)ticket.offset=Number(d.offset);
+      else ticket.size=d.amount?{amount:Number(d.amount)}:{pct:Number(d.percent)};
+      updateSheet();
+      const attr=["data-session","data-order-type","data-ticket-mode","data-offset","data-amount","data-percent"].find(name=>b.hasAttribute(name));
+      const selector=`[${attr}="${CSS.escape(b.getAttribute(attr))}"]`;
+      $("ticket").querySelector(selector)?.focus({preventScroll:true});
+      return;
+    }
+    if(d.simAction==="submit"){
+      if(!ticket?.previewSpec||!$("ticket").open)return;
+      b.disabled=true;
+      const r=await record(ticket.session==="24H"?{kind:"confirm24",id:ticket.id,spec:ticket.previewSpec,market:DeskDay.clock(engine,ticket.symbol,ticket.mode)}:{kind:"submit",id:ticket.id,spec:ticket.previewSpec});
+      if(!r.ok){updateSheet();$("sheetFoot").insertAdjacentHTML("afterbegin",`<p class="alert">${esc(r.reason)}</p>`);return;}
+      close();orderView="mine";orderFilter="全部";lookupId="";go("orders");notify("已生成模拟订单 · "+r.order.id);return;
+    }
+    if(d.simAction==="lookup"){const order=DeskEngine.lookup(engine,d.id);lookupId=order?.id||"";screen();notify(order?"":"没有查到该模拟订单。");return;}
+    if(["advance","cancel"].includes(d.simAction)){
+      const current=DeskEngine.lookup(engine,d.id);
+      if(!current||current.owner)return;
+      b.disabled=true;
+      const r=await record({kind:d.simAction,id:d.id,event:`${d.id}:${current.status}:${current.filled}`});
+      lookupId="";screen();notify(r.ok?(d.simAction==="cancel"?"已撤销未成交余量。":"模拟订单状态已更新。"):r.reason);
+    }
+  });
+  window.addEventListener("storage",e=>{
+    if(e.key!==storageKey)return;
+    try{restore(e.newValue);}catch{return;}
+    if(ticket){ticket.size=null;updateSheet();}
+    screen();notify("另一页面已更新本机模拟账户。");
+  });
+  notify();screen();
+})();
+
+</script>
+</body></html>

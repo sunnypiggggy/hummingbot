@@ -514,6 +514,7 @@ class Scheduler:
         shutil.copy2("/app/grid_live_common.py", scripts / "grid_live_common.py")
         shutil.copy2("/app/grid_macro_gate.py", scripts / "grid_macro_gate.py")
         shutil.copy2("/app/grid_xgboost_risk_gate.py", scripts / "grid_xgboost_risk_gate.py")
+        shutil.copy2("/app/btc_v23_buy_guard.py", scripts / "btc_v23_buy_guard.py")
         shutil.copy2(
             "/app/ethbtc_forced_exit_contract.py",
             scripts / "ethbtc_forced_exit_contract.py",

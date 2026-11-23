@@ -57,7 +57,10 @@ class TelegramAPI:
     def _markup(rows: Optional[list[list[tuple[str, str]]]]) -> str:
         buttons = []
         for row in rows or []:
-            buttons.append([{"text": label, "callback_data": data} for label, data in row])
+            buttons.append([
+                {"text": label, "web_app": {"url": data}} if data.startswith("https://")
+                else {"text": label, "callback_data": data} for label, data in row
+            ])
         return json.dumps({"inline_keyboard": buttons}, ensure_ascii=False)
 
     def send(self, chat_id: int, text: str, rows: Optional[list[list[tuple[str, str]]]] = None) -> dict:

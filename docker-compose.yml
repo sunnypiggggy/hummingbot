@@ -76,7 +76,7 @@ services:
     environment:
       BINANCE_STOCKS_CREDENTIALS_FILE: /run/secrets/binance_stocks_credentials
       BINANCE_STOCKS_ACCOUNT: stocks_managed
-      BINANCE_STOCKS_DATABASE_NAME: hummingbot_stocks
+      BINANCE_STOCKS_DATABASE_NAME: "${BINANCE_STOCKS_DATABASE_NAME:-hummingbot_stocks}"
       BINANCE_STOCKS_PAPER_PAUSED: "${BINANCE_STOCKS_PAPER_PAUSED:-true}"
       BINANCE_STOCKS_DATABASE_CREATE_ENABLED: "${BINANCE_STOCKS_DATABASE_CREATE_ENABLED:-false}"
       BINANCE_STOCKS_ORDER_PREFIX: x-HBSTK
@@ -500,6 +500,9 @@ services:
       STOCKS_PAPER_TELEGRAM_TRADING_ENABLED: "${STOCKS_PAPER_TELEGRAM_TRADING_ENABLED:-false}"
       BINANCE_STOCKS_PAPER_PAUSED: "${BINANCE_STOCKS_PAPER_PAUSED:-true}"
       STOCKS_LIVE_TELEGRAM_TRADING_ENABLED: "${STOCKS_LIVE_TELEGRAM_TRADING_ENABLED:-false}"
+      STOCKS_MINIAPP_PUBLIC_URL: "${STOCKS_MINIAPP_PUBLIC_URL:-}"
+      STOCKS_MINIAPP_BIND: "0.0.0.0"
+      STOCKS_MINIAPP_PORT: "8091"
       HUMMINGBOT_API_URL: http://hummingbot-api:8000
       STOCKS_API_URL: http://binance-stocks-runtime:8000
       GRID_GUARD_CONTRACT_PATH: /reports/guard_contracts/grid_guard_state.json
@@ -521,6 +524,8 @@ services:
       MODEL_APPROVAL_REQUEST_ROOT: /approvals/weekly
       MODEL_APPROVAL_EVIDENCE_ROOT: /approvals/evidence
       MODEL_APPROVAL_DECISION_ROOT: /approvals/decisions
+    ports:
+      - "127.0.0.1:8091:8091"
     volumes:
       - ./telegram-management-data:/state
       - ./results/ethbtc_forced_exit_weekly/approval_public:/approvals/weekly:ro

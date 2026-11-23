@@ -42,10 +42,11 @@ async def refresh_whitelist_quotes(
     available_symbols: Iterable[str],
     connector: Optional[Any] = None,
     market_data_service: Optional[Any] = None,
+    held_symbols: Iterable[str] = (),
 ) -> WhitelistQuoteRefresh:
-    """Fetch one Quote per enabled whitelist symbol, never the full market catalog."""
+    """Fetch quotes for enabled symbols and existing holdings."""
     rows = await ledger.whitelist_rows()
-    symbols = enabled_whitelist_symbols(rows, available_symbols)
+    symbols = tuple(sorted(set(held_symbols) | set(enabled_whitelist_symbols(rows, available_symbols))))
     prices: Dict[str, Decimal] = {}
     errors: Dict[str, str] = {}
     for symbol in symbols:

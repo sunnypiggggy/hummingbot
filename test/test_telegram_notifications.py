@@ -21,7 +21,6 @@ from live_guard.telegram_notifications import (
     build_event,
     dust_metric,
     dust_usdt_display,
-    explain_event,
     format_event,
     hermes_recovery_prompt,
     phase_display,
@@ -54,16 +53,96 @@ def event(**overrides):
 
 
 def test_model_cutover_lifecycle_events_are_channel_safe():
-    for transition in (
-        "MODEL_CUTOVER_PREWARMED", "MODEL_CUTOVER_STABLE",
-        "MODEL_CUTOVER_PRECHECK_FAILED", "MODEL_FOLD_ACTIVATED",
-        "MODEL_RETENTION_PRUNED", "MODEL_RETENTION_FAILED",
-    ):
+    titles = {
+        "MODEL_CUTOVER_PREWARMED": "候选模型已通过切换前检查",
+        "MODEL_CUTOVER_STABLE": "发布切换已确认稳定",
+        "MODEL_CUTOVER_PRECHECK_FAILED": "模型切换检查失败",
+        "MODEL_FOLD_ACTIVATED": "新一周模型已启用",
+        "MODEL_FOLD_HANDOVER_STABLE": "新一周信号已确认",
+        "MODEL_RETENTION_PRUNED": "历史模型整理完成",
+        "MODEL_RETENTION_FAILED": "历史模型整理未完成",
+    }
+    for transition, title in titles.items():
         value = event(
             mechanism="parameter_update", transition=transition,
             reason="candidate isolation status",
         )
-        assert transition in format_event(value)
+        message = format_event(value)
+        assert title in message.splitlines()[0]
+        assert transition not in message
+
+
+def test_btc_v23_uses_the_trade_exit_and_recovery_notification_lifecycle():
+    titles = {
+        "TRIGGERED": "触发清仓", "EXITING": "清仓中", "EXIT_COMPLETE": "清仓核验完成",
+        "COOLDOWN": "冷却中", "REENTRY": "恢复检查中", "RECOVERED": "恢复检查已完成",
+    }
+    for strategy, pair in (("grid", "BTC-FDUSD"), ("dca", "BTC-USDT")):
+        for transition, title in titles.items():
+            payload = event(
+                strategy=strategy, pair=pair, mechanism="btc_v23_owned_exit", transition=transition,
+                action="risk_reentry_complete" if transition == "RECOVERED" else "cancel_orders_and_flatten",
+                reason="v23_btc_owned_exit",
+            )
+            assert payload["transition"] == transition
+            assert payload["mechanism"] == "btc_v23_owned_exit"
+            message = format_event(payload)
+            assert all(label in message.splitlines()[0] for label in (pair, "BTC v23", title))
+            assert all(code not in message for code in (transition, "btc_v23_owned_exit", "v23_btc_owned_exit", "v22"))
+
+
+def test_grid_model_refresh_separates_data_readiness_from_model_release():
+    for details, title in (
+        ({}, "模型买入限制已解除"),
+        ({"released_models": ["v22"]}, "v22 买入限制已解除"),
+        ({"released_models": ["btc_v23"]}, "BTC v23 买入限制已解除"),
+        ({"released_models": ["v22", "btc_v23"]}, "v22 和 BTC v23 买入限制已解除"),
+        ({"v23_data_restored": True}, "BTC v23 本小时信号已就绪"),
+    ):
+        value = event(
+            action="xgboost_buy_gate_recovered_immediate_refresh", reason="long_risk_gate_clear",
+            transition="RECOVERED", details=details, severity="info",
+            occurred_at="2026-11-23T01:05:07.004357+00:00",
+        )
+        message = format_event(value)
+        assert message.splitlines()[0] == f"🔵 Grid BTC-FDUSD · {title}"
+        assert "2026-11-23 09:05:07 台北时间" in message
+        assert "普通交易会继续受限" in message
+        assert value["action"] not in message and value["reason"] not in message
+        assert value["mechanism"] == "v22_weekly_buy_gate"
+
+
+def test_param_publish_waits_for_delivery_and_does_not_claim_orders_have_changed():
+    candidate = event(
+        mechanism="parameter_update", transition="PARAMETER_APPROVAL_PENDING",
+        action="wait_for_telegram_evidence_delivery",
+    )
+    assert "回测图送达前，机器人继续使用现有参数" in format_event(candidate)
+    published = event(
+        mechanism="parameter_update", transition="PARAMETER_ACTIVATED",
+        action="publish_pair_parameter_selection",
+    )
+    message = format_event(published)
+    assert "新网格参数已发布" in message and "新参数已启用" not in message
+
+
+def test_cleared_position_in_latched_phase_never_promises_automatic_reentry():
+    value = event(
+        mechanism="infrastructure_integrity_breaker", transition="EXIT_COMPLETE", phase_to="LATCHED",
+        details={"auto_reentry_enabled": True, "cooldown_until": 1787482112},
+    )
+    message = format_event(value)
+    assert "已确认没有剩余可卖持仓" in message and "等待人工复核" in message
+    assert "自动重建" not in message and "最早" not in message
+
+
+def test_fomc_notice_identifies_known_direction_and_leaves_missing_direction_unknown():
+    value = event(
+        mechanism="fomc_gate", details={"buy_enabled": False}, action="aggregate_gate_blocks_orders",
+    )
+    message = format_event(value)
+    assert "议息保护下，普通买入受限，普通卖出待确认" in message
+    assert "其他风控仍然有效" in message
 
 
 def test_runtime_error_channel_alerts_once_then_reports_recovery(tmp_path):
@@ -97,8 +176,10 @@ def test_runtime_error_channel_alerts_once_then_reports_recovery(tmp_path):
     assert [row["transition"] for row in rows] == ["ERROR_OCCURRED", "ERROR_RECOVERED"]
     assert rows[1]["details"]["occurrences"] == 3
     assert rows[1]["details"]["duration_seconds"] == 10
-    assert "运行错误告警" in format_event(rows[0])
-    assert "运行错误已恢复" in format_event(rows[1])
+    assert "风控检查 · 异常" in format_event(rows[0])
+    assert "连接被远端中断" in format_event(rows[0])
+    assert "风控检查 · 已恢复" in format_event(rows[1])
+    assert "持续 10.0 秒，共记录 3 次" in format_event(rows[1])
 
 
 def test_timestamped_runtime_log_lines_share_one_error_episode(tmp_path):
@@ -355,9 +436,9 @@ def test_inventory_message_uses_actual_active_runtime_instead_of_latched_claim()
         },
     )
     message = format_event(value)
-    assert "当前机器人为 ACTIVE，交易正常" in message
-    assert "活动订单=24" in message
-    assert "机器人保持停止和 LATCHED" not in message
+    assert "事件发生时，机器人交易正常" in message
+    assert "24 笔活动挂单" in message
+    assert "LATCHED" not in message and "ACTIVE" not in message
 
 
 def test_inventory_dust_classified_is_supported_and_explains_no_trade():
@@ -374,8 +455,10 @@ def test_inventory_dust_classified_is_supported_and_explains_no_trade():
         },
     )
     message = format_event(value)
-    assert "Dust" in message
-    assert "record_dust_no_order" in message
+    assert "小额余额已登记" in message
+    assert "未提交卖单" in message
+    assert "4.24 USDT" in message and "最低单笔 5 USDT" in message
+    assert "Dust" not in message and "record_dust_no_order" not in message
 
 
 def test_inventory_deficit_message_uses_shortage_fields_not_dust_fields():
@@ -398,11 +481,10 @@ def test_inventory_deficit_message_uses_shortage_fields_not_dust_fields():
         },
     )
     message = format_event(value)
-    assert "缺口数量/预估金额：0.0048 / 9.14 USDT" in message
-    assert "确认：3/3，已确认=True" in message
-    assert "库存阶段：RECOVERED" not in message
-    assert "可成交数量" not in message
-    assert "Dust 原因" not in message
+    assert "差额 0.0048 ETH，估值约 9.14 USDT" in message
+    assert "连续核对 3/3 次，已确认" in message
+    assert "暂停这项余额卖出" in message
+    assert "交易所最低单笔" not in message and "RECOVERED" not in message
 
 
 def test_outbox_ingestion_and_restart_are_idempotent():
@@ -551,8 +633,8 @@ def test_profit_report_is_sent_as_telegram_markdown():
     )
     text = format_event(report)
     assert text.startswith(MARKDOWN_MESSAGE_PREFIX)
-    assert "*GRID · BTC-FDUSD*" in text
-    assert "- 累计：`+7.6650 FDUSD`" in text
+    assert "*Grid · BTC-FDUSD*" in text
+    assert "- 累计 `+7.6650 FDUSD`" in text
     assert "Guard只读连接自动恢复" not in text
     assert "成交同步延迟" not in text
     with tempfile.TemporaryDirectory() as directory:
@@ -912,7 +994,7 @@ def test_latched_prompt_contains_binding_but_no_secret_or_command():
     )
     prompt = hermes_recovery_prompt(value)
     assert value["event_id"] in prompt
-    assert "release=" in prompt and "model=" in prompt
+    assert "请先核对清仓、挂单、资金归属" in prompt and "一次性恢复审批" in prompt
     assert "Token" not in prompt and "reset --" not in prompt
 
 
@@ -1019,23 +1101,18 @@ def test_grid_trade_sync_500_recovers_immediately_on_same_order_fill(tmp_path):
     )
 
 
-def test_risk_event_message_explains_cause_and_follow_up_impact_in_one_line():
+def test_risk_event_message_leads_with_trade_impact_and_hides_internal_codes():
     value = event(
         strategy="grid", mechanism="strategy_drawdown_breaker",
         transition="TRIGGERED", reason="drawdown 3.01% >= 3.00%",
         action="cancel_orders_and_flatten",
     )
-    explanation = explain_event(value)
-    assert explanation.startswith("解释：由于单机器人权益从峰值回撤达到策略保护条件")
-    assert "原始原因：drawdown 3.01% >= 3.00%" in explanation
-    assert "停止新增订单、撤销活动订单并退出归属库存" in explanation
-    assert explanation.count("\n") == 0 and explanation.endswith("。")
     message = format_event(value)
-    assert explanation in message
-    assert message.index("原因：") < message.index("解释：") < message.index("动作：")
-
-    multiline = event(reason="first line\nsecond line")
-    assert "\n" not in explain_event(multiline)
+    headline, impact, measurement, *_ = message.splitlines()
+    assert "单交易对回撤保护" in headline
+    assert "暂停普通交易" in impact and "卖出该策略可交易的归属持仓" in impact
+    assert "触发时回撤 3.01%" in measurement
+    assert all(value[field] not in message for field in ("mechanism", "transition", "reason", "action"))
 
 
 def test_grid_drawdown_exit_message_has_threshold_cooldown_dust_and_reentry_conditions():
@@ -1054,26 +1131,22 @@ def test_grid_drawdown_exit_message_has_threshold_cooldown_dust_and_reentry_cond
         },
     )
     message = format_event(value)
-    assert "触发值：3.0344%" in message
-    assert "保护阈值：3.0000%" in message
-    assert "冷却结束：2026-08-23 18:48:32（北京时间）" in message
-    assert "剩余 Dust：0.00009420 ETH / 约 0.225644706 FDUSD" in message
-    assert "自动恢复：已开启" in message
-    assert "连续3个健康周期" in message
-    assert "v22/FOMC及其他风控门全部放行" in message
+    assert "触发时回撤 3.03%，阈值 3.00%" in message
+    assert "最早 2026-08-23 18:48:32 台北时间可检查恢复条件" in message
+    assert "小额持仓 0.00009420 ETH，估值约 0.2256 FDUSD" in message
+    assert "各项风控放行并通过连续 3 次检查后，才会自动重建持仓" in message
 
 
 def test_capital_budget_alert_explains_that_trading_is_not_blocked():
-    explanation = explain_event({
+    message = format_event({
         "mechanism": "capital_budget_gate",
         "strategy": "dca",
         "transition": "TRIGGERED",
         "reason": "insufficient_quote_budget",
         "details": {"free_quote": "18.68", "required_quote": "190"},
     })
-    assert "仅发送告警" in explanation
-    assert "不会关闭 BUY/SELL" in explanation
-    assert "18.68" in explanation
+    assert "这条资金提醒不影响买卖权限" in message
+    assert "可用 18.68 USDT，计划预算 190 USDT" in message
 
 
 def test_recovered_explanation_never_claims_all_gates_are_open():
@@ -1090,10 +1163,10 @@ def test_recovered_explanation_never_claims_all_gates_are_open():
             "controller_update_status": "applied",
         },
     )
-    explanation = explain_event(value)
-    assert "v22 BUY 门=放行（Risk-On）" in explanation
-    assert "DCA 聚合门 BUY=放行、SELL=放行" in explanation
-    assert "交易正常" in explanation
+    message = format_event(value)
+    assert "v22 已解除新增买入限制" in message
+    assert "普通买入已放行，普通卖出已放行" in message
+    assert "交易正常" not in message
 
 
 def test_dca_v22_recovered_but_another_gate_still_blocks_buy_is_explicit():
@@ -1105,16 +1178,19 @@ def test_dca_v22_recovered_but_another_gate_still_blocks_buy_is_explicit():
             "buy_enabled": True,
             "effective_buy_enabled": False,
             "effective_sell_enabled": True,
-            "recovery_phase": "COOLDOWN",
+            "recovery_phase": "ACTIVE",
             "execution_applied": True,
             "controller_update_status": "unchanged",
         },
     )
-    explanation = explain_event(value)
-    assert "v22 BUY 门=放行（Risk-On）" in explanation
-    assert "DCA 聚合门 BUY=阻止、SELL=放行" in explanation
-    assert "不会创建新的普通 BUY executor" in explanation
-    assert "交易处于受限状态" in explanation
+    message = format_event(value)
+    assert "v22 已解除新增买入限制" in message
+    assert "普通买入受限，普通卖出已放行" in message
+    cooldown = {**value, "details": {**value["details"], "recovery_phase": "COOLDOWN"}}
+    assert "普通交易仍在暂停" in format_event(cooldown)
+    unapplied = {**value, "details": {**value["details"], "execution_applied": False}}
+    assert "当前买卖权限待核实" in format_event(unapplied)
+    assert "普通卖出已放行" not in format_event(unapplied)
 
 
 def test_dca_v22_legacy_event_without_aggregate_state_does_not_guess():
@@ -1122,9 +1198,9 @@ def test_dca_v22_legacy_event_without_aggregate_state_does_not_guess():
         strategy="dca", mechanism="v22_weekly_buy_gate",
         transition="RECOVERED", reason="long_risk_gate_clear",
     )
-    explanation = explain_event(value)
-    assert "v22 BUY 门=放行（Risk-On）" in explanation
-    assert "不能据此判断交易是否正常" in explanation
+    message = format_event(value)
+    assert "v22 已解除新增买入限制" in message
+    assert "实际买卖权限还需查看机器人状态" in message
 
 
 def test_dca_v22_producer_preserves_aggregate_and_controller_state():
@@ -1171,9 +1247,11 @@ def test_integrity_latched_explanation_requires_manual_recovery():
         mechanism="infrastructure_integrity_breaker", transition="LATCHED",
         reason="contract hash mismatch", requires_manual_action=True,
     )
-    explanation = explain_event(value)
-    assert "完整性检查失败" in explanation
-    assert "Hermes 或 OCI 的人工复核" in explanation
+    message = format_event(value)
+    assert "运行安全检查" in message
+    assert "运行文件与核准版本的校验结果不一致" in message
+    assert "需要人工复核并批准恢复" in message
+    assert f"检查恢复事件 {value['event_id']}" in message
 
 
 def test_dca_recovery_lifecycle_emits_each_transition_and_manual_reentry_prompt():

@@ -4,10 +4,12 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
 import signal
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from management_bot.approvals import ApprovalStore
@@ -16,6 +18,9 @@ from management_bot.clients import (
     ServiceError, StocksClient,
 )
 from management_bot.config import Settings
+from management_bot import stock_chat
+from management_bot.stock_desk import StockDesk
+from management_bot.stock_miniapp import MiniApp
 from management_bot.storage import BotStore
 from management_bot.system_metrics import HostSystemMetrics
 from management_bot.telegram_api import TelegramAPI, TelegramError
@@ -26,6 +31,7 @@ from management_bot.parameter_display import permission_cn as _permission_cn, st
 from management_bot import trading_view
 from management_bot import simple_audit_view
 from management_bot import recovery_reviews
+from management_bot import rolling_evidence as rolling
 from html import escape
 
 
@@ -126,6 +132,9 @@ class TradingManagementBot:
         settings.state_dir.mkdir(parents=True, exist_ok=True)
         settings.approval_decision_root.mkdir(parents=True, exist_ok=True)
         self.store = BotStore(settings.state_dir / "management_bot.sqlite", settings.session_ttl_seconds)
+        self.stock_desk = StockDesk(self.store.path, notify_private_chat=True)
+        self.miniapp = MiniApp(settings, self.stock_desk) if settings.stocks_miniapp_public_url else None
+        self.rolling = rolling.RollingEvidence(settings.rolling_root, self.store)
         self.telegram = TelegramAPI(settings.read_token())
         self.hummingbot = HummingbotClient(
             settings.hummingbot_api_url,
@@ -552,9 +561,7 @@ class TradingManagementBot:
         scope = parts[2]
         catalog = self._parameter_catalog()
         if scope == "current":
-            subject = catalog.get("models", {}).get("active", {})
-            strategy, asset = parts[3], parts[4]
-            back = "p:model"
+            return "当前模型已改用滚动360天回测，请从最新模型页选择交易对。", self._back("p:model")
         elif scope == "history":
             index, strategy, asset = int(parts[3]), parts[4], parts[5]
             history = catalog.get("models", {}).get("history", [])[:3]
@@ -573,9 +580,120 @@ class TradingManagementBot:
                                 f"v22 {strategy.upper()} {asset}-{quote}｜精确360天回测")
         return "✅ 已发送精确绑定的360天回测图。", [[("返回模型详情", back), ("🏠 主菜单", "m:home")]]
 
-    def _handle_parameters(self, data: str, chat_id: int) -> tuple[str, list]:
+    def _rolling_subject(self, catalog, scope, token):
+        models = catalog.get("models", {})
+        active = models.get("active") or {}
+        if scope == "current":
+            return active if str(active.get("release_sha256") or "")[:16] == token else None
+        for subject in models.get("candidate") or []:
+            release = str(subject.get("release_sha256") or "")
+            if (release[:16] == token and release != active.get("release_sha256")
+                    and self.approvals.is_rolling_candidate(release)):
+                return subject
+        return None
+
+    def _request_rolling(self, chat_id, scope, token, wanted, *, requested_at=None):
+        if requested_at is None:
+            requested_at = time.time()
+        back = "p:model" if scope == "current" else "p:candidate"
+        catalog = self._parameter_catalog()
+        subject = self._rolling_subject(catalog, scope, token)
+        if not subject:
+            return "模型已切换或候选已撤回，请刷新模型页面。", self._back(back)
+        request = rolling.prepare_request(catalog, subject, scope, requested_at)
+        self.rolling.subscribe(request, chat_id, wanted)
+        # The delivery loop re-verifies all four images before making any upload.
+        try:
+            cached = bool(rolling.verified_images(self.settings.rolling_root, request))
+        except (ValueError, KeyError, OSError):
+            cached = False
+        message = "已命中同一窗口的已验证回测，正在发至本私聊。" if cached else "已受理滚动360天回测，计算完成后发至本私聊。"
+        return (f"{message}\n窗口截止（台北） {rolling.local_time(request['window_end'])}", self._back(back))
+
+    def _rolling_delivery_request(self, catalog, request):
+        models = catalog.get("models", {})
+        def matches(subject):
+            return all(subject.get(k) == request[k] for k in ("release_sha256", "model_sha256"))
+        active = models.get("active") or {}
+        if request["scope"] == "current":
+            if matches(active):
+                label = "当前模型"
+            elif active.get("release_sha256"):
+                label = "查看时的模型（已切换）"
+            else:
+                label = "查看时的模型（现状待核实）"
+        elif matches(active) or any(matches(old) for old in models.get("history", [])):
+            label = "查看时的候选（已激活）"
+        else:
+            subject = self._rolling_subject(catalog, "candidate", request["release_sha256"][:16])
+            if not subject or not matches(subject) or subject.get("effective_start") != request.get("candidate_week_start"):
+                return None
+            label = "候选模型"
+        try:
+            original_parameters = rolling.snapshot_sha256(rolling.parameter_snapshot(catalog)) != request["parameter_sha256"]
+        except (ValueError, TypeError, KeyError):
+            original_parameters = True
+        return {**request, "delivery_label": label, "original_parameters": original_parameters}
+
+    def _notify_rolling(self):
+        pending = self.rolling.pending()
+        if not pending:
+            return
+        try:
+            catalog = self._parameter_catalog()
+        except ServiceError:
+            catalog = {}
+        images_by_key = {}
+        closed = set()
+        for row in pending:
+            group = (row["key"], row["scope"], row["chat"])
+            if group in closed:
+                continue
+            if row["chat"] != self.settings.admin_user_id:
+                self.rolling.finish(row, group=True)
+                closed.add(group)
+                continue
+            request = json.loads(row["request_json"])
+            if not catalog and request["scope"] == "candidate":
+                continue
+            try:
+                delivery = self._rolling_delivery_request(catalog, request)
+            except (OSError, ValueError, KeyError):
+                continue
+            if delivery is None:
+                self.telegram.send(row["chat"], "原候选已撤回或已退出审批，已取消本次推送。请从最新模型页查看。")
+                self.rolling.finish(row, group=True)
+                closed.add(group)
+                continue
+            try:
+                if row["key"] not in images_by_key:
+                    images_by_key[row["key"]] = self.rolling.inspect(request)
+                images = images_by_key[row["key"]]
+                if not images:
+                    continue
+                with tempfile.TemporaryDirectory(dir=self.settings.state_dir) as scratch:
+                    image = Path(scratch) / "rolling.png"
+                    rolling.stamp(images[(row["strategy"], row["pair"])], image, delivery)
+                    self.telegram.send_file(row["chat"], str(image))
+            except (KeyError, ValueError, OSError) as exc:
+                last = rolling.last_success(self.settings.rolling_root, request)
+                self.telegram.send(row["chat"], f"滚动360天回测暂不可用：{_safe_text(exc, 160)}。\n"
+                                   f"本次窗口（台北）：{rolling.local_time(request['window_start'])} 至 {rolling.local_time(request['window_end'])}\n"
+                                   f"相同模型和参数最近成功截止（台北）：{rolling.local_time(last) if last else '无已验证记录'}")
+                self.rolling.finish(row, group=True)
+                closed.add(group)
+                continue
+            self.rolling.finish(row)
+
+    def _handle_parameters(self, data: str, chat_id: int, *, requested_at=None) -> tuple[str, list]:
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else "home"
+        if action == "roll" and len(parts) == 6:
+            _, _, scope, token, strategy, asset = parts
+            if scope not in {"current", "candidate"} or strategy not in {"grid", "dca"} or asset not in {"BTC", "ETH"}:
+                raise ValueError("无效的回测范围")
+            pair = f"{asset}-{'FDUSD' if strategy == 'grid' else 'USDT'}"
+            return self._request_rolling(chat_id, scope, token, [(strategy, pair)], requested_at=requested_at)
         if action == "probability":
             rows = [
                 [("Grid BTC", "p:probability:grid:BTC"), ("Grid ETH", "p:probability:grid:ETH")],
@@ -646,8 +764,21 @@ class TradingManagementBot:
     def _dca_menu(self) -> tuple[str, list[list[tuple[str, str]]]]:
         return trading_view.page(self.settings.reports_root, 'dca', reason_cn=_reason_cn)
 
+    def _stock_paper_pause_applies(self, health=None) -> bool:
+        if not self.settings.stocks_paper_paused:
+            return False
+        try:
+            state = self.stocks.health() if health is None else health
+            return not isinstance(state, dict) or state.get("runtime_mode") not in {"LIVE", "SHADOW"}
+        except ServiceError:
+            return True
+
     def _stock_menu(self) -> tuple[str, list[list[tuple[str, str]]]]:
-        if self.settings.stocks_paper_paused:
+        try:
+            health = self.stocks.health()
+        except ServiceError:
+            health = {}
+        if self._stock_paper_pause_applies(health):
             return (
                 "🧪 Stock PAPER\n\n状态：已暂停交易\n"
                 "模拟下单与旧向导均已停用。\n"
@@ -655,10 +786,8 @@ class TradingManagementBot:
                 "Grid/DCA实盘不受影响。",
                 [[("🔄 刷新", "m:stock"), ("🏠 主菜单", "m:home")]],
             )
-        health: dict[str, Any] = {}
         mode = "UNKNOWN"
         try:
-            health = self.stocks.health()
             mode = str(health.get("runtime_mode", "-")).upper()
             if mode == "PAPER":
                 status = self._paper_status(self.stocks.paper_summary()).lstrip("✅🔴🟦🟠 ")
@@ -679,18 +808,39 @@ class TradingManagementBot:
         maintenance_switch = "已开放" if self.settings.mutations_enabled else "已关闭"
         live_authorized = bool(health.get("live_authorized"))
         economic_requests = bool(health.get("economic_requests_enabled"))
-        live_switch = "已授权" if mode == "LIVE" and live_authorized and economic_requests else "未授权"
+        live_switch = "已授权" if (mode == "LIVE" and live_authorized and economic_requests
+                                  and self.settings.stocks_live_trading_enabled) else "未授权"
+        if mode in {"LIVE", "SHADOW"}:
+            rows = [row for row in rows if not any("Paper" in label for label, _ in row)]
+            if mode == "SHADOW":
+                rows[0] = [("单笔订单预检", "s:new:order"), ("仓位交易预检", "s:new:position")]
+            rows[1:1] = [
+                [("首报价限价单","d:rule:session_order"),("单轮策略","d:rule:session_round")],
+                [("币安账户持仓","d:b:account:0"),("已纳管批次","d:b:managed:0")],
+                [("未结委托","d:b:open:0"),("订单历史","d:b:orders:0"),("逐笔成交","d:b:trades:0")],
+                [("账户权益","d:b:24h:0"), ("股票行情","d:quote")],
+            ]
+        rows.insert(-1,[("交易意向与回执","d:intents")])
+        if self.miniapp:
+            rows.insert(0,[("打开美股交易台", self.miniapp.launch(self.settings.admin_user_id))])
         connector = "正常" if health.get("connector_ready") else "未就绪"
         market_phase = str(health.get("market_phase", "UNKNOWN"))
         economic_count = health.get("economic_http_request_count", "-")
+        live_evidence = ""
+        if mode in {"LIVE", "SHADOW"}:
+            positions = "已更新" if health.get("account_positions_status") == "fresh" else "不可用"
+            buy = "允许" if live_switch == "已授权" and health.get("new_risk_enabled") is True else "受限"
+            live_evidence = (f"账户持仓：{positions}｜成交对账：{health.get('history_reconciliation','未知')}"
+                             f"｜新增买入：{buy}\n")
         return (
             f"📈 Stock 管理\n\n状态：{status}\n"
             f"配置维护：{maintenance_switch}\n"
             f"PAPER创建/撤销/平仓/减仓：{paper_switch}\n"
             f"LIVE交易：{live_switch}\n"
+            f"{live_evidence}"
             f"Connector：{connector}｜市场阶段：{market_phase}\n"
             f"Binance真实经济请求计数：{economic_count}\n"
-            "交易时段：盘前 + 正常时段 + 盘后（EXTENDED）",
+            "旧固定限价单使用延长时段。首报价限价单和单轮策略支持盘中及 24 小时。",
             rows,
         )
 
@@ -753,38 +903,18 @@ class TradingManagementBot:
         item = self.stocks.scheduled_detail(schedule_id)
         if item.get("status") not in scheduled_display.CANCELABLE:
             return self._stock_scheduled_detail(schedule_id)
-        if not confirmed:
-            return RichText(
-                "<b>确认撤销这笔待开市订单？</b>\n" + escape(scheduled_display.label(item))
-                + "\n仅在尚未激活时撤销计划并释放对应预留；已激活订单需在Executor中管理。"
-            ), [[("确认撤销", f"q:{schedule_id}:confirm_cancel"),
-                 ("保留订单", f"q:{schedule_id}:view")]]
-        try:
-            result = self.stocks.cancel_scheduled(schedule_id)
-        except ServiceError:
-            # Activation may win the race (HTTP 409), or the cancel response
-            # may be lost. Query authority before describing the outcome.
-            latest = self.stocks.scheduled_detail(schedule_id)
-            result = {"schedule": latest}
-        latest = result.get("schedule") or {}
-        status = str(latest.get("status") or "")
-        if status:
-            self.store.mark_stock_schedule_notified(
-                schedule_id, status, int(latest.get("version") or 0))
-        if status == "CANCELED":
-            return RichText("<b>✅ 待开市订单已撤销</b>\n" + escape(scheduled_display.label(item))
-                            + "\n该订单预留资金/库存已释放。"), [
-                                [("返回订单列表", "s:scheduled"), ("Stock菜单", "m:stock")]]
-        text, rows = self._stock_scheduled_detail(schedule_id)
-        prefix = ("订单已激活，本次未撤销，请进入Executor管理。"
-                  if status == "ACTIVE" or result.get("executor_active")
-                  else "未确认撤销成功，以下为最新查询结果。")
-        return RichText(escape(prefix) + "\n\n" + text), rows
+        if confirmed:
+            return "旧版撤单确认已失效，请重新查看订单并预检。", self._back("s:scheduled")
+        item = self.stock_desk.prepare(self.stocks, self.settings.admin_user_id,
+                                       "cancel_schedule", {"target":schedule_id})
+        text, buttons = stock_chat.intent_page(item)
+        return "确认撤销这笔待开市订单？\n" + text, buttons
 
     def _notify_stock_schedules(self) -> None:
-        if self.settings.stocks_paper_paused:
+        subscriptions = self.store.stock_schedule_subscriptions()
+        if not subscriptions or self._stock_paper_pause_applies():
             return
-        for subscription in self.store.stock_schedule_subscriptions():
+        for subscription in subscriptions:
             schedule_id = str(subscription["schedule_id"])
             try:
                 item = self.stocks.scheduled_detail(schedule_id)
@@ -1118,11 +1248,8 @@ class TradingManagementBot:
             shares = (_d(data.get("amount_usdc", "100")) / price).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
         if shares <= 0:
             raise ValueError("金额低于可表示的最小股数")
-        raw = f"{session['session_id']}|{symbol}|{side}|{shares}|{price}|{session['flow']}"
-        executor_id = "tg-" + hashlib.sha256(raw.encode()).hexdigest()[:24]
         order_type = data.get("order_type", "LIMIT")
         common = {
-            "id": executor_id,
             "symbol": symbol,
             "amount": str(shares),
             "controller_id": "telegram-management-bot",
@@ -1149,11 +1276,15 @@ class TradingManagementBot:
                 request["entry_price"] = str(price)
             else:
                 request["quote_budget"] = str(_d(data.get("amount_usdc", shares * market_price)))
+        canonical = json.dumps([session["session_id"], request], sort_keys=True, separators=(",", ":"))
+        request["id"] = "tg-" + hashlib.sha256(canonical.encode()).hexdigest()[:24]
         return request, price
 
     def _stock_preview(self, session: dict) -> tuple[str, list]:
+        if session["payload"].get("stock_intent"):
+            self.stock_desk.discard(session["user_id"], session["payload"]["stock_intent"])
         request, price = self._build_stock_request(session)
-        runtime_mode = str(self.stocks.health().get("runtime_mode", "PAPER")).upper()
+        runtime_mode = str(self.stocks.health().get("runtime_mode", "")).upper()
         if session["flow"] == "stock_order":
             preview = self.stocks.preview_order(request)
             request_type = "order"
@@ -1174,9 +1305,14 @@ class TradingManagementBot:
                 [[("修改金额", f"w:{session['session_id']}:input:amount"), ("修改限额", "s:limits_input")],
                  [("取消", f"w:{session['session_id']}:cancel:-")]],
             )
+        intent = self.stock_desk.prepare(self.stocks, session["user_id"], request_type, request,
+                                         mode=runtime_mode, preview=preview)
+        if not intent["can_confirm"]:
+            self.store.delete_session(session["session_id"])
+            return stock_chat.intent_page(intent)
         session = self.store.update_session(
             session["session_id"], step="confirm",
-            payload={"request": request, "request_type": request_type},
+            payload={"request": request, "request_type": request_type, "stock_intent":intent["id"]},
         )
         loss = notional * Decimal(str(request.get("stop_loss", "0")))
         side = str(session["payload"].get("side", "BUY"))
@@ -1240,64 +1376,28 @@ class TradingManagementBot:
                 f"最长持仓：{Decimal(request['time_limit']) / Decimal(86400)}天",
             ])
         lines.append("确认后由 Stock Runtime 再次执行同一套校验。")
-        return "\n".join(lines), [[("✅ 确认创建", f"w:{session['session_id']}:confirm:-"), ("取消", f"w:{session['session_id']}:cancel:-")]]
+        lines.append(f"交易意向 {intent['id']} · 五分钟内有效")
+        return "\n".join(lines), [[(f"确认{runtime_mode}创建", "d:confirm:"+intent["id"]), ("取消", "d:discard:"+intent["id"])]]
 
     def _execute_stock(self, session: dict) -> tuple[str, list]:
-        if self.settings.stocks_paper_paused:
+        if self._stock_paper_pause_applies():
             return self._stock_menu()
-        request = dict(session["payload"].get("request", {}))
-        request_type = str(session["payload"].get("request_type", ""))
-        if not request or request_type not in {"order", "position"}:
-            raise ValueError("订单预览已失效，请重新创建")
-        health = self.stocks.health()
-        runtime_mode = str(health.get("runtime_mode", "")).upper()
-        if runtime_mode == "PAPER":
-            if not self.settings.stocks_paper_trading_enabled:
-                return "🔒 Telegram Paper下单开关已关闭，未创建任何订单。", self._back("m:stock")
-            if health.get("economic_requests_enabled") or health.get("live_authorized"):
-                return "⛔ 检测到实盘经济请求权限，管理Bot拒绝Paper提交。", self._back("m:stock")
-        elif runtime_mode == "LIVE":
-            if not self.settings.stocks_live_trading_enabled:
-                return "🔒 Telegram美股实盘开关已关闭，未创建任何订单。", self._back("m:stock")
-            if not health.get("economic_requests_enabled") or not health.get("live_authorized"):
-                return "⛔ Stock Runtime尚未获得实盘授权。", self._back("m:stock")
-        else:
-            return "⛔ Stock Runtime模式不可执行。", self._back("m:stock")
-        key = f"stock-{runtime_mode.lower()}:{request['id']}"
-        claimed, existing = self.store.claim_action(key)
-        if claimed:
-            try:
-                result = (
-                    self.stocks.create_order(request)
-                    if request_type == "order" else self.stocks.create_position(request)
-                )
-                self.store.finish_action(key, "SUBMITTED", result)
-            except Exception as exc:
-                result = {"error": _safe_text(exc)}
-                self.store.finish_action(key, "FAILED", result)
-                raise
-        else:
-            result = existing or {}
-        schedule_id = str(result.get("schedule_id") or "") if isinstance(result, dict) else ""
-        if schedule_id:
-            schedule = result.get("schedule") or {}
-            self.store.subscribe_stock_schedule(schedule_id, int(session["user_id"]), int(session["chat_id"]))
-            self.store.mark_stock_schedule_notified(
-                schedule_id, str(schedule.get("status") or "QUEUED"), int(schedule.get("version") or 1)
-            )
-        self.store.update_session(session["session_id"], step="result", payload={
-            "executor_id": request["id"], "schedule_id": schedule_id,
-        })
-        disposition = str(result.get("disposition", "CREATED")) if isinstance(result, dict) else "CREATED"
-        return (
-            f"📨 {runtime_mode}创建请求已处理\nExecutor：{request['id']}\n"
-            f"处理：{'已持久化排队，开市自动激活' if disposition == 'QUEUED' else '已立即创建Executor'}\n"
-            f"计划ID：{schedule_id or '-'}\n"
-            f"Binance真实经济请求={runtime_mode == 'LIVE'}",
-            [[(("查看待开市订单" if schedule_id else "刷新执行结果"),
-               (f"q:{schedule_id}:view" if schedule_id else f"w:{session['session_id']}:refresh:-")),
-              ("Stock菜单", "m:stock")]],
-        )
+        intent = session.get("payload", {}).get("stock_intent")
+        if not intent or session.get("step") not in {"confirm", "result"}:
+            return "订单预览已失效，请重新预检。", self._back("m:stock")
+        return self._confirm_stock_intent(session["user_id"], intent)
+
+    def _confirm_stock_intent(self, owner, key):
+        try:
+            item = self.stock_desk.confirm(self.stocks, self.settings, owner, key)
+        except (PermissionError, ValueError) as exc:
+            return str(exc), self._back("m:stock")
+        text, rows = stock_chat.intent_page(item)
+        if item["action"] in {"order","position"} and item["state"] in {"QUEUED","ACCEPTED","FILLED","PARTIAL"}:
+            text = item["mode"] + "创建请求已处理\n" + text
+        if item["state"] == "QUEUED":
+            text += "\n已持久化排队，开市自动激活。"
+        return text, rows
 
     def _executor_result(self, session: dict) -> tuple[str, list]:
         executor_id = str(session["payload"].get("executor_id", ""))
@@ -1346,32 +1446,37 @@ class TradingManagementBot:
             "运行限额保存在PostgreSQL；最终可设置范围取决于可信账户资金。"
         )
 
-    def _stock_executors_menu(self, user_id: int, chat_id: int, message_id: int) -> tuple[str, list]:
+    def _stock_executors_menu(self, user_id: int, chat_id: int, message_id: int, page: int = 0) -> tuple[str, list]:
         items = self.stocks.executors(active_only=True)
-        lines = ["📈 Stock 活动仓位与订单", ""]
+        last = max(0, (len(items) - 1) // 6)
+        page = min(last, max(page, 0))
+        lines = [f"📈 Stock 活动仓位与订单 · 第 {page+1}/{last+1} 页", ""]
         rows: list[list[tuple[str, str]]] = []
-        for item in items[:12]:
+        for item in items[page*6:page*6+6]:
             executor_id = str(item.get("executor_id", ""))
             lines.append(
                 f"• {item.get('symbol', '-')} / {item.get('executor_type', '-')} / {item.get('status', '-')}"
             )
             session = self.store.create_session(user_id, chat_id, "executor_action", message_id)
             self.store.update_session(session["session_id"], payload={"executor_id": executor_id})
-            rows.append([("管理 " + str(item.get("symbol", "-")), f"x:{session['session_id']}:exec_view")])
+            rows.append([(f"{item.get('symbol','-')} {item.get('side','')} · {executor_id[-10:]}",
+                          f"x:{session['session_id']}:exec_view")])
         if not items:
             lines.append("当前没有活动 Executor。")
-        rows.append([("刷新", "s:positions"), ("⬅️ 返回", "m:stock")])
+        if last:
+            rows.append([("上一页",f"s:positions:{max(0,page-1)}"),("下一页",f"s:positions:{min(last,page+1)}")])
+        rows.append([("刷新", f"s:positions:{page}"), ("⬅️ 返回", "m:stock")])
         return "\n".join(lines), rows
 
     def _stock_executor_detail(self, session: dict) -> tuple[str, list]:
         executor_id = session["payload"]["executor_id"]
         result = self.stocks.executor(executor_id)
         ledger = result.get("ledger") or {}
-        rows = [[
-            ("⏸ 暂停", f"x:{session['session_id']}:exec_pause"),
-            ("📉 减仓", f"x:{session['session_id']}:exec_reduce"),
-            ("🛑 平仓", f"x:{session['session_id']}:exec_close"),
-        ], [("⬅️ 返回", "s:positions")]]
+        actions = [("撤单并保留持仓", f"x:{session['session_id']}:exec_pause")]
+        if ledger.get("executor_type") == "position_executor":
+            actions += [("减仓", f"x:{session['session_id']}:exec_reduce"),
+                        ("平仓", f"x:{session['session_id']}:exec_close")]
+        rows = [actions, [("⬅️ 返回", "s:positions")]]
         return (
             f"📈 Executor\nID：{executor_id}\n股票：{ledger.get('symbol', '-')}\n"
             f"类型：{ledger.get('executor_type', '-')}\n状态：{ledger.get('status', '-')}",
@@ -1434,19 +1539,24 @@ class TradingManagementBot:
             "默认行为：截止前无人拒绝且硬门槛持续通过则自动批准。",
         ]
         rows = [
-            [("查看PNG/PDF证据", f"a:{candidate_id}:evidence")],
+            *([[("查看滚动 360 天回测", f"a:{candidate_id}:rolling")]]
+              if item["status"] == "PENDING" and item["model_type"] == "v22_weekly_buy_gate" else []),
+            [("查看发布时PNG/PDF附件", f"a:{candidate_id}:evidence")],
             [("✅ 批准", f"a:{candidate_id}:approve"), ("❌ 拒绝", f"a:{candidate_id}:reject")],
             [("⬅️ 返回", "m:approvals")],
         ]
         return "\n".join(lines), rows
 
-    def _handle_model_approval(self, data: str, callback: dict, update_id: int) -> tuple[str, list]:
+    def _handle_model_approval(self, data: str, callback: dict, update_id: int, *, requested_at=None) -> tuple[str, list]:
         _, candidate_id, action = data.split(":", 2)
         if action == "view":
             return self._approval_detail(candidate_id)
         candidate = self.approvals.find(candidate_id)
         if not candidate or candidate.get("status") != "PENDING":
             return "候选已不再等待审批。", self._back("m:approvals")
+        if action == "rolling" and candidate["model_type"] == "v22_weekly_buy_gate":
+            return self._request_rolling(int(callback["message"]["chat"]["id"]), "candidate",
+                                         candidate["release_sha256"][:16], rolling.IMAGES, requested_at=requested_at)
         if action in {"approve", "approve2", "reject"} and not self.settings.model_approval_enabled:
             return "🔒 模型审批操作当前未启用，未写入审批决定。", self._back("m:approvals")
         if action == "evidence":
@@ -1496,14 +1606,22 @@ class TradingManagementBot:
         raise ValueError("未知审批动作")
 
     def _handle_text_session(self, message: dict, session: dict) -> tuple[str, list]:
-        if self.settings.stocks_paper_paused and session["flow"] in {
-            "stock_order", "stock_position", "whitelist_input", "limits_input", "executor_action",
-        }:
+        if session["flow"] in {
+            "stock_order", "stock_position", "stock_adoption", "stock_quote", "whitelist_input", "limits_input", "executor_action",
+        } and self._stock_paper_pause_applies():
             self.store.delete_session(session["session_id"])
             return self._stock_menu()
         text = str(message.get("text", "")).strip()
         sid = session["session_id"]
         flow, step = session["flow"], session["step"]
+        if flow == "stock_quote" and step == "input":
+            from management_bot.stock_desk import SYMBOL
+            symbol = text.upper()
+            if not SYMBOL.fullmatch(symbol):
+                raise ValueError("股票代码无效")
+            quote_text, _ = self._stock_quote_context(symbol, "BUY")
+            self.store.delete_session(sid)
+            return quote_text, self._back("m:stock")
         if flow in {"stock_order", "stock_position"}:
             if step == "input_amount":
                 _d(text)
@@ -1560,11 +1678,11 @@ class TradingManagementBot:
             return f"确认拒绝候选 {session['payload']['candidate_id']}？\n原因：{text}", [[("确认拒绝", f"x:{sid}:reject_confirm"), ("取消", "m:approvals")]]
         if flow == "executor_action" and step == "input_reduce":
             amount = str(_d(text))
-            self.store.update_session(sid, step="confirm", payload={"reduce_amount": amount})
-            return (
-                f"确认减仓 {amount} 股？\nExecutor：{session['payload']['executor_id']}",
-                [[("确认减仓", f"x:{sid}:exec_reduce_confirm"), ("取消", f"x:{sid}:exec_view")]],
-            )
+            intent = self.stock_desk.prepare(self.stocks, session["user_id"], "reduce",
+                                             {"target":session["payload"]["executor_id"], "amount":amount})
+            return stock_chat.intent_page(intent)
+        if session["flow"] == "stock_adoption" and session["step"] == "input":
+            return stock_chat.adopt_input(self, session, text)
         raise ValueError("当前没有等待文本输入的向导")
 
     def _handle_session_action(self, data: str, callback: dict, update_id: int) -> tuple[str, list]:
@@ -1572,7 +1690,12 @@ class TradingManagementBot:
         session = self.store.get_session(sid)
         if not session:
             return "向导已过期，请重新开始。", self._back()
-        if self.settings.stocks_paper_paused and action.startswith(("wl_", "limits_", "exec_")):
+        if action.startswith("exec_") and (
+            session["user_id"] != callback["from"]["id"] or session["chat_id"] != callback["message"]["chat"]["id"]
+            or session["message_id"] != callback["message"]["message_id"] or session["flow"] != "executor_action"
+        ):
+            return "请从当前仓位重新打开管理页。", self._back("s:positions")
+        if action.startswith(("wl_", "limits_", "exec_")) and self._stock_paper_pause_applies():
             self.store.delete_session(sid)
             return self._stock_menu()
         if action == "wl_toggle_confirm":
@@ -1622,46 +1745,14 @@ class TradingManagementBot:
         if action == "exec_view":
             return self._stock_executor_detail(session)
         if action in {"exec_pause", "exec_close"}:
-            label = "暂停并保留仓位" if action == "exec_pause" else "关闭并退出仓位"
-            return (
-                f"确认{label}？\nExecutor：{session['payload']['executor_id']}",
-                [[("确认执行", f"x:{sid}:{action}2"), ("取消", f"x:{sid}:exec_view")]],
-            )
-        if action in {"exec_pause2", "exec_close2"}:
-            if not self.settings.stocks_paper_trading_enabled:
-                return "🔒 Telegram Paper下单开关已关闭，未执行Executor变更。", self._back("s:positions")
-            health = self.stocks.health()
-            if str(health.get("runtime_mode", "")).upper() != "PAPER":
-                return "⛔ Stock Runtime并非PAPER模式，拒绝Executor变更。", self._back("s:positions")
-            executor_id = session["payload"]["executor_id"]
-            key = f"executor:{executor_id}:{action}"
-            claimed, existing = self.store.claim_action(key)
-            if claimed:
-                result = self.stocks.pause(executor_id) if action == "exec_pause2" else self.stocks.close(executor_id)
-                self.store.finish_action(key, "COMPLETE", result)
-            else:
-                result = existing or {}
-            return f"✅ Executor 操作完成\n{_safe_text(result)}", self._back("s:positions")
+            intent = self.stock_desk.prepare(self.stocks, session["user_id"], action.removeprefix("exec_"),
+                                             {"target":session["payload"]["executor_id"]})
+            return stock_chat.intent_page(intent)
         if action == "exec_reduce":
             self.store.update_session(sid, step="input_reduce")
             return "请输入需要减仓的股数：", [[("取消", f"x:{sid}:exec_view")]]
-        if action == "exec_reduce_confirm":
-            if not self.settings.stocks_paper_trading_enabled:
-                return "🔒 Telegram Paper下单开关已关闭，未执行减仓。", self._back("s:positions")
-            health = self.stocks.health()
-            if str(health.get("runtime_mode", "")).upper() != "PAPER":
-                return "⛔ Stock Runtime并非PAPER模式，拒绝减仓。", self._back("s:positions")
-            executor_id = session["payload"]["executor_id"]
-            amount = session["payload"]["reduce_amount"]
-            request_id = hashlib.sha256(f"{sid}|{executor_id}|{amount}".encode()).hexdigest()[:24]
-            key = f"executor:{executor_id}:reduce:{request_id}"
-            claimed, existing = self.store.claim_action(key)
-            if claimed:
-                result = self.stocks.reduce(executor_id, amount, request_id)
-                self.store.finish_action(key, "COMPLETE", result)
-            else:
-                result = existing or {}
-            return f"✅ 减仓请求已处理\n{_safe_text(result)}", self._back("s:positions")
+        if action in {"exec_pause2","exec_close2","exec_reduce_confirm"}:
+            return "旧确认已失效，请重新预检。", self._back("s:positions")
         raise ValueError("未知确认动作")
 
     def _risk_review_material(self, key: str, snapshot=None) -> dict:
@@ -1751,6 +1842,7 @@ class TradingManagementBot:
         return f"维护请求结果\n机器人：{definition['bot_name']}\n结果：{_safe_text(result)}", self._back(f"m:maint:{key}")
 
     def _handle_callback(self, update_id: int, callback: dict) -> None:
+        received_at = time.time()
         user_id = int(callback.get("from", {}).get("id", 0))
         message = callback.get("message", {})
         chat = message.get("chat", {})
@@ -1769,9 +1861,33 @@ class TradingManagementBot:
                 "s:paper_positions", "s:paper_trades", "s:scheduled",
             }:
                 self.store.clear_sessions(user_id, chat_id)
-            if self.settings.stocks_paper_paused and data.startswith(("s:", "w:", "q:")):
+            if data.startswith(("s:", "w:", "q:", "d:")) and self._stock_paper_pause_applies():
                 self.store.clear_sessions(user_id, chat_id)
                 text, rows = self._stock_menu()
+            elif data.startswith(("d:rule:", "d:rf:", "d:ruleop:")):
+                text, rows = stock_chat.rule_editor(self,data,user_id,chat_id,message_id)
+            elif data == "d:intents":
+                text, rows = stock_chat.browse(self, "intents")
+            elif data == "d:quote":
+                session = self.store.create_session(user_id, chat_id, "stock_quote", message_id)
+                self.store.update_session(session["session_id"], step="input")
+                text, rows = "请输入股票代码，例如 AAPL。", self._back("m:stock")
+            elif data.startswith("d:b:"):
+                _, _, name, page = data.split(":")
+                text, rows = stock_chat.browse(self, name, int(page))
+            elif data.startswith("d:view:"):
+                text, rows = stock_chat.intent_page(self.stock_desk.reconcile(self.stocks, user_id, data[7:]))
+            elif data.startswith("d:confirm:"):
+                text, rows = self._confirm_stock_intent(user_id, data[10:])
+            elif data.startswith("d:discard:"):
+                text, rows = stock_chat.intent_page(self.stock_desk.discard(user_id, data[10:]))
+            elif data.startswith("d:adopt:"):
+                symbol = data.split(":",2)[2]
+                session = self.store.create_session(user_id, chat_id, "stock_adoption", message_id)
+                self.store.update_session(session["session_id"], step="input", payload={"symbol":symbol})
+                text = (f"纳管 {symbol} · 输入股数,每股成本(USDC),止损%,持仓天数。"
+                        "\n可继续填写 ,止盈%，再选填 ,追踪启动%,追踪回撤%。")
+                rows = self._back("m:stock")
             elif data in {"m:home", "m:overview", "m:profit"}:
                 text, rows = self._command_route(data)
             elif data == "m:simple_audit":
@@ -1805,7 +1921,7 @@ class TradingManagementBot:
             elif data == "m:models":
                 text, rows = self._models()
             elif data.startswith("p:"):
-                text, rows = self._handle_parameters(data, chat_id)
+                text, rows = self._handle_parameters(data, chat_id, requested_at=received_at)
             elif data == "m:approvals":
                 text, rows = self._approvals_menu()
             elif data == "m:stock":
@@ -1870,8 +1986,9 @@ class TradingManagementBot:
                 text, rows = self._stock_whitelist()
             elif data == "s:limits":
                 text, rows = self._stock_limits(), [[("修改", "s:limits_input"), ("⬅️ 返回", "m:stock")]]
-            elif data == "s:positions":
-                text, rows = self._stock_executors_menu(user_id, chat_id, message_id)
+            elif data == "s:positions" or data.startswith("s:positions:"):
+                page = int(data.rsplit(":",1)[1]) if data.startswith("s:positions:") else 0
+                text, rows = self._stock_executors_menu(user_id, chat_id, message_id, page)
             elif data == "s:scheduled" or data.startswith("s:scheduled:"):
                 page = int(data.rsplit(":", 1)[1]) if data.startswith("s:scheduled:") else 0
                 text, rows = self._stock_scheduled_menu(page)
@@ -1913,6 +2030,10 @@ class TradingManagementBot:
                 session = self.store.get_session(sid)
                 if not session:
                     text, rows = "向导已过期，请重新开始。", self._back("m:stock")
+                elif (session["user_id"], session["chat_id"], session["message_id"]) != (user_id, chat_id, message_id):
+                    text, rows = "请从原始私聊消息继续操作。", self._back("m:stock")
+                elif action == "confirm":
+                    text, rows = "旧确认已失效，请按交易意向编号核对。", [[("查看意向","d:intents")]]
                 elif action == "cancel":
                     self.store.delete_session(sid)
                     text, rows = "已取消，未执行任何变更。", self._back("m:stock")
@@ -1950,7 +2071,7 @@ class TradingManagementBot:
                 else:
                     raise ValueError("未知待开市订单操作")
             elif data.startswith("a:"):
-                text, rows = self._handle_model_approval(data, callback, update_id)
+                text, rows = self._handle_model_approval(data, callback, update_id, requested_at=received_at)
             elif data.startswith("x:"):
                 text, rows = self._handle_session_action(data, callback, update_id)
             else:
@@ -1964,6 +2085,11 @@ class TradingManagementBot:
             self.telegram.answer_callback(callback_id, _safe_text(exc, 180), True)
             self.store.audit("CALLBACK_FAILED", user_id=user_id, chat_id=chat_id, update_id=update_id,
                              callback_id=callback_id, details={"action": data, "error": _safe_text(exc)})
+            return
+        if data.startswith("p:roll:") or (data.startswith("a:") and data.endswith(":rolling")):
+            # The private inline response has been acknowledged. A cache hit can
+            # be sent before the next Telegram poll or periodic maintenance.
+            self._notify_rolling()
 
     def _handle_message(self, update_id: int, message: dict) -> None:
         user_id = int(message.get("from", {}).get("id", 0))
@@ -1986,7 +2112,12 @@ class TradingManagementBot:
                     rendered, rows = "请使用菜单按钮开始操作。", HOME_ROWS
                 else:
                     rendered, rows = self._handle_text_session(message, session)
-            self.telegram.send(chat_id, rendered, rows)
+            if not route and session and session["flow"] in {"stock_order","stock_position","executor_action","stock_adoption","stock_quote"}:
+                msg = self._edit_or_send(chat_id, session.get("message_id"), rendered, rows)
+                if msg.get("message_id") and self.store.get_session(session["session_id"]):
+                    self.store.update_session(session["session_id"], message_id=msg["message_id"])
+            else:
+                self.telegram.send(chat_id, rendered, rows)
             self.store.audit("MESSAGE_COMPLETE", user_id=user_id, chat_id=chat_id, update_id=update_id,
                              details={"command": text[:50]})
         except Exception as exc:
@@ -2022,6 +2153,8 @@ class TradingManagementBot:
         self.telegram.set_commands_menu(self.settings.admin_user_id)
 
     def run(self) -> None:
+        if self.miniapp:
+            self.miniapp.start()
         if self.store.metadata("telegram_initialized") != "true":
             self.telegram.delete_webhook(drop_pending_updates=True)
             self.store.set_metadata("telegram_initialized", "true")
@@ -2039,6 +2172,7 @@ class TradingManagementBot:
                     self.store.set_metadata("telegram_offset", offset)
                 self._notify_new_model_candidates()
                 self._notify_stock_schedules()
+                self._notify_rolling()
                 self._health()
             except TelegramError as exc:
                 logger.warning("Telegram polling transient failure: %s", exc)
@@ -2057,6 +2191,8 @@ def main() -> int:
     try:
         bot.run()
     finally:
+        if bot.miniapp:
+            bot.miniapp.close()
         bot.store.close()
     return 0
 

@@ -177,6 +177,7 @@ class Book:
     orders: list = field(default_factory=list)
     moves: int = 0
     submitted: int = 0
+    taker_slippage: float = .0002
 
     def equity(self, price):
         return self.quote + self.base * price
@@ -187,7 +188,7 @@ def quantize(x, step, up=False):
         rounding=ROUND_UP if up else ROUND_DOWN) * Decimal(str(step)))
 
 
-def build_orders(book, price, ts, filters):
+def build_orders(book, price, ts, filters, *, retained_base=0., allow_buys=True):
     """Use actual runtime quantized level builders, TP/cost floor, excess cap."""
     p = PARAMS[book.pair]
     f = filters[book.pair]
@@ -204,9 +205,12 @@ def build_orders(book, price, ts, filters):
     px = lambda x: Decimal(str(quantize(float(x), f["tick_size"])))
     floor_profit = p["tp"] if book.excess_since is None or ts - book.excess_since < 86400 else 0.
     cost_floor = book.cost / book.base * (1 + floor_profit) if book.base > 0 else 0.
-    buys = clip_quantized_buy_levels(lower, Decimal(str(budget)), Decimal("10"), px, amt,
-                                    amount_step=Decimal(str(f["step_size"])), minimum_amount=Decimal(str(f["step_size"])))
-    sells = clip_quantized_sell_levels(upper, Decimal(str(max(0., min(book.base, book.initial_base)))), Decimal("10"),
+    buys = []
+    if allow_buys:
+        buys = clip_quantized_buy_levels(lower, Decimal(str(budget)), Decimal("10"), px, amt,
+                                        amount_step=Decimal(str(f["step_size"])), minimum_amount=Decimal(str(f["step_size"])))
+    free_base = max(0., min(book.base - retained_base, book.initial_base))
+    sells = clip_quantized_sell_levels(upper, Decimal(str(free_base)), Decimal("10"),
                                       lambda x: Decimal(str(quantize(max(float(x), price * (1 + p["tp"]), cost_floor), f["tick_size"], True))), amt)
     book.generation += 1
     book.orders = []
@@ -225,7 +229,7 @@ def build_orders(book, price, ts, filters):
 def execute(book, side, qty, price, ts, reason, trades, *, taker=False, signal_ts=None, signal_price=None, order_id=""):
     if qty <= 0:
         return
-    fill = price * (1 + (.0002 if side == "BUY" else -.0002)) if taker else price
+    fill = price * (1 + (book.taker_slippage if side == "BUY" else -book.taker_slippage)) if taker else price
     fee = fill * qty * .001 if taker else 0.
     if side == "BUY":
         assert fill * qty + fee <= book.quote + 1e-8, "overspend"
@@ -249,14 +253,14 @@ def can_reenter(book, price, filters):
     target = max(0., 100. - book.base * price)
     if target < filters[book.pair]["minimum_notional"]:
         return True
-    return book.quote >= target * 1.0012
+    return book.quote >= target * (1 + (.001 + book.taker_slippage))
 
 
 def reenter(book, price, ts, filters, trades):
     if not can_reenter(book, price, filters):
         return False
     target = max(0., 100. - book.base * price)
-    qty = quantize(target / (price * 1.0002 * 1.001), filters[book.pair]["step_size"])
+    qty = quantize(target / (price * (1 + book.taker_slippage) * 1.001), filters[book.pair]["step_size"])
     if qty * price >= filters[book.pair]["minimum_notional"]:
         execute(book, "BUY", qty, price, ts, "REENTRY", trades, taker=True, signal_ts=ts-300)
     book.initial_base = book.base
@@ -267,25 +271,74 @@ def reenter(book, price, ts, filters, trades):
     return True
 
 
-def replay_grid(candles, signals, filters, arm, start, end):
+def taker_slippage_rate(slippage_bps):
+    if not 0 <= slippage_bps < 10000:
+        raise ValueError("taker slippage must be between 0 (inclusive) and 10000 (exclusive) basis points")
+    return slippage_bps / 10000
+
+
+def btc_price_gate_on_bars(signals, pair, timestamps, price_action, *, field="price_protection"):
+    """Use the BTC-FDUSD close signal for both BTC books, with the same +5m trading delay as v22."""
+    if price_action not in ("none", "pause", "exit"):
+        raise ValueError(f"unknown price_action: {price_action}")
+    if price_action == "none" or pair not in ("BTC-FDUSD", "BTC-USDT"):
+        return np.zeros(len(timestamps), dtype=bool)
+    source = signals.loc[signals.pair.eq("BTC-FDUSD")].sort_values("signal_ts")
+    if source.empty or field not in source or source.signal_ts.duplicated().any():
+        raise ValueError(f"{field} requires unique hourly BTC-FDUSD signals")
+    available = source.signal_ts.to_numpy(dtype=np.int64) + 300
+    idx = np.searchsorted(available, timestamps, side="right") - 1
+    if (idx < 0).any() or ((timestamps - available[idx]) >= 3600).any():
+        raise ValueError("missing causal BTC price protection signal")
+    flags = source[field].iloc[np.unique(idx)]
+    if not flags.isin([True, False]).all():
+        raise ValueError(f"BTC {field} must contain explicit boolean flags")
+    return source[field].to_numpy()[idx].astype(bool)
+
+
+def replay_grid(candles, signals, filters, arm, start, end, *, trend_signals=None, retain_fraction=0.,
+                price_action="none", slippage_bps=2., price_exit_field=None):
+    slippage = taker_slippage_rate(slippage_bps)
+    if not 0 <= retain_fraction <= 1 or (retain_fraction > 0 and trend_signals is None):
+        raise ValueError("trend retention needs a valid inventory fraction and a signal per pair")
+    if price_exit_field is not None and price_action != "exit":
+        raise ValueError("Separate BTC exit confirmation requires price_action='exit'")
+    decisions = {}
+    retained = {p: 0. for p in v22.PAIRS}
+    if retain_fraction:
+        for p in v22.PAIRS:
+            h = trend_signals[p]
+            if h.decision_ts.duplicated().any() or (h.enter & h.exit).any():
+                raise ValueError(f"{p}: conflicting trend decisions")
+            decisions[p] = {int(row.decision_ts): "ENTER" if row.enter else "EXIT"
+                            for row in h[h.enter | h.exit].itertuples(index=False)}
     arrays = {p: x[(x.timestamp >= start) & (x.timestamp < end)][["timestamp", "open", "high", "low", "close"]].to_numpy()
               for p, x in candles.items()}
     if any(len(x) != (end-start)//300 for x in arrays.values()):
         raise ValueError("execution candle window incomplete")
-    gates, gate_times = {}, {}
+    gates, gate_times, price_gates, price_exits = {}, {}, {}, {}
+    arm_signals = signals.loc[signals.arm.eq(arm)]
     for p in v22.PAIRS:
-        h = signals[(signals.pair == p) & (signals.arm == arm)].sort_values("signal_ts")
+        h = arm_signals.loc[arm_signals.pair.eq(p)].sort_values("signal_ts")
         available = h.signal_ts.to_numpy(np.int64) + 300
         idx = np.searchsorted(available, arrays[p][:, 0].astype(np.int64), side="right") - 1
         if (idx < 0).any() or ((arrays[p][:, 0] - available[idx]) >= 3600).any():
             raise ValueError("missing usable hourly gate; no silent fallback")
         gates[p] = h.risk_off.to_numpy(bool)[idx]
         gate_times[p] = h.signal_ts.to_numpy(np.int64)[idx]
+        price_gates[p] = btc_price_gate_on_bars(h, p, arrays[p][:, 0], price_action)
+        if price_exit_field is not None:
+            price_exits[p] = btc_price_gate_on_bars(h, p, arrays[p][:,0], price_action, field=price_exit_field)
+            if np.any(price_exits[p] & ~price_gates[p]):
+                raise ValueError("BTC exit confirmation outlasts its protection state")
+        else:
+            price_exits[p] = price_gates[p] if price_action == "exit" else np.zeros(len(idx), dtype=bool)
+    buy_blocks = {p: gates[p] | price_gates[p] for p in v22.PAIRS}
     books = {}
     for p in v22.PAIRS:
         price = arrays[p][0, 1]
         base = quantize(100/price, filters[p]["step_size"])
-        books[p] = Book(p, 200-base*price, base, base*price, base, price)
+        books[p] = Book(p, 200-base*price, base, base*price, base, price, taker_slippage=slippage)
     trades, events, equity = [], [], []
     portfolio_peak = portfolio_baseline = 420.
     portfolio_until, portfolio_halted, portfolio_ready = 0, False, False
@@ -295,15 +348,21 @@ def replay_grid(candles, signals, filters, arm, start, end):
         closes = {p: float(arrays[p][i, 4]) for p in v22.PAIRS}
         # Gate events generated on the completed hour apply no earlier than +5m.
         for p, b in books.items():
-            if gates[p][i] and b.active and b.pending is None:
+            price_exit = price_exits[p][i]
+            if b.active and b.pending is None and (gates[p][i] or price_exit):
                 signal_time = int(gate_times[p][i])
                 price_index = (signal_time-start)//300-1
                 signal_price = float(arrays[p][price_index,4]) if price_index >= 0 else opens[p]
-                b.pending = ("V22_RISK_OFF", signal_time, signal_price, 0)
+                reason = "V22_RISK_OFF" if gates[p][i] else "BTC_PRICE_PROTECTION"
+                b.pending = (reason, signal_time, signal_price, 0)
                 b.reenter_pending = False
             if b.pending is not None:
                 reason, st, sp, cooldown = b.pending
                 b.orders.clear()  # Pair-only cancellation, before any new candle fills.
+                if retained[p] > 0:
+                    events.append(dict(pair=p, ts=ts, kind="TREND_RISK_EXIT", reason=reason,
+                                       trend_base=retained[p], owned_base=b.base, price=opens[p]))
+                    retained[p] = 0.
                 qty = quantize(b.base, filters[p]["step_size"])
                 if qty*opens[p] >= filters[p]["minimum_notional"]:
                     execute(b, "SELL", qty, opens[p], ts, reason, trades, taker=True, signal_ts=st, signal_price=sp)
@@ -314,7 +373,7 @@ def replay_grid(candles, signals, filters, arm, start, end):
                 events.append(dict(pair=p, ts=ts, kind="EXIT_COMPLETE", reason=reason,
                                    signal_ts=st, dust_value=b.base*opens[p], cooldown_until=b.until))
         if portfolio_ready:
-            ready = all(not gates[p][i] and not b.pending and ts >= b.until and can_reenter(b, opens[p], filters)
+            ready = all(not buy_blocks[p][i] and not b.pending and ts >= b.until and can_reenter(b, opens[p], filters)
                         for p, b in books.items())
             if ready:
                 for p, b in books.items():
@@ -325,7 +384,7 @@ def replay_grid(candles, signals, filters, arm, start, end):
         if not portfolio_halted:
             for p, b in books.items():
                 if b.reenter_pending:
-                    if not gates[p][i] and ts >= b.until and reenter(b, opens[p], ts, filters, trades):
+                    if not buy_blocks[p][i] and ts >= b.until and reenter(b, opens[p], ts, filters, trades):
                         events.append(dict(pair=p, ts=ts, kind="REENTRY", reason="PAIR_RECOVERED"))
                     else:
                         b.reenter_pending = False
@@ -333,6 +392,41 @@ def replay_grid(candles, signals, filters, arm, start, end):
         for p, b in books.items():
             high, low = arrays[p][i, 2:4]
             refreshed = False
+            if price_gates[p][i] and (i == 0 or not price_gates[p][i-1]):
+                b.orders = [o for o in b.orders if o[0] != "BUY"]
+            elif i and price_gates[p][i-1] and not price_gates[p][i]:
+                b.last_refresh = -10**12
+            if retain_fraction:
+                action = decisions[p].get(ts)
+                price = opens[p]
+                if action == "ENTER" and retained[p] == 0:
+                    qty = quantize(b.base * retain_fraction, filters[p]["step_size"])
+                    skip_reason = None
+                    if portfolio_halted or not b.active or buy_blocks[p][i]:
+                        skip_reason = "RISK_BLOCKED"
+                    elif qty <= 0 or qty * price < max(10., filters[p]["minimum_notional"]):
+                        skip_reason = "INSUFFICIENT_OWNED_BASE"
+                    if skip_reason:
+                        events.append(dict(pair=p, ts=ts, kind="TREND_SKIPPED", reason=skip_reason,
+                                           owned_base=b.base, trend_base=0., price=price))
+                    else:
+                        retained[p] = qty
+                        b.orders.clear()
+                        b.last_refresh = -10**12
+                        events.append(dict(pair=p, ts=ts, kind="TREND_ENTER", reason="CONFIRMED_BREAKOUT",
+                                           owned_base=b.base, trend_base=qty, price=price))
+                elif action == "EXIT" and retained[p] > 0:
+                    qty = quantize(min(b.base, retained[p]), filters[p]["step_size"])
+                    owned_before = b.base
+                    b.orders.clear()
+                    b.last_refresh = -10**12
+                    sold = qty * price >= max(10., filters[p]["minimum_notional"])
+                    if sold:
+                        execute(b, "SELL", qty, price, ts, "TREND_EXIT", trades, taker=True, signal_ts=ts)
+                    events.append(dict(pair=p, ts=ts, kind="TREND_EXIT",
+                                       reason="CHANNEL_BREAK" if sold else "DUST_RELEASED",
+                                       trend_base=retained[p], owned_base=owned_before, price=price))
+                    retained[p] = 0.
             if b.active:
                 remaining = []
                 # Intrabar ordering is unavailable: deterministic OHLC path,
@@ -366,18 +460,19 @@ def replay_grid(candles, signals, filters, arm, start, end):
                     b.pending = (reason, ts+300, closes[p], 6*3600)
                     b.orders.clear()
             if not b.active:
-                healthy = not gates[p][i] and ts+300 >= max(b.until, portfolio_until) and not b.orders
+                healthy = not buy_blocks[p][i] and ts+300 >= max(b.until, portfolio_until) and not b.orders
                 b.healthy = b.healthy+1 if healthy else 0
                 if b.healthy >= 3 and not portfolio_halted:
                     b.reenter_pending = True
             # Build at CLOSE; these prices cannot fill on the candle just used.
-            if b.active and not b.pending and b.excess_since != -1:
+            if b.active and not b.pending and b.excess_since != -1 and not (retain_fraction == 1 and retained[p] > 0):
                 half = PARAMS[p]["range"]/2
                 moved = ((closes[p] > b.center*(1+half)*1.015 or closes[p] < b.center*(1-half)*.985)
                          and ts+300-b.last_move >= 1800)
                 if refreshed or moved or ts+300-b.last_refresh >= 7200:
                     b.orders.clear()
-                    build_orders(b, closes[p], ts+300, filters)
+                    build_orders(b, closes[p], ts+300, filters, retained_base=retained[p],
+                                 allow_buys=not price_gates[p][i])
         total = 20 + sum(b.equity(closes[p]) for p, b in books.items())
         portfolio_peak = max(portfolio_peak, total)
         if not portfolio_halted and (total <= portfolio_baseline-24 or total <= portfolio_peak*.94):
@@ -390,21 +485,34 @@ def replay_grid(candles, signals, filters, arm, start, end):
         if portfolio_halted and ts+300 >= portfolio_until and all(b.healthy >= 3 for b in books.values()):
             portfolio_ready = True
         for p, b in books.items():
+            if not 0 <= retained[p] <= b.base + 1e-12:
+                raise AssertionError(f"{p}: trend retention exceeds owned inventory")
             equity.append(dict(arm=arm, pair=p, ts=ts+300, price=closes[p], equity=b.equity(closes[p]),
                                quote=b.quote, base=b.base, cost=b.cost, cycle_peak=b.peak, cycle_baseline=b.baseline,
                                risk_off=bool(gates[p][i]), active=b.active, orders=len(b.orders),
                                phase="EXITING" if b.pending else "ACTIVE" if b.active else
                                "COOLDOWN" if ts+300 < max(b.until, portfolio_until) else "REENTRY"))
+            if trend_signals is not None:
+                equity[-1].update(trend_active=retained[p] > 0, trend_base=retained[p])
+            if price_action != "none":
+                equity[-1]["price_protection"] = bool(price_gates[p][i])
         # Partial-inventory actions execute at next OPEN, never using that next
         # candle's high/low/close. Full-risk exits supersede these intents.
         if i+1 < len(arrays[v22.PAIRS[0]]):
             for p, b in books.items():
-                if b.excess_since == -1 and b.pending is None and not gates[p][i+1]:
+                price_exit = price_exits[p][i+1]
+                if b.excess_since == -1 and b.pending is None and not gates[p][i+1] and not price_exit:
                     qty = quantize(max(0., b.base-b.initial_base), filters[p]["step_size"])
                     next_price = float(arrays[p][i+1, 1])
                     if qty*next_price >= filters[p]["minimum_notional"]:
                         execute(b, "SELL", qty, next_price, ts+300, "POSITION_48H", trades, taker=True,
                                 signal_ts=ts+300, signal_price=closes[p])
+                        if retained[p] > b.base:
+                            remaining = max(0., b.base)
+                            events.append(dict(pair=p, ts=ts+300, kind="TREND_EXPIRY_REDUCTION",
+                                               reason="POSITION_48H", trend_base=retained[p],
+                                               remaining_trend_base=remaining, price=next_price))
+                            retained[p] = remaining
                     b.excess_since = None
                     b.last_refresh = -10**12
     return pd.DataFrame(equity), pd.DataFrame(trades), pd.DataFrame(events), books

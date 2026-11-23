@@ -517,7 +517,6 @@ class PostgresPaperBroker:
         # fabricating an equity peak before the next reconciliation loop.
         if changed:
             await self.reconcile_managed_fills()
-        await self.snapshot_equity_if_due()
         account = await self.account()
         self.ledger.set_quote_balances(
             Decimal(account["cash_balance"]), Decimal(account["available_cash"])
@@ -649,12 +648,6 @@ class PostgresPaperBroker:
         cash = Decimal(run["cash_balance"])
         equity = cash + positions_value
         peak = max(Decimal(run["peak_equity"]), equity)
-        if peak != Decimal(run["peak_equity"]):
-            async with self.ledger._pool.acquire() as connection:
-                await connection.execute(
-                    f"UPDATE {self.schema}.paper_runs SET peak_equity=$2 WHERE run_id=$1",
-                    self._run_id, peak,
-                )
         drawdown = (peak - equity) / peak if peak > 0 else Decimal("0")
         return {
             "account_scope": "paper",
@@ -674,13 +667,22 @@ class PostgresPaperBroker:
             "last_quote_at": state["last_quote_at"],
         }
 
-    async def snapshot_equity_if_due(self, force: bool = False) -> None:
+    async def snapshot_equity_if_due(self) -> None:
         now = time.time()
-        if not force and now - self._last_snapshot < self.equity_snapshot_seconds:
+        if now - self._last_snapshot < self.equity_snapshot_seconds:
             return
         account = await self.account()
+        if account["recovery_required"] or any(
+            self.latest_quote(position["symbol"]) is None for position in account["positions"]
+        ):
+            return
         instant = datetime.fromtimestamp(now, tz=timezone.utc).replace(microsecond=0)
-        async with self.ledger._pool.acquire() as connection:
+        async with self.ledger._pool.acquire() as connection, connection.transaction():
+            await connection.execute(
+                f"UPDATE {self.schema}.paper_runs SET peak_equity=GREATEST(peak_equity,$2) "
+                "WHERE run_id=$1 AND peak_equity<$2",
+                self._run_id, Decimal(account["peak_equity"]),
+            )
             await connection.execute(
                 f"""
                 INSERT INTO {self.schema}.paper_equity_snapshots
@@ -744,7 +746,6 @@ class PostgresPaperBroker:
         return [_jsonable(row) for row in rows]
 
     async def performance(self, window_seconds: Optional[int] = None) -> Dict[str, Any]:
-        await self.snapshot_equity_if_due(force=True)
         account = await self.account()
         async with self.ledger._pool.acquire() as connection:
             first = None
@@ -760,13 +761,18 @@ class PostgresPaperBroker:
                 f"COALESCE(SUM(quote_amount),0) volume FROM {self.schema}.paper_trades WHERE run_id=$1",
                 self._run_id,
             )
-        baseline = Decimal(first["equity"]) if first else Decimal(account["initial_usdc"])
+        baseline = Decimal(first["equity"]) if first else (
+            Decimal(account["initial_usdc"]) if not window_seconds else None
+        )
         current = Decimal(account["equity"])
+        reliable = not account["recovery_required"] and all(
+            self.latest_quote(position["symbol"]) for position in account["positions"]
+        )
         return {
             **account,
             "window_seconds": window_seconds,
-            "window_start_equity": str(baseline),
-            "window_pnl": str(current - baseline),
+            "window_start_equity": str(baseline) if baseline is not None else None,
+            "window_pnl": str(current - baseline) if baseline is not None and reliable else None,
             "fees": str(totals["fees"]),
             "fill_count": int(totals["fills"]),
             "volume": str(totals["volume"]),
@@ -785,7 +791,6 @@ class PostgresPaperBroker:
         trade and position requests.  This method pins every value to the
         active run and reconciles symbol PnL back to account equity.
         """
-        await self.snapshot_equity_if_due(force=True)
         account = await self.account()
         now = datetime.now(timezone.utc)
         async with self.ledger._pool.acquire() as connection:
@@ -836,9 +841,9 @@ class PostgresPaperBroker:
             baseline_equity = Decimal(baseline_row["equity"]) if baseline_row else initial_equity
             baseline_at = baseline_row["snapshot_at"] if baseline_row else created_at
             windows[name] = {
-                "pnl": str(current_equity - baseline_equity),
-                "baseline_equity": str(baseline_equity),
-                "baseline_at": baseline_at.isoformat(),
+                "pnl": str(current_equity - baseline_equity) if complete else None,
+                "baseline_equity": str(baseline_equity) if complete else None,
+                "baseline_at": baseline_at.isoformat() if complete else None,
                 "window_complete": complete,
             }
         windows["all"] = {

@@ -63,6 +63,7 @@ from scripts.grid_live_common import (
     clip_quantized_sell_levels,
     validate_active_selection,
 )
+from scripts.btc_v23_buy_guard import read_v23_buy_gate
 from scripts.grid_macro_gate import load_runtime_macro_gate
 from scripts.grid_xgboost_risk_gate import load_runtime_xgboost_gate
 from scripts.risk_recovery import (
@@ -856,7 +857,16 @@ class LivePortfolioGrid(StrategyV2Base):
             if not pair_healthy and not self.config.technical_buy_fail_closed:
                 enabled = True
             pair_reason = str(pair_signal.get("reason", reason))
+            v23 = read_v23_buy_gate(self.config.technical_buy_gate_file, "grid", pair)
+            if v23["enabled"]:
+                pair_signal["btc_v23"] = v23
+                pair_signal["v22_buy_enabled"] = enabled
+                if enabled and not v23["buy_enabled"]:
+                    pair_reason = v23["reason"]
+                enabled = enabled and v23["buy_enabled"]
             previous_enabled = self.technical_buy_enabled_by_pair[pair]
+            previous_signal = self.technical_signal_by_pair.get(pair, {})
+            previous_healthy = self.technical_gate_healthy_by_pair.get(pair)
             self.technical_gate_healthy_by_pair[pair] = pair_healthy
             self.technical_buy_enabled_by_pair[pair] = enabled
             self.technical_reason_by_pair[pair] = pair_reason
@@ -867,21 +877,28 @@ class LivePortfolioGrid(StrategyV2Base):
                 and gate.get("execution_policy_version") == "v22-risk-off-forced-exit-v2"
                 and pair_signal.get("force_exit")
             )
+            v23_exit = bool(pair_healthy and gate.get("execution_authorized") is True and v23.get("force_exit"))
             if (
-                forced_exit
+                (forced_exit or v23_exit)
                 and self.pair_recovery[pair].get("phase") == ACTIVE
             ):
+                mechanism = "v22_weekly_buy_gate" if forced_exit else "btc_v23_owned_exit"
+                event = "v22_forced_exit_triggered" if forced_exit else "btc_v23_exit_triggered"
+                trigger = pair_signal if forced_exit else v23
                 self.ledgers[pair].halted = True
                 self.pending_flatten.add(pair)
                 self.pair_recovery[pair] = trigger_state(
-                    mechanism="v22_weekly_buy_gate", scope="technical",
+                    mechanism=mechanism, scope="technical",
                     now=self.current_timestamp,
-                    trigger_value=pair_signal.get("probability"),
-                    signal_price="", reason=pair_reason,
+                    trigger_value=trigger.get("probability", trigger.get("signal_ts")),
+                    signal_price="", reason=str(trigger.get("reason", pair_reason)),
                 )
-                self._commit_risk_events([("v22_forced_exit_triggered", {"pair": pair,
-                    "event_id": pair_signal.get("event_id"), "reason": pair_reason})])
-                self.cancel_owned_orders()
+                self._commit_risk_events([(event, {"pair": pair, "event_id": trigger.get("event_id"),
+                                                   "reason": self.pair_recovery[pair]["reason"]})])
+                if forced_exit:
+                    self.cancel_owned_orders()
+                else:
+                    self.cancel_owned_orders(pairs={pair})
             elif not enabled:
                 unknown_side_state = self.cancel_owned_buy_orders(pair)
                 if unknown_side_state:
@@ -892,9 +909,29 @@ class LivePortfolioGrid(StrategyV2Base):
                     )
             elif not previous_enabled:
                 self.next_refresh = 0.0
+                released_models = []
+                if (
+                    pair_healthy and previous_healthy
+                    and previous_signal.get("v22_buy_enabled", previous_signal.get("buy_enabled")) is False
+                    and pair_signal.get("v22_buy_enabled", pair_signal.get("buy_enabled")) is True
+                ):
+                    released_models.append("v22")
+                previous_v23 = previous_signal.get("btc_v23", {})
+                v23_data_restored = False
+                if (
+                    previous_v23.get("enabled") is True
+                    and previous_v23.get("buy_enabled") is False
+                    and v23.get("healthy") is True
+                    and v23.get("buy_enabled") is True
+                ):
+                    if previous_v23.get("healthy") is True:
+                        released_models.append("btc_v23")
+                    else:
+                        v23_data_restored = True
                 self._record_runtime_event(
                     "xgboost_buy_gate_recovered_immediate_refresh",
-                    pair=pair, reason=pair_reason,
+                    pair=pair, reason=pair_reason, released_models=released_models,
+                    v23_data_restored=v23_data_restored,
                 )
         self.technical_buy_enabled = all(self.technical_buy_enabled_by_pair.values())
         self.technical_gate_healthy = all(self.technical_gate_healthy_by_pair.values())
@@ -3220,6 +3257,7 @@ class LivePortfolioGrid(StrategyV2Base):
             # The producer Guard already emits the v22/integrity trigger.  The
             # strategy owns execution lifecycle notifications from EXITING on.
             "v22_forced_exit_triggered": ("v22_weekly_buy_gate", "EXITING", "warning"),
+            "btc_v23_exit_triggered": ("btc_v23_owned_exit", ["TRIGGERED", "EXITING"], "warning"),
             "xgboost_buy_gate_recovered_immediate_refresh": ("v22_weekly_buy_gate", "RECOVERED", "info"),
             "fomc_gate_transition": ("fomc_gate", "TRIGGERED" if details.get("paused") else "RECOVERED", "warning" if details.get("paused") else "info"),
             "integrity_failure_latched": ("infrastructure_integrity_breaker", "EXITING", "critical"),
@@ -3242,7 +3280,7 @@ class LivePortfolioGrid(StrategyV2Base):
         reason = str(details.get("reason") or recovery.get("reason") or runtime_event)
         signal = self.technical_signal_by_pair.get(pair, {}) if pair in self.technical_signal_by_pair else {}
         correlation = str(
-            signal.get("event_id") or recovery.get("triggered_at")
+            details.get("event_id") or signal.get("event_id") or recovery.get("triggered_at")
             or (
                 f"{details.get('episode_id')}:{runtime_event}"
                 if details.get("episode_id") and runtime_event.startswith("grid_maker_")

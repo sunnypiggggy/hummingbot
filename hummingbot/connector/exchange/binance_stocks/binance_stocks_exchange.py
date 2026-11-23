@@ -1,5 +1,6 @@
 import asyncio
 import math
+import re
 from decimal import ROUND_UP, Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +21,9 @@ from hummingbot.core.data_type.trade_fee import (
 )
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
+from .binance_stocks_fills import cumulative_fill
+from .binance_stocks_order_context import SessionLimitDispatch, SessionPreDispatchBlocked, session_limit_context
+from . import binance_stocks_session_limit as session_limits
 
 from . import (
     binance_stocks_constants as CONSTANTS,
@@ -80,6 +84,9 @@ class BinanceStocksExchange(ExchangePyBase):
         self._position_reconciliation_ready = False
         self._last_position_snapshot: Optional[EquityAccountSnapshot] = None
         self._account_authorized = False
+        self._economic_authorized = False
+        self._new_risk_gate = None
+        self._session_limit_guard = None
         self._market_phase = "UNKNOWN"
         self._market_phase_source = "UNKNOWN"
         self._market_event_timestamp = 0.0
@@ -91,6 +98,9 @@ class BinanceStocksExchange(ExchangePyBase):
         self._trading_status: Dict[str, str] = {}
         self._tradability: Dict[str, str] = {}
         self._fractional_supported: Dict[str, bool] = {}
+        self._extended_supported: Dict[str, bool] = {}
+        self._extended_fractional_supported: Dict[str, bool] = {}
+        self._max_notional: Dict[str, Decimal] = {}
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     def _validate_static_configuration(self):
@@ -109,7 +119,7 @@ class BinanceStocksExchange(ExchangePyBase):
 
     @property
     def authenticator(self) -> BinanceStocksAuth:
-        return BinanceStocksAuth(self.api_key, self.secret_key, self._time_synchronizer)
+        return BinanceStocksAuth(self.api_key, self.secret_key, self._time_synchronizer, self._check_session_dispatch)
 
     @property
     def name(self) -> str:
@@ -216,15 +226,123 @@ class BinanceStocksExchange(ExchangePyBase):
     def set_account_authorized(self, authorized: bool):
         self._account_authorized = authorized
 
+    def set_economic_authorized(self, authorized: bool):
+        self._economic_authorized = authorized is True
+
+    def set_new_risk_gate(self, callback):
+        self._new_risk_gate = callback
+
+    def set_session_limit_guard(self, callback):
+        self._session_limit_guard = callback
+
+    def _session_now_ms(self):
+        # Hummingbot's last strategy tick may be unchanged across HTTP awaits.
+        return int(self._time_synchronizer.time() * 1000)
+
+    async def session_market(self, symbol: str, session: str) -> Dict[str, Any]:
+        return await session_limits.session_market(self, symbol, session)
+
+    def _require_managed_session(self, client_order_id):
+        if (not self._economic_authorized or not self._account_authorized or not self._disclaimer_confirmed
+                or not self.is_trading_required or self._session_limit_guard is None
+                or not isinstance(self._position_provider, ManagedLedgerEquityPositionProvider)):
+            raise PermissionError("Managed live session submission is not authorized")
+        prefix = self._position_provider.order_prefix
+        if (not isinstance(client_order_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,36}", client_order_id)
+                or not isinstance(prefix, str) or not prefix or not client_order_id.startswith(prefix)):
+            raise ValueError("Expected a stable managed stock clientOrderId")
+
+    async def place_session_limit(self, *, executor_id, client_order_id, symbol, side, quantity, price, session):
+        self._require_managed_session(client_order_id)
+        if not executor_id or side not in {"BUY", "SELL"} or session not in {"24H", "RTH"}:
+            raise ValueError("Invalid managed session order identity, side or session")
+        symbol = symbol.upper()
+        quantity = session_limits.number(quantity, "quantity")
+        price = session_limits.number(price, "price")
+        context = dict(executor_id=executor_id, client_order_id=client_order_id, symbol=symbol,
+                       side=side, quantity=quantity, price=price, session=session)
+        evidence = await self._session_limit_guard(**context)
+        if not isinstance(evidence, dict) or not evidence.get("trading_date"):
+            raise PermissionError("Missing reserved session intent evidence")
+        await self._update_balances()
+        market = await self.session_market(symbol, session)
+        if not market["eligible"]:
+            raise PermissionError(market["reason"])
+        if (evidence["trading_date"] != market["trading_date"]
+                or not 0 < int(evidence.get("confirmed_at_ms") or 0) <= market["quote_at_ms"]
+                or not 0 < int(evidence.get("quote_at_ms") or 0) <= market["quote_at_ms"]):
+            raise PermissionError("REST evidence does not match the reserved intent time and trading date")
+        session_limits.require_limit(market, side, quantity, price)
+        token = session_limit_context.set(SessionLimitDispatch(executor_id, client_order_id, market, side, quantity, price))
+        try:
+            return await self._place_order(
+                client_order_id, combine_to_hb_trading_pair(symbol, self._quote_asset), quantity,
+                TradeType[side], OrderType.LIMIT, price,
+            )
+        finally:
+            session_limit_context.reset(token)
+
+    async def cancel_session_limit(self, *, client_order_id, exchange_order_id, symbol, session="24H"):
+        self._require_managed_session(client_order_id)
+        if not exchange_order_id or not await self._position_provider.is_managed_order(client_order_id):
+            raise PermissionError("Cannot cancel an unregistered stock order")
+        detail = await self._request_order_detail(client_order_id=client_order_id)
+        if (str(detail.get("orderId")) != str(exchange_order_id) or detail.get("symbol") != symbol
+                or session not in {"24H", "RTH"} or detail.get("session", detail.get("tradingSession")) != session):
+            raise PermissionError("Managed 24H cancellation identity does not match order detail")
+        if str(detail.get("orderStatus", detail.get("status", ""))).upper() not in {
+            "NEW", "ACCEPTED", "PARTIALLY_FILLED",
+        }:
+            return False  # Reconcile final or unknown status by the original ID.
+        return await self._cancel_exchange_order(exchange_order_id)
+
+    def _check_session_dispatch(self, payload, *, signing=False):
+        origin = session_limit_context.get()
+        if (not origin or origin.client_order_id != payload.get("clientOrderId")
+                or origin.market["symbol"] != payload.get("symbol") or origin.signing_passed
+                or payload.get("tradingSession") != origin.market["session"] or payload.get("timeInForce") != "DAY"):
+            # No proof of non-delivery for an unrelated or already signed attempt.
+            raise RuntimeError("Managed 24H signing context is missing, conflicting, or already used")
+        market = origin.market
+        try:
+            if (payload.get("orderType") != "LIMIT" or payload.get("side") != origin.side
+                    or session_limits.number(payload.get("price"), "price") != origin.price
+                    or session_limits.number(payload.get("quantity"), "quantity") != origin.quantity):
+                raise PermissionError("Order parameters differ from the confirmed DAY limit")
+            self._require_managed_session(origin.client_order_id)
+            now_ms = self._session_now_ms()
+            session_limits.require_session(self, market, now_ms)
+            session_limits.require_quote(market, now_ms)
+            self._assert_order_can_be_placed(
+                market["symbol"], Decimal(payload["quantity"]), TradeType[payload["side"]], OrderType.LIMIT,
+                Decimal(payload["price"]), managed_executor_id=origin.executor_id, verify_sell_allocation=True,
+                session_market=market,
+            )
+        except (PermissionError, ValueError) as exc:
+            raise SessionPreDispatchBlocked(origin.client_order_id, str(exc)) from exc
+        if signing:
+            # Once authentication can return a signed request, any subsequent
+            # failure is ambiguous. It must never release this registration.
+            origin.signing_passed = True
+
     def process_quote_event(self, event: Dict[str, Any]):
         symbol = str(event.get("s", event.get("symbol", ""))).upper()
         if not symbol:
             return
         bid = self._decimal(event.get("bp", event.get("bidPrice")))
         ask = self._decimal(event.get("ap", event.get("askPrice")))
-        event_time = self._seconds(event.get("T", event.get("E")))
-        self._last_quote_timestamp[symbol] = event_time or self._clock_time()
-        if bid > 0 and ask > 0:
+        raw_time = event.get("T") or event.get("E") or event.get("eventTime") or event.get("timestamp")
+        # REST's time-less latest BBO can already be five seconds old when requested.
+        now = self._clock_time()
+        observed = self._seconds(event.get("requestStartedAt")) or now
+        event_time = self._seconds(raw_time) if raw_time else observed - 5
+        if not math.isfinite(event_time) or event_time > now + 1:
+            return
+        event_time = min(now, event_time)
+        if event_time < self._last_quote_timestamp.get(symbol, 0):
+            return
+        if bid.is_finite() and ask.is_finite() and 0 < bid <= ask:
+            self._last_quote_timestamp[symbol] = event_time
             self._last_quote[symbol] = (bid, ask)
             # Hummingbot asks for fees in both base and quote terms when it
             # builds Executor metrics. Stocks fees are always USDC, so expose
@@ -234,6 +352,9 @@ class BinanceStocksExchange(ExchangePyBase):
             RateOracle.get_instance().set_price(
                 combine_to_hb_trading_pair(symbol, self._quote_asset), (bid + ask) / Decimal("2")
             )
+        else:
+            self._last_quote_timestamp.pop(symbol, None)
+            self._last_quote.pop(symbol, None)
 
     def process_market_state_event(self, event: Dict[str, Any]):
         event_type = str(event.get("e", event.get("eventType", "")))
@@ -246,8 +367,9 @@ class BinanceStocksExchange(ExchangePyBase):
             )).upper()
             if phase in CONSTANTS.MARKET_PHASES:
                 self._market_phase = phase
-                self._market_phase_source = "BINANCE"
-                self._market_event_timestamp = self._seconds(event.get("ts", event.get("T", event.get("E")))) or self._clock_time()
+                exchange_time = self._seconds(event.get("ts", event.get("T", event.get("E"))))
+                self._market_phase_source = "BINANCE" if exchange_time or phase != "OVERNIGHT" else "UNKNOWN"
+                self._market_event_timestamp = exchange_time or self._clock_time()
                 # A transition must be reconciled against XNYS before an
                 # asynchronous order is activated.
                 self._market_valid_until = 0.0
@@ -270,7 +392,7 @@ class BinanceStocksExchange(ExchangePyBase):
 
     def _quote_is_fresh(self, symbol: str) -> bool:
         timestamp = self._last_quote_timestamp.get(symbol.upper(), 0)
-        return timestamp > 0 and self._clock_time() - timestamp <= CONSTANTS.QUOTE_STALE_SECONDS
+        return timestamp > 0 and 0 <= self._clock_time() - timestamp <= CONSTANTS.QUOTE_STALE_SECONDS
 
     def _create_web_assistants_factory(self) -> WebAssistantsFactory:
         return web_utils.build_api_factory(
@@ -304,6 +426,8 @@ class BinanceStocksExchange(ExchangePyBase):
         )
 
     def _is_request_exception_related_to_time_synchronizer(self, request_exception: Exception):
+        if session_limit_context.get() is not None:
+            return False  # Never retry a session order POST, including time-sync errors.
         text = str(request_exception)
         return "-1021" in text or "timestamp" in text.lower() and "recvwindow" in text.lower()
 
@@ -340,20 +464,25 @@ class BinanceStocksExchange(ExchangePyBase):
         price: Decimal,
         **kwargs,
     ) -> Tuple[str, float]:
+        if not self._economic_authorized:
+            raise PermissionError("Binance Stocks live submission is not authorized")
         symbol = await self.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+        session_market = None
+        origin = session_limit_context.get()
         executor_id = self._runtime_executor_id()
+        if origin is not None:
+            executor_id, session_market = origin.executor_id, origin.market
+            if origin.client_order_id != order_id or session_market["symbol"] != symbol or order_type is not OrderType.LIMIT:
+                raise PermissionError("Managed session order context mismatch")
+        if session_market is not None:
+            self._require_managed_session(order_id)
+            session_limits.require_session(self, session_market, self._session_now_ms())
+            session_limits.require_quote(session_market, self._session_now_ms())
         self._assert_order_can_be_placed(
             symbol, amount, trade_type, order_type, price, managed_executor_id=executor_id,
+            verify_sell_allocation=isinstance(self._position_provider, ManagedLedgerEquityPositionProvider),
+            session_market=session_market,
         )
-        if hasattr(self._position_provider, "register_order"):
-            await self._position_provider.register_order(
-                client_order_id=order_id,
-                executor_id=executor_id,
-                symbol=symbol,
-                side=trade_type.name,
-                requested_base=amount,
-                order_type=order_type.name,
-            )
         payload: Dict[str, Any] = {
             "symbol": symbol,
             "side": trade_type.name,
@@ -366,22 +495,45 @@ class BinanceStocksExchange(ExchangePyBase):
         # target in base units.  Convert with the same fresh ask used by the
         # pre-trade budget check and round up to cents so the requested base
         # quantity is not silently under-funded.
+        registration = {}
         if trade_type is TradeType.BUY and order_type is OrderType.MARKET:
+            cap_reader = getattr(self._position_provider, "market_buy_principal_cap", None)
+            cap = await cap_reader(executor_id) if cap_reader and executor_id else None
+            if cap is not None:
+                self._assert_order_can_be_placed(
+                    symbol, amount, trade_type, order_type, price, managed_executor_id=executor_id
+                )
             _bid, ask = self._last_quote[symbol]
             notional = (amount * ask).quantize(Decimal("0.01"), rounding=ROUND_UP)
+            if cap is not None:
+                notional = min(notional, cap)
+                rule = self._trading_rules.get(trading_pair)
+                if rule is not None and notional < rule.min_notional_size:
+                    raise ValueError("市价本金低于交易所最低金额")
+                registration["quote_notional"] = notional
             payload["notional"] = f"{notional:f}"
         else:
             payload["quantity"] = f"{amount:f}"
+        if hasattr(self._position_provider, "register_order"):
+            await self._position_provider.register_order(
+                client_order_id=order_id, executor_id=executor_id, symbol=symbol,
+                side=trade_type.name, requested_base=amount, order_type=order_type.name,
+                **registration,
+            )
         if trade_type is TradeType.BUY:
             payload["walletType"] = self._wallet_type
+            if session_market is not None:
+                payload["tokenize"] = "false"
         if order_type is OrderType.LIMIT:
             payload.update(
                 {
                     "price": f"{price:f}",
-                    "tradingSession": self._trading_session,
-                    "timeInForce": self._time_in_force,
+                    "tradingSession": session_market["session"] if session_market is not None else self._trading_session,
+                    "timeInForce": "DAY" if session_market is not None else self._time_in_force,
                 }
             )
+        if session_market is not None:
+            self._check_session_dispatch(payload)
         try:
             response = await self._api_post(
                 path_url=CONSTANTS.ORDER_PLACE_PATH_URL,
@@ -389,7 +541,7 @@ class BinanceStocksExchange(ExchangePyBase):
                 is_auth_required=True,
             )
             result = self._successful_ack_payload(response, "place")
-        except IOError as original_error:
+        except (IOError, asyncio.TimeoutError) as original_error:
             # Request outcome is unknown. Query the deterministic client ID; do not repost.
             try:
                 result = await self._request_order_detail(client_order_id=order_id)
@@ -398,13 +550,27 @@ class BinanceStocksExchange(ExchangePyBase):
         exchange_order_id = result.get("orderId", result.get("id"))
         if exchange_order_id is None:
             raise IOError(f"Binance Stocks place acknowledgement lacks orderId: {result}")
+        if session_market is not None and any(
+            result.get(key) is not None and str(result[key]) != expected
+            for key, expected in (("clientOrderId", order_id), ("symbol", symbol), ("side", trade_type.name),
+                                  ("session", session_market["session"]), ("tradingSession", session_market["session"]),
+                                  ("timeInForce", "DAY"), ("orderType", "LIMIT"))
+        ):
+            raise IOError("Binance Stocks acknowledgement has conflicting session order identity")
         if hasattr(self._position_provider, "bind_exchange_order"):
             await self._position_provider.bind_exchange_order(order_id, str(exchange_order_id))
         event_time = self._seconds(result.get("transactTime", result.get("time"))) or self._clock_time()
         return str(exchange_order_id), event_time
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
+        if not self._economic_authorized:
+            raise PermissionError("Binance Stocks live cancellation is not authorized")
         exchange_order_id = await tracked_order.get_exchange_order_id()
+        return await self._cancel_exchange_order(exchange_order_id)
+
+    async def _cancel_exchange_order(self, exchange_order_id):
+        if not self._economic_authorized:
+            raise PermissionError("Binance Stocks live cancellation is not authorized")
         response = await self._api_post(
             path_url=CONSTANTS.ORDER_CANCEL_PATH_URL,
             data={"orderId": exchange_order_id},
@@ -421,39 +587,67 @@ class BinanceStocksExchange(ExchangePyBase):
         order_type: OrderType,
         price: Decimal,
         managed_executor_id: Optional[str] = None,
+        verify_sell_allocation: bool = False,
+        session_market: Optional[Dict[str, Any]] = None,
     ):
         if order_type not in self.supported_order_types():
             raise ValueError("Binance Stocks v1 supports LIMIT and MARKET only; LIMIT_MAKER is forbidden")
+        if side is TradeType.BUY and self._new_risk_gate is not None and not self._new_risk_gate():
+            raise PermissionError("Binance Stocks new entries are blocked by account reconciliation")
         if not self._disclaimer_confirmed:
             raise PermissionError("Binance Stocks disclaimer is not confirmed")
         if not self._account_authorized:
             raise PermissionError("Binance Stocks API/account eligibility is not verified")
         if not self._position_reconciliation_ready or self._last_position_snapshot is None:
             raise PermissionError("Authoritative Binance Stocks position snapshot is unavailable; order blocked")
-        if not self._quote_is_fresh(symbol):
+        if session_market is None and not self._quote_is_fresh(symbol):
             raise PermissionError(f"Binance Stocks quote for {symbol} is stale")
         if order_type is OrderType.MARKET and self._market_phase not in CONSTANTS.RTH_OPEN_PHASES:
             raise PermissionError("Binance Stocks MARKET orders are allowed only during MARKET_OPEN")
-        if order_type is OrderType.LIMIT and self._market_phase not in CONSTANTS.EXTENDED_OPEN_PHASES:
+        if (session_market is None and order_type is OrderType.LIMIT
+                and self._market_phase not in CONSTANTS.EXTENDED_OPEN_PHASES):
             raise PermissionError("Binance Stocks EXTENDED limit order requested outside an eligible session")
         status = self._trading_status.get(symbol, "UNKNOWN")
-        if status not in {"TRADING", "ACTIVE", "NORMAL"}:
+        if status not in {"TRADING", "ACTIVE", "NORMAL"} and not (session_market and status == "TRADING_RESUMED"):
             raise PermissionError(f"Binance Stocks {symbol} trading status is {status}")
         tradability = self._tradability.get(symbol, "NONE")
         allowed = {"BOTH", "BUY_SELL", "ALL", side.name}
         if tradability not in allowed:
             raise PermissionError(f"Binance Stocks {symbol} does not currently allow {side.name}")
-        if not self._fractional_supported.get(symbol, False) and amount != amount.to_integral_value():
+        fractional = (amount != amount.to_integral_value()
+                      or (order_type is OrderType.MARKET and side is TradeType.BUY))
+        if session_market is not None:
+            session_limits.require_limit(session_market, side.name, amount, price)
+        if session_market is None and not self._fractional_supported.get(symbol, False) and fractional:
             raise ValueError(f"Binance Stocks {symbol} does not support fractional quantity")
+        if session_market is None and order_type is OrderType.LIMIT and self._extended_supported.get(symbol) is False:
+            raise ValueError(f"Binance Stocks {symbol} does not support EXTENDED limit orders")
+        if session_market is None and self._market_phase in {"PRE_MARKET", "POST_MARKET", "AFTER_HOURS"} and fractional:
+            if self._extended_fractional_supported.get(symbol) is False:
+                raise ValueError(f"Binance Stocks {symbol} does not support extended-hours fractional quantity")
+        rule = self._trading_rules.get(combine_to_hb_trading_pair(symbol, self._quote_asset))
+        if rule is not None and session_market is None:
+            if not rule.min_order_size <= amount <= rule.max_order_size or amount % rule.min_base_amount_increment:
+                raise ValueError("Binance Stocks quantity violates exchange limits")
+            bid, ask = self._last_quote[symbol]
+            if order_type is OrderType.LIMIT:
+                if not price.is_finite() or price <= 0 or price % rule.min_price_increment:
+                    raise ValueError("Binance Stocks price violates exchange tick size")
+                notional = amount * price
+            else:
+                notional = amount * (ask if side is TradeType.BUY else bid)
+                if side is TradeType.BUY:
+                    notional = notional.quantize(Decimal("0.01"), rounding=ROUND_UP)
+            if notional < rule.min_notional_size or notional > self._max_notional.get(symbol, Decimal("Infinity")):
+                raise ValueError("Binance Stocks notional violates exchange limits")
         snapshot = self._last_position_snapshot
         if side is TradeType.SELL:
             available = snapshot.positions.get(symbol)
             if available is None or available.available < amount:
-                trusted_reservation = bool(
-                    managed_executor_id
-                    and isinstance(self._position_provider, ManagedLedgerEquityPositionProvider)
-                )
-                if not trusted_reservation:
+                # A direct SELL may have already removed its shares from the
+                # available lot. register_order checks that exact allocation and
+                # current wallet availability in one transaction before HTTP.
+                if not (managed_executor_id and verify_sell_allocation):
                     raise PermissionError(f"Authoritative available {symbol} position is insufficient")
         else:
             effective_price = price
@@ -463,6 +657,8 @@ class BinanceStocksExchange(ExchangePyBase):
             estimated_fee = (
                 Decimal("0.35") if amount * effective_price <= 350 else amount * effective_price * Decimal("0.001")
             )
+            if session_market is not None:
+                estimated_fee = estimated_fee.quantize(Decimal("0.01"), rounding=ROUND_UP)
             if snapshot.quote_available < amount * effective_price + estimated_fee:
                 raise PermissionError(f"Authoritative available {self._quote_asset} balance is insufficient")
 
@@ -493,9 +689,11 @@ class BinanceStocksExchange(ExchangePyBase):
             is_auth_required=True,
         )
         result = utils.extract_payload(response)
-        if not isinstance(result, dict):
-            raise IOError(f"Unexpected Binance Stocks order detail response: {response}")
-        self._account_authorized = True
+        if not isinstance(result, dict) or any(str(result.get(k, "")) != str(v) for k, v in params.items()):
+            raise IOError("Binance Stocks returned a mismatched order detail")
+        if (tracked_order and result.get("clientOrderId")
+                and result["clientOrderId"] != tracked_order.client_order_id):
+            raise IOError("Binance Stocks order detail has a conflicting client identity")
         return result
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
@@ -503,9 +701,10 @@ class BinanceStocksExchange(ExchangePyBase):
         status = str(detail.get("orderStatus", detail.get("status", ""))).upper()
         if status not in CONSTANTS.ORDER_STATE:
             raise IOError(f"Unknown Binance Stocks order state: {status}")
+        await self._record_detail_if_managed(tracked_order, detail)
         return OrderUpdate(
             trading_pair=tracked_order.trading_pair,
-            update_timestamp=self._seconds(detail.get("updateTime", detail.get("time"))) or self._clock_time(),
+            update_timestamp=self._seconds(detail.get("updatedAt", detail.get("updateTime", detail.get("time")))) or self._clock_time(),
             new_state=CONSTANTS.ORDER_STATE[status],
             client_order_id=tracked_order.client_order_id,
             exchange_order_id=str(detail.get("orderId", tracked_order.exchange_order_id)),
@@ -513,30 +712,28 @@ class BinanceStocksExchange(ExchangePyBase):
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
         detail = await self._request_order_detail(tracked_order=order)
-        cumulative_base = self._decimal(
-            detail.get("filledQuantity", detail.get("executedQty", detail.get("cumQuantity", "0")))
-        )
-        cumulative_quote = self._decimal(
-            detail.get("filledAmount", detail.get("cummulativeQuoteQty", detail.get("cumulativeQuoteQty", "0")))
-        )
-        if cumulative_quote <= 0 and cumulative_base > 0:
-            average = self._decimal(detail.get("avgFilledPrice", detail.get("averagePrice", "0")))
-            cumulative_quote = cumulative_base * average
+        return await self._trade_updates_from_detail(order, detail)
+
+    async def _record_detail_if_managed(self, order, detail, totals=None):
+        if hasattr(self._position_provider, "record_cumulative_fill"):
+            base, quote, fee = totals if totals is not None else cumulative_fill(detail)
+            await self._position_provider.record_cumulative_fill(
+                client_order_id=order.client_order_id,
+                exchange_order_id=str(detail.get("orderId", order.exchange_order_id)),
+                cumulative_base=base,
+                cumulative_quote=quote,
+                cumulative_fee=fee,
+                status=str(detail.get("orderStatus", detail.get("status", "UNKNOWN"))).upper(),
+            )
+
+    async def _trade_updates_from_detail(self, order, detail):
+        cumulative_base, cumulative_quote, cumulative_fee = totals = cumulative_fill(detail)
+        await self._record_detail_if_managed(order, detail, totals)
         delta_base = cumulative_base - order.executed_amount_base
         delta_quote = cumulative_quote - order.executed_amount_quote
         if delta_base <= 0:
             return []
         fill_price = delta_quote / delta_base if delta_quote > 0 else self._decimal(detail.get("avgFilledPrice"))
-        cumulative_fee = self._decimal(detail.get("fee", detail.get("totalFee", "0")))
-        if hasattr(self._position_provider, "record_cumulative_fill"):
-            await self._position_provider.record_cumulative_fill(
-                client_order_id=order.client_order_id,
-                exchange_order_id=str(detail.get("orderId", order.exchange_order_id)),
-                cumulative_base=cumulative_base,
-                cumulative_quote=cumulative_quote,
-                cumulative_fee=cumulative_fee,
-                status=str(detail.get("orderStatus", detail.get("status", "UNKNOWN"))).upper(),
-            )
         already_paid = order.cumulative_fee_paid(self._quote_asset)
         delta_fee = max(Decimal("0"), cumulative_fee - already_paid)
         fee_class = AddedToCostTradeFee if order.trade_type is TradeType.BUY else DeductedFromReturnsTradeFee
@@ -549,7 +746,7 @@ class BinanceStocksExchange(ExchangePyBase):
                 client_order_id=order.client_order_id,
                 exchange_order_id=exchange_order_id,
                 trading_pair=order.trading_pair,
-                fill_timestamp=self._seconds(detail.get("updateTime", detail.get("time"))) or self._clock_time(),
+                fill_timestamp=self._seconds(detail.get("updatedAt", detail.get("updateTime", detail.get("time")))) or self._clock_time(),
                 fill_price=fill_price,
                 fill_base_amount=delta_base,
                 fill_quote_amount=delta_quote,
@@ -570,24 +767,29 @@ class BinanceStocksExchange(ExchangePyBase):
     async def _user_stream_event_listener(self):
         async for event in self._iter_user_event_queue():
             try:
-                client_order_id = str(event.get("clientOrderId", event.get("c", "")))
-                tracked_order = self._order_tracker.all_updatable_orders.get(client_order_id)
+                # Official orderReport events use i (exchange UUID), without a client order ID.
+                exchange_id = str(event.get("i", event.get("orderId", "")))
+                tracked_order = self._order_tracker.all_updatable_orders_by_exchange_order_id.get(exchange_id)
+                if tracked_order is None and event.get("clientOrderId", event.get("c")):
+                    client_id = str(event.get("clientOrderId", event.get("c")))
+                    tracked_order = self._order_tracker.all_updatable_orders.get(client_id)
                 if tracked_order is None:
                     continue
-                for trade_update in await self._all_trade_updates_for_order(tracked_order):
+                if exchange_id and tracked_order.exchange_order_id and exchange_id != tracked_order.exchange_order_id:
+                    continue
+                detail = await self._request_order_detail(tracked_order=tracked_order)
+                for trade_update in await self._trade_updates_from_detail(tracked_order, detail):
                     self._order_tracker.process_trade_update(trade_update)
-                raw_status = str(event.get("orderStatus", event.get("status", event.get("X", "")))).upper()
+                raw_status = str(detail.get("status", detail.get("orderStatus", ""))).upper()
                 if raw_status in CONSTANTS.ORDER_STATE:
                     self._order_tracker.process_order_update(
                         OrderUpdate(
                             trading_pair=tracked_order.trading_pair,
-                            update_timestamp=self._seconds(event.get("E", event.get("updateTime")))
+                            update_timestamp=self._seconds(detail.get("updatedAt", detail.get("updateTime")))
                             or self._clock_time(),
                             new_state=CONSTANTS.ORDER_STATE[raw_status],
-                            client_order_id=client_order_id,
-                            exchange_order_id=str(
-                                event.get("orderId", event.get("i", tracked_order.exchange_order_id))
-                            ),
+                            client_order_id=tracked_order.client_order_id,
+                            exchange_order_id=str(detail["orderId"]),
                         )
                     )
             except asyncio.CancelledError:
@@ -640,15 +842,22 @@ class BinanceStocksExchange(ExchangePyBase):
                 if raw_step is None and fractional:
                     raise ValueError("fractional ticker is missing quantity increment")
                 step_size = self._decimal(raw_step if raw_step is not None else "1")
-                minimum_quantity = self._decimal(entry.get("minQuantity", lot_filter.get("minQty", step_size)))
+                minimum_quantity = self._decimal(entry.get("minQty", entry.get("minQuantity", lot_filter.get("minQty", step_size))))
+                maximum_quantity = self._decimal(entry.get("maxQty", lot_filter.get("maxQty", "Infinity")))
                 minimum_notional = self._decimal(entry.get(
                     "minNotional", entry.get("minOrderValue", notional_filter.get("minNotional", "0"))
                 ))
                 self._fractional_supported[symbol] = fractional
+                self._extended_supported[symbol] = entry.get("extendedSession", True) is True
+                self._extended_fractional_supported[symbol] = entry.get("fractionableEh", fractional) is True
+                self._max_notional[symbol] = self._decimal(entry.get("maxNotional", notional_filter.get("maxNotional", "Infinity")))
+                if tick_size <= 0 or step_size <= 0 or minimum_quantity < 0 or maximum_quantity < minimum_quantity:
+                    raise ValueError("invalid equity trading limits")
                 rules.append(
                     TradingRule(
                         trading_pair=trading_pair,
                         min_order_size=minimum_quantity,
+                        max_order_size=maximum_quantity,
                         min_price_increment=tick_size,
                         min_base_amount_increment=step_size,
                         min_notional_size=minimum_notional,

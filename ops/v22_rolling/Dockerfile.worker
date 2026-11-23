@@ -1,0 +1,15 @@
+ARG FONT_IMAGE=hummingbot/trading-management-bot:local
+ARG COMPUTE_IMAGE=hummingbot/grid-live-fdusd-scheduler:local
+FROM ${FONT_IMAGE} AS fonts
+FROM ${COMPUTE_IMAGE}
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+COPY --from=fonts /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+COPY --from=fonts /usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc /usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc
+WORKDIR /opt/rolling
+COPY scripts/v22_rolling_worker.py scripts/v22_rolling_identity.py scripts/v22_rolling_inputs.py scripts/v22_rolling_replay.py ./
+COPY scripts/replay_v22_365d.py scripts/prepare_v22_365d_inputs.py scripts/backtest_v22_365d.py scripts/backtest_grid_v22_recovery_counters_2026.py ./
+COPY scripts/verify_ethbtc_forced_exit_package.py scripts/xgboost_long_risk_gate_v22.py scripts/xgboost_long_risk_gate_v22_features.py scripts/xgboost_v22_io.py scripts/grid_live_common.py scripts/grid_v22_recovery_ablation.py scripts/render_v22_backtest_png_windows.py ./
+ENV PYTHONPATH=/opt/rolling:/app
+USER 10001:10001
+ENTRYPOINT ["python","/opt/rolling/v22_rolling_worker.py"]
+CMD []

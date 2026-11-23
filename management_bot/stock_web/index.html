@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f7f8f4">
+  <title>美股交易台</title>
+  <link rel="stylesheet" href="./desk.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="./desk.js"></script>
+</head>
+<body>
+  <header class="mast"><div class="mast-inner">
+    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><h1>美股交易台</h1></div>
+    <span id="mode" class="badge">连接中</span>
+  </div></header>
+  <main>
+    <div class="page-head"><div><h2 id="title">持仓</h2><p id="market"></p></div><button type="button" id="refresh">刷新</button></div>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <section id="screen" aria-labelledby="title"></section>
+  </main>
+  <nav class="nav" aria-label="主导航"><div>
+    <button type="button" data-tab="holdings" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h17v13H3z M5 7V5l12-3v5 M15 12h5v4h-5z"/></svg>持仓</button>
+    <button type="button" data-tab="trade"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h17l-4-4 M21 17H4l4 4"/></svg>交易</button>
+    <button type="button" data-tab="strategy"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v17h18 M6 9l4 4 4-6 5 3"/></svg>策略交易</button>
+    <button type="button" data-tab="orders"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14v18l-3-2-4 2-4-2-3 2z M8 8h8 M8 12h6"/></svg>订单</button>
+  </div></nav>
+  <dialog id="sheet" aria-labelledby="sheetTitle"><div class="sheet-head"><h2 id="sheetTitle"></h2><button type="button" id="close" aria-label="关闭">×</button></div><div id="sheetBody"></div><footer id="sheetFoot"></footer></dialog>
+</body></html>

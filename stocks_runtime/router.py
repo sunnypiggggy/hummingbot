@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field, model_validator
 
 from stocks_runtime.auth import auth_user
@@ -16,9 +17,68 @@ from stocks_runtime.executor_config import (
 from stocks_runtime.ledger import LedgerConflict, LedgerLimitExceeded, LedgerUnavailable
 from stocks_runtime.policy import PolicyViolation
 from stocks_runtime.database_capacity import latest as latest_database_capacity
+from stocks_runtime.session_orders import principal_for
+from stocks_runtime.trade_desk import portfolio, ticket
 
 
 router = APIRouter(prefix="/stocks", tags=["Binance Stocks Runtime"], dependencies=[Depends(auth_user)])
+
+
+class SessionOrderRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    id: str = Field(min_length=8, max_length=64)
+    symbol: str = Field(min_length=1, max_length=15)
+    side: Literal["BUY", "SELL"]
+    session: Literal["RTH", "24H"]
+    offset_pct: Literal[-5, -3, -2, -1, 0, 1, 2, 3, 5] = 0
+    quote_budget: Optional[Decimal] = Field(default=None, gt=0)
+    shares: Optional[Decimal] = Field(default=None, gt=0)
+    source_owner: Optional[str] = Field(default=None, min_length=8, max_length=64)
+
+
+async def _session_result(awaitable):
+    try:
+        return await awaitable
+    except KeyError as exc:
+        raise HTTPException(404, "未找到订单") from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except LedgerConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, InvalidOperation, LedgerLimitExceeded) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (LedgerUnavailable, OSError, TimeoutError) as exc:
+        raise HTTPException(503, "交易条件暂不可用") from exc
+
+
+@router.post("/session-orders/preview")
+async def preview_session_order(payload: SessionOrderRequest, request: Request):
+    service = request.app.state.stocks_session_orders
+    return await _session_result(service.preview(payload.model_dump(exclude_none=True)))
+
+
+@router.post("/session-orders")
+async def confirm_session_order(payload: SessionOrderRequest, request: Request):
+    service = request.app.state.stocks_session_orders
+    return await _session_result(service.confirm(payload.model_dump(exclude_none=True)))
+
+
+@router.get("/session-orders")
+async def list_session_orders(request: Request, limit: int = Query(100, ge=1, le=500)):
+    return {"items": await request.app.state.stocks_session_orders.list(limit)}
+
+
+@router.get("/session-orders/{key}")
+async def get_session_order(key: str, request: Request):
+    row = await request.app.state.stocks_session_orders.get(key)
+    if row is None:
+        raise HTTPException(404, "未找到订单")
+    return row
+
+
+@router.post("/session-orders/{key}/cancel")
+async def cancel_session_order(key: str, request: Request):
+    return await _session_result(request.app.state.stocks_session_orders.cancel(key))
 
 
 class WhitelistUpdate(BaseModel):
@@ -50,6 +110,7 @@ class OrderExecutorRequest(BaseModel):
     controller_id: str = Field(default="stocks-paper-api", min_length=3, max_length=64)
     activation_policy: Literal["IMMEDIATE", "QUEUE_IF_CLOSED"] = "IMMEDIATE"
     quote_budget: Optional[Decimal] = Field(default=None, gt=0)
+    market_total_budget: Optional[Decimal] = Field(default=None, gt=Decimal(".35"))
 
     @model_validator(mode="after")
     def validate_order(self):
@@ -59,6 +120,11 @@ class OrderExecutorRequest(BaseModel):
             raise ValueError("MARKET must not include price")
         if self.quote_budget is not None and not (self.order_type == "MARKET" and self.side == "BUY"):
             raise ValueError("quote_budget is supported only for BUY MARKET")
+        if self.market_total_budget is not None and (
+            self.quote_budget is None or self.market_total_budget != self.market_total_budget.quantize(Decimal(".01"))
+            or self.quote_budget != principal_for(self.market_total_budget)
+        ):
+            raise ValueError("市价本金与含费预算不符")
         return self
 
 
@@ -95,6 +161,24 @@ class ReduceRequest(BaseModel):
     request_id: str = Field(min_length=8, max_length=64)
 
 
+class AdoptionRequest(BaseModel):
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
+    symbol: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,14}$")
+    amount: Decimal = Field(gt=0)
+    cost_basis: Decimal = Field(gt=0)
+    stop_loss: Decimal = Field(gt=0, lt=1)
+    time_limit: int = Field(gt=0, le=31_536_000)
+    take_profit: Optional[Decimal] = Field(default=None, gt=0, lt=1)
+    trailing_activation: Optional[Decimal] = Field(default=None, gt=0, lt=1)
+    trailing_delta: Optional[Decimal] = Field(default=None, gt=0, lt=1)
+
+    @model_validator(mode="after")
+    def validate_trailing(self):
+        if (self.trailing_activation is None) != (self.trailing_delta is None):
+            raise ValueError("trailing_activation and trailing_delta must be supplied together")
+        return self
+
+
 class PaperResetRequest(BaseModel):
     confirmation: str
 
@@ -120,18 +204,6 @@ class ScenarioQuoteRequest(BaseModel):
         if self.bid > self.ask:
             raise ValueError("bid must not exceed ask")
         return self
-
-
-def _tag_managed(payload: Any, managed_ids: set[str]) -> Any:
-    if isinstance(payload, list):
-        return [_tag_managed(item, managed_ids) for item in payload]
-    if not isinstance(payload, dict):
-        return payload
-    item = dict(payload)
-    client_id = str(item.get("clientOrderId", item.get("client_order_id", "")))
-    item["managed_by_this_runtime"] = client_id in managed_ids
-    item["external_inventory_ownership"] = "unknown" if client_id not in managed_ids else "not_applicable"
-    return item
 
 
 @router.get("/health")
@@ -172,6 +244,23 @@ async def health(request: Request) -> Dict[str, Any]:
             "economic_requests_enabled": False,
         })
         if account["recovery_required"] or not connector or market_metadata.get("conflict"):
+            payload["status"] = "degraded"
+    else:
+        account = getattr(request.app.state, "stocks_live_account", None)
+        history = getattr(request.app.state, "stocks_history", None)
+        eligible = getattr(request.app.state, "stocks_economic_authorized", False)
+        positions_fresh = bool(account and account.current)
+        reconciled = bool(history and history.ready)
+        external_activity = bool((await ledger.summary()).get("external_activity_latched"))
+        payload.update(
+            account_positions_status="fresh" if positions_fresh else "unavailable",
+            history_reconciliation=history.status if history else "UNKNOWN",
+            history_completed_at_ms=history.last_complete_ms if history else None,
+            economic_requests_enabled=eligible,
+            new_risk_enabled=bool(eligible and reconciled and positions_fresh and not external_activity),
+            external_activity_latched=external_activity,
+        )
+        if not (positions_fresh and reconciled):
             payload["status"] = "degraded"
     return payload
 
@@ -295,9 +384,119 @@ async def account_summary(request: Request) -> Dict[str, Any]:
     summary.update({
         "runtime_mode": request.app.state.stocks_settings.mode,
         "account_scope": "this runtime only",
-        "account_total_equity_positions_available": False,
+        "account_total_equity_positions_available": bool(
+            getattr(request.app.state, "stocks_live_account", None)
+            and request.app.state.stocks_live_account.current
+        ),
     })
     return summary
+
+
+@router.get("/account-positions")
+async def account_positions(request: Request) -> Dict[str, Any]:
+    account = getattr(request.app.state, "stocks_live_account", None)
+    if account is None:
+        return {"source": "binance_funding_wallet", "status": "unavailable", "observed_at_ms": None, "items": None}
+    return account.position_response()
+
+
+@router.get("/account-performance")
+async def account_performance(
+    request: Request, window: Literal["4h", "24h", "7d"] = "24h"
+) -> Dict[str, Any]:
+    account = getattr(request.app.state, "stocks_live_account", None)
+    if account is None:
+        raise HTTPException(status_code=409, detail="当前交易模式没有实盘账户估值")
+    return await account.performance({"4h": 14_400, "24h": 86_400, "7d": 604_800}[window], include_history=True)
+
+
+@router.get("/desk/portfolio")
+async def desk_portfolio(request: Request, window: Literal["4h", "24h", "7d"] = "24h"):
+    value = await portfolio(request.app.state, {"4h": 14_400, "24h": 86_400, "7d": 604_800}[window])
+    return jsonable_encoder(value, custom_encoder={Decimal: str})
+
+
+@router.get("/desk/ticket")
+async def desk_ticket(
+    request: Request, symbol: str, session: Literal["RTH", "24H"] = "RTH",
+    kind: Literal["MARKET", "LIMIT"] = "LIMIT", side: Literal["BUY", "SELL"] = "BUY", offset: int = 0,
+):
+    value = await _session_result(ticket(request.app.state, symbol.upper(), session, kind, side, offset))
+    return jsonable_encoder(value, custom_encoder={Decimal: str})
+
+
+async def _adoption(request: Request, payload: AdoptionRequest, *, confirm: bool) -> Dict[str, Any]:
+    state = request.app.state
+    if state.stocks_settings.mode == "PAPER":
+        raise HTTPException(status_code=409, detail="纳管仅适用于币安实盘持仓")
+    if confirm and not getattr(state, "stocks_economic_authorized", False):
+        raise HTTPException(status_code=409, detail="实盘交易权限未通过验证")
+    adoptions = state.stocks_adoptions
+    symbol = payload.symbol.upper()
+    protection = payload.model_dump(
+        mode="json", include={"stop_loss", "time_limit", "take_profit", "trailing_activation", "trailing_delta"},
+        exclude_none=True,
+    )
+    recorded = await adoptions.get(payload.id)
+    if confirm and recorded is not None:
+        try:
+            return await adoptions.confirm(
+                payload.id, symbol, payload.amount, payload.cost_basis, protection, evidence={}
+            )
+        except (ValueError, LedgerConflict, LedgerLimitExceeded, LedgerUnavailable) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if symbol not in state.stocks_policy.symbols:
+        raise HTTPException(status_code=409, detail="币安当前股票名录中没有此标的")
+    if not state.stocks_history.ready or (await state.stocks_ledger.summary()).get("external_activity_latched"):
+        raise HTTPException(status_code=409, detail="实盘成交对账未完成，或外部成交仍待核对")
+    try:
+        open_orders = await state.stocks_read_client.open_orders(symbol)
+        if not isinstance(open_orders, list):
+            raise ValueError("invalid open-order response")
+        if any(str(row.get("side", "")).upper() == "SELL" for row in open_orders):
+            raise HTTPException(status_code=409, detail="此标的有未完成卖单，请先核对订单")
+        snapshot = await state.stocks_live_account.refresh()
+        quote = await state.stocks_read_client.quote(symbol)
+        bid = Decimal(str(quote.get("bidPrice", quote.get("bid", "0"))))
+        if not bid.is_finite() or bid <= 0:
+            raise ValueError("missing bid")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="持股、委托或实时买一价无法核实") from exc
+    holding = next((row for row in snapshot["items"] if row["symbol"] == symbol), None)
+    if not holding or state.stocks_live_account.current is None:
+        raise HTTPException(status_code=409, detail="资金钱包未返回该标的的可用股数")
+    evidence = {**holding, "source": snapshot["source"], "observed_at_ms": snapshot["observed_at_ms"], "mark_bid": bid}
+    try:
+        operation = adoptions.confirm if confirm else adoptions.preview
+        result = await operation(payload.id, symbol, payload.amount, payload.cost_basis, protection, evidence=evidence)
+    except (ValueError, LedgerConflict, LedgerLimitExceeded, LedgerUnavailable) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        **result, "runtime_mode": state.stocks_settings.mode,
+        "protection_can_submit_sell": True,
+        "market_phase": getattr(state.stocks_connector, "market_phase", "UNKNOWN"),
+    }
+
+
+@router.post("/adoptions/preview")
+async def preview_adoption(payload: AdoptionRequest, request: Request) -> Dict[str, Any]:
+    return await _adoption(request, payload, confirm=False)
+
+
+@router.post("/adoptions")
+async def create_adoption(payload: AdoptionRequest, request: Request) -> Dict[str, Any]:
+    return await _adoption(request, payload, confirm=True)
+
+
+@router.get("/adoptions/{executor_id}")
+async def adoption_result(executor_id: str, request: Request) -> Dict[str, Any]:
+    adoptions = getattr(request.app.state, "stocks_adoptions", None)
+    record = await adoptions.get(executor_id) if adoptions is not None else None
+    if record is None:
+        raise HTTPException(status_code=404, detail="找不到纳管记录")
+    return record
 
 
 @router.get("/managed-positions")
@@ -322,11 +521,8 @@ async def managed_positions(request: Request) -> Dict[str, Any]:
 async def open_orders(request: Request, symbol: Optional[str] = None) -> Any:
     if request.app.state.stocks_settings.mode == "PAPER":
         return await request.app.state.stocks_paper_broker.orders(symbol=symbol, open_only=True)
-    ledger = request.app.state.stocks_ledger
-    return _tag_managed(
-        await request.app.state.stocks_read_client.open_orders(symbol),
-        await ledger.managed_order_ids(),
-    )
+    records = await request.app.state.stocks_read_client.open_orders(symbol)
+    return await request.app.state.stocks_history.tag_orders(records)
 
 
 @router.get("/order-history")
@@ -335,11 +531,8 @@ async def order_history(
 ) -> Any:
     if request.app.state.stocks_settings.mode == "PAPER":
         return await request.app.state.stocks_paper_broker.orders(symbol=symbol, limit=limit)
-    ledger = request.app.state.stocks_ledger
-    return _tag_managed(
-        await request.app.state.stocks_read_client.order_history(symbol, limit),
-        await ledger.managed_order_ids(),
-    )
+    records = await request.app.state.stocks_read_client.order_history(symbol, limit)
+    return await request.app.state.stocks_history.tag_orders(records)
 
 
 @router.get("/trade-history")
@@ -348,11 +541,8 @@ async def trade_history(
 ) -> Any:
     if request.app.state.stocks_settings.mode == "PAPER":
         return await request.app.state.stocks_paper_broker.trades(symbol=symbol, limit=limit)
-    ledger = request.app.state.stocks_ledger
-    return _tag_managed(
-        await request.app.state.stocks_read_client.trade_history(symbol, limit),
-        await ledger.managed_order_ids(),
-    )
+    records = await request.app.state.stocks_read_client.trade_history(symbol, limit)
+    return await request.app.state.stocks_history.tag_orders(records)
 
 
 @router.post("/executors/preview")
@@ -363,6 +553,7 @@ async def preview_executor(payload: ExecutorRequest, request: Request) -> Dict[s
 async def _preview_managed_executor(
     executor_config: Dict[str, Any], controller_id: str, request: Request
 ) -> Dict[str, Any]:
+    scope = request.app.state.stocks_settings.mode.lower()
     try:
         result = await request.app.state.stocks_policy.preview(
             executor_config, "stocks_managed", controller_id
@@ -371,15 +562,15 @@ async def _preview_managed_executor(
         return {
             "allowed": False,
             "violation": exc.payload(),
-            "execution_scope": "paper" if request.app.state.stocks_settings.mode == "PAPER" else "live",
-            "binance_economic_request": False if request.app.state.stocks_settings.mode == "PAPER" else None,
+            "execution_scope": scope,
+            "binance_economic_request": None if scope == "live" else False,
         }
     except LedgerLimitExceeded as exc:
         return {
             "allowed": False,
             "violation": {"code": "业务风控不通过", "message": str(exc)},
-            "execution_scope": "paper" if request.app.state.stocks_settings.mode == "PAPER" else "live",
-            "binance_economic_request": False if request.app.state.stocks_settings.mode == "PAPER" else None,
+            "execution_scope": scope,
+            "binance_economic_request": None if scope == "live" else False,
         }
     except (ValueError, InvalidOperation) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -387,10 +578,9 @@ async def _preview_managed_executor(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    paper = request.app.state.stocks_settings.mode == "PAPER"
     result.update({
-        "execution_scope": "paper" if paper else "live",
-        "binance_economic_request": False if paper else None,
+        "execution_scope": scope,
+        "binance_economic_request": None if scope == "live" else False,
     })
     return result
 
@@ -480,7 +670,7 @@ async def _create_or_queue(
 
 
 def _order_config(payload: OrderExecutorRequest) -> Dict[str, Any]:
-    return build_order_executor_config(
+    config = build_order_executor_config(
         executor_id=payload.id,
         symbol=payload.symbol,
         side=payload.side,
@@ -489,6 +679,9 @@ def _order_config(payload: OrderExecutorRequest) -> Dict[str, Any]:
         price=payload.price,
         source_owner=payload.source_owner,
     )
+    if payload.market_total_budget is not None:
+        config["market_total_budget"] = str(payload.market_total_budget)
+    return config
 
 
 def _position_config(payload: PositionExecutorRequest) -> Dict[str, Any]:
@@ -522,8 +715,9 @@ async def _create_typed_executor(
         raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    result["execution_scope"] = "paper" if request.app.state.stocks_settings.mode == "PAPER" else "live"
-    result["binance_economic_request"] = False if request.app.state.stocks_settings.mode == "PAPER" else None
+    scope = request.app.state.stocks_settings.mode.lower()
+    result["execution_scope"] = scope
+    result["binance_economic_request"] = None if scope == "live" else False
     return result
 
 
@@ -575,10 +769,10 @@ async def scheduled_executor(schedule_id: str, request: Request) -> Dict[str, An
 
 @router.post("/scheduled-executors/{schedule_id}/refresh")
 async def refresh_scheduled_executor(schedule_id: str, request: Request) -> Dict[str, Any]:
-    if await request.app.state.stocks_ledger.scheduled_record(schedule_id) is None:
+    row = await request.app.state.stocks_ledger.scheduled_record(schedule_id)
+    if row is None:
         raise HTTPException(status_code=404, detail="scheduled executor not found")
-    await request.app.state.stocks_async_scheduler.tick()
-    return await request.app.state.stocks_ledger.scheduled_record(schedule_id)
+    return row
 
 
 @router.post("/scheduled-executors/{schedule_id}/cancel")
@@ -628,8 +822,10 @@ async def reduce_executor(executor_id: str, payload: ReduceRequest, request: Req
         created = await request.app.state.executor_service.create_executor(
             reduce_config, "stocks_managed", "telegram-management-bot"
         )
-    except Exception as exc:
+    except (ValueError, PermissionError, PolicyViolation, LedgerConflict, LedgerLimitExceeded) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="减仓提交状态待核对，请使用原请求编号查询") from exc
     return {"idempotent_replay": False, "executor": created}
 
 
@@ -646,6 +842,12 @@ async def cancel_executor(executor_id: str, request: Request) -> Dict[str, Any]:
     await _managed_executor_or_404(request, executor_id)
     if request.app.state.stocks_settings.mode == "SHADOW":
         raise HTTPException(status_code=409, detail="SHADOW mode has no executable order")
+    if request.app.state.stocks_settings.mode == "LIVE":
+        executor = request.app.state.executor_service._active_executors.get(executor_id)
+        freeze_entry = getattr(executor, "freeze_entry_due_external_activity", None)
+        if freeze_entry is not None:
+            freeze_entry()
+            return {"executor_id": executor_id, "status": "ENTRY_CANCEL_REQUESTED"}
     return await request.app.state.executor_service.stop_executor(executor_id, keep_position=True)
 
 

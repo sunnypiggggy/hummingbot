@@ -38,6 +38,8 @@ class ManagedLedgerStore(Protocol):
     equity orders into the managed balance.
     """
 
+    order_prefix: str
+
     async def managed_positions(self) -> Dict[str, EquityPosition]:
         ...
 
@@ -51,6 +53,9 @@ class ManagedLedgerStore(Protocol):
         ...
 
     async def bind_exchange_order(self, client_order_id: str, exchange_order_id: str) -> None:
+        ...
+
+    async def is_managed_order(self, client_order_id: str) -> bool:
         ...
 
     async def record_cumulative_fill(self, **fill) -> None:
@@ -74,6 +79,10 @@ class ManagedLedgerEquityPositionProvider(EquityPositionProvider):
     def available(self) -> bool:
         return True
 
+    @property
+    def order_prefix(self) -> str:
+        return self._store.order_prefix
+
     async def get_snapshot(self) -> Optional[EquityAccountSnapshot]:
         if not await self._store.is_fresh():
             return None
@@ -91,8 +100,15 @@ class ManagedLedgerEquityPositionProvider(EquityPositionProvider):
     async def register_order(self, **order) -> None:
         await self._store.register_order(**order)
 
+    async def market_buy_principal_cap(self, executor_id: str) -> Optional[Decimal]:
+        reader = getattr(self._store, "market_buy_principal_cap", None)
+        return await reader(executor_id) if reader is not None else None
+
     async def bind_exchange_order(self, client_order_id: str, exchange_order_id: str) -> None:
         await self._store.bind_exchange_order(client_order_id, exchange_order_id)
+
+    async def is_managed_order(self, client_order_id: str) -> bool:
+        return await self._store.is_managed_order(client_order_id)
 
     async def record_cumulative_fill(self, **fill) -> None:
         await self._store.record_cumulative_fill(**fill)

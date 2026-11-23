@@ -1,6 +1,6 @@
 from decimal import Decimal
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from bidict import bidict
 
@@ -50,6 +50,7 @@ def configured_exchange(
     exchange.process_quote_event({"e": "quote", "s": "AAPL", "bp": "199.90", "ap": "200.00", "T": 1_700_000_000_000})
     exchange._fractional_supported["AAPL"] = True
     exchange.set_account_authorized(True)
+    exchange.set_economic_authorized(True)
     return exchange
 
 
@@ -103,21 +104,29 @@ class BinanceStocksExchangeTests(IsolatedAsyncioTestCase):
 
     async def test_managed_sell_accepts_its_own_pre_reserved_inventory(self):
         exchange = configured_exchange(trading_required=False)
-        exchange._position_provider = ManagedLedgerEquityPositionProvider(AsyncMock())
+        ledger = AsyncMock()
+        exchange._position_provider = ManagedLedgerEquityPositionProvider(ledger)
         exchange._position_reconciliation_ready = True
         exchange._last_position_snapshot = EquityAccountSnapshot(
             positions={"AAPL": EquityPosition(total=Decimal("1"), available=Decimal("0"))},
             quote_total=Decimal("1000"), quote_available=Decimal("1000"),
             source="managed", timestamp=exchange.current_timestamp,
         )
-        exchange._assert_order_can_be_placed(
-            "AAPL", Decimal("0.5"), TradeType.SELL, OrderType.LIMIT, Decimal("200"),
-            managed_executor_id="position-exit-1",
-        )
         with self.assertRaisesRegex(PermissionError, "available AAPL position is insufficient"):
             exchange._assert_order_can_be_placed(
                 "AAPL", Decimal("0.5"), TradeType.SELL, OrderType.LIMIT, Decimal("200"),
+                managed_executor_id="position-exit-1",
             )
+        exchange._runtime_executor_id = lambda: "position-exit-1"
+        exchange._api_post = AsyncMock(return_value={"orderId": "stock-sell-1"})
+        ledger.register_order.side_effect = PermissionError("Stock lot already reserved")
+        args = ("owned-sell-1", "AAPL-USDC", Decimal("0.5"), TradeType.SELL, OrderType.LIMIT, Decimal("200"))
+        with self.assertRaisesRegex(PermissionError, "already reserved"):
+            await exchange._place_order(*args)
+        exchange._api_post.assert_not_awaited()
+        ledger.register_order.side_effect = None
+        await exchange._place_order(*args)
+        exchange._api_post.assert_awaited_once()
 
     async def test_limit_order_uses_extended_day_card_and_bare_ticker(self):
         provider = StaticPositionProvider(
@@ -298,6 +307,43 @@ class BinanceStocksExchangeTests(IsolatedAsyncioTestCase):
         self.assertEqual(Decimal("0.25"), second.fill_base_amount)
         self.assertEqual([], second.fee.flat_fees)
 
+    async def test_private_lookup_cannot_enable_economic_requests(self):
+        exchange = configured_exchange(trading_required=False)
+        exchange.set_account_authorized(False)
+        exchange.set_economic_authorized(False)
+        exchange._api_get = AsyncMock(return_value={"orderId": "12", "clientOrderId": "local"})
+        exchange._api_post = AsyncMock()
+        await exchange._request_order_detail(client_order_id="local")
+        self.assertFalse(exchange._account_authorized)
+        with self.assertRaises(PermissionError):
+            await exchange._place_order("new", "AAPL-USDC", Decimal(1), TradeType.BUY,
+                                        OrderType.LIMIT, Decimal(10))
+        with self.assertRaises(PermissionError):
+            await exchange._place_cancel("local", None)
+        exchange._api_post.assert_not_awaited()
+
+    async def test_official_websocket_report_resolves_exchange_uuid(self):
+        exchange = configured_exchange(trading_required=False)
+        order = InFlightOrder(client_order_id="owned", exchange_order_id="order-uuid", trading_pair="AAPL-USDC",
+                              order_type=OrderType.LIMIT, trade_type=TradeType.BUY, amount=Decimal("1"),
+                              price=Decimal("100"), creation_timestamp=1_700_000_000)
+        exchange._order_tracker.start_tracking_order(order)
+        exchange._order_tracker.process_order_update = Mock()
+        exchange._request_order_detail = AsyncMock(return_value={
+            "orderId": "order-uuid", "clientOrderId": "owned", "filledQty": "0",
+            "updatedAt": 1_700_000_000_100, "status": "CANCELED",
+        })
+
+        async def events():
+            yield {"e": "orderReport", "x": "ORDER_TERMINAL", "i": "order-uuid", "s": "canceled"}
+
+        exchange._iter_user_event_queue = events
+        await exchange._user_stream_event_listener()
+        exchange._request_order_detail.assert_awaited_once_with(tracked_order=order)
+        update = exchange._order_tracker.process_order_update.call_args.args[0]
+        self.assertEqual(("owned", "order-uuid", "CANCELED"),
+                         (update.client_order_id, update.exchange_order_id, update.new_state.name))
+
     async def test_lost_place_response_queries_client_id_without_second_post(self):
         provider = StaticPositionProvider(
             EquityAccountSnapshot(
@@ -376,8 +422,13 @@ class BinanceStocksExchangeTests(IsolatedAsyncioTestCase):
                     "symbol": "AAPL",
                     "tradability": "BUY_SELL",
                     "fractionable": True,
+                    "fractionableEh": False,
+                    "extendedSession": True,
                     "stepSize": "0.000000001",
+                    "minQty": "0.001",
+                    "maxQty": "150",
                     "minNotional": "5.00000000",
+                    "maxNotional": "6000",
                 }]
             }
         }
@@ -386,3 +437,18 @@ class BinanceStocksExchangeTests(IsolatedAsyncioTestCase):
         self.assertTrue(exchange._fractional_supported["AAPL"])
         self.assertEqual(Decimal("0.000000001"), rules[0].min_base_amount_increment)
         self.assertEqual(Decimal("5.00000000"), rules[0].min_notional_size)
+        self.assertEqual(Decimal("0.001"), rules[0].min_order_size)
+        self.assertEqual(Decimal("150"), rules[0].max_order_size)
+        self.assertFalse(exchange._extended_fractional_supported["AAPL"])
+        self.assertEqual(Decimal("6000"), exchange._max_notional["AAPL"])
+
+    def test_new_invalid_bbo_does_not_extend_previous_quote_freshness(self):
+        exchange = configured_exchange(trading_required=False)
+        exchange.process_quote_event({"e": "quote", "s": "AAPL", "bp": "100", "ap": "90",
+                                      "T": None, "E": 1_700_000_000_000})
+        self.assertIsNone(exchange.latest_quote("AAPL"))
+        exchange.process_quote_event({"symbol": "AAPL", "bidPrice": "90", "askPrice": "91",
+                                      "requestStartedAt": 1_700_000_000_000})
+        self.assertEqual((Decimal(90), Decimal(91)), exchange.latest_quote("AAPL"))
+        exchange._set_current_timestamp(1_700_000_006)
+        self.assertIsNone(exchange.latest_quote("AAPL"))

@@ -1,0 +1,2175 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"
+    />
+    <meta name="color-scheme" content="light" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>美股交易台 · 交互演示</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --page: #f3f5f1;
+        --paper: #fff;
+        --ink: #142a24;
+        --muted: #536a61;
+        --line: #dce4dd;
+        --green: #096249;
+        --mint: #dbf5e7;
+        --amber: #874c11;
+        --red: #9b3732;
+        --hero: #103c31;
+        --rad: 20px;
+        font-family:
+          Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+        color: var(--ink);
+        background: var(--page);
+        font-size: 15px;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-width: 285px;
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+      }
+      button {
+        cursor: pointer;
+        color: inherit;
+      }
+      button:focus-visible,
+      a:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      summary:focus-visible {
+        outline: 3px solid #187963;
+        outline-offset: 3px;
+      }
+      button:disabled {
+        cursor: not-allowed;
+        opacity: 0.55;
+      }
+      button {
+        border: 0;
+        background: transparent;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      button,
+      input,
+      select {
+        touch-action: manipulation;
+      }
+      strong,
+      b,
+      .num,
+      input {
+        font-variant-numeric: tabular-nums;
+      }
+      .muted,
+      small {
+        color: var(--muted);
+      }
+      .sub {
+        color: var(--muted);
+        font-size: 0.83rem;
+        line-height: 1.5;
+      }
+      .wrap {
+        width: min(100%, 790px);
+        margin: auto;
+        padding: 0 clamp(16px, 4vw, 31px);
+      }
+      .mast {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-top: max(18px, env(safe-area-inset-top));
+        padding-bottom: 18px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .brandmark {
+        height: 35px;
+        width: 35px;
+        border-radius: 11px;
+        background: var(--ink);
+        display: grid;
+        place-items: center;
+        color: #c3f5af;
+      }
+      .brand h1 {
+        font-size: 1.16rem;
+        letter-spacing: -0.03em;
+        line-height: 1.3;
+      }
+      .brand small {
+        display: block;
+        font-size: 0.69rem;
+        letter-spacing: 0.035em;
+        margin-top: 1px;
+      }
+      .mode {
+        min-height: 40px;
+        padding: 6px 10px;
+        border: 1px solid #c8d8cb;
+        border-radius: 100px;
+        background: #f9fcf8;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 0.8rem;
+        font-weight: 650;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        background: #29a675;
+        border-radius: 50%;
+        display: inline-block;
+      }
+      .icon {
+        width: 19px;
+        height: 19px;
+        display: inline-block;
+        vertical-align: middle;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex: none;
+      }
+      main {
+        padding-bottom: calc(96px + env(safe-area-inset-bottom)) !important;
+      }
+      .hero {
+        border-radius: 24px;
+        background: var(--hero);
+        color: white;
+        padding: 22px 22px 16px;
+        position: relative;
+        overflow: hidden;
+      }
+      .hero-top,
+      .between,
+      .sectiontitle,
+      .stockhead,
+      .navinner,
+      .tickethead,
+      .sheetbar,
+      .act,
+      .seg,
+      .oneline {
+        display: flex;
+        align-items: center;
+      }
+      .between,
+      .sectiontitle,
+      .stockhead,
+      .sheetbar,
+      .hero-top,
+      .tickethead {
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .hero-top > span:first-child {
+        color: #c9e5d6;
+        font-size: 0.86rem;
+      }
+      .heromode {
+        font-size: 0.72rem;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        color: #c8e8d7;
+      }
+      .heromode .dot {
+        background: #a4e5a1;
+      }
+      .value {
+        font-size: clamp(35px, 8.5vw, 51px);
+        font-weight: 620;
+        letter-spacing: -0.052em;
+        line-height: 1.22;
+        margin: 6px 0 4px;
+        font-variant-numeric: tabular-nums;
+      }
+      .hero .gain {
+        color: #b9f1a9;
+        font-size: 0.91rem;
+      }
+      .hero small {
+        color: #c0d9c9;
+      }
+      .chart {
+        height: 68px;
+        width: 100%;
+        display: block;
+        margin: 8px 0 3px;
+      }
+      .windows {
+        display: flex;
+        gap: 4px;
+      }
+      .windows button {
+        color: #cee2d3;
+        padding: 5px 9px;
+        border-radius: 9px;
+        min-height: 34px;
+        font-size: 0.76rem;
+      }
+      .windows button[aria-pressed="true"] {
+        background: #346550;
+        color: #fff;
+      }
+      .herobottom {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .herobottom small {
+        font-size: 0.72rem;
+      }
+      .sectiontitle {
+        margin: 23px 1px 10px;
+      }
+      .sectiontitle h2,
+      .pagehead h2 {
+        font-size: 1.19rem;
+        letter-spacing: -0.03em;
+      }
+      .sectiontitle small {
+        font-size: 0.78rem;
+      }
+      .list,
+      .frame {
+        background: var(--paper);
+        border: 1px solid var(--line);
+        border-radius: var(--rad);
+        overflow: hidden;
+      }
+      .stockrow,
+      .orderrow {
+        display: block;
+        background: transparent;
+        text-align: left;
+        width: 100%;
+        padding: 15px 16px;
+      }
+      .stockrow + .stockrow,
+      .orderrow + .orderrow,
+      .quoteline + .quoteline {
+        border-top: 1px solid var(--line);
+      }
+      .stockhead {
+        align-items: center;
+      }
+      .ident {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+      .mark {
+        width: 38px;
+        height: 38px;
+        border-radius: 12px;
+        display: grid;
+        place-items: center;
+        flex: none;
+        font-size: 0.8rem;
+        letter-spacing: -0.06em;
+        font-weight: 750;
+      }
+      .aapl {
+        background: #eaeeea;
+        color: #21342c;
+      }
+      .nvda {
+        background: #e4f3cf;
+        color: #355413;
+      }
+      .msft {
+        background: #e3edff;
+        color: #365880;
+      }
+      .tsla {
+        background: #fae8e3;
+        color: #893e32;
+      }
+      .ident b {
+        display: block;
+        font-size: 0.98rem;
+      }
+      .ident small {
+        display: block;
+        font-size: 0.77rem;
+        margin-top: 2px;
+      }
+      .chev {
+        color: #6d8278;
+      }
+      .stockhead .chev {
+        width: 17px;
+      }
+      .metrics {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        margin: 12px 0 0;
+      }
+      .metrics dt,
+      .stats dt {
+        color: var(--muted);
+        font-size: 0.75rem;
+      }
+      .metrics dd,
+      .stats dd {
+        margin: 3px 0 0;
+        font-weight: 650;
+        line-height: 1.25;
+      }
+      .metrics > div + div {
+        border-left: 1px solid var(--line);
+        padding-left: 12px;
+      }
+      .metrics > div:last-child dd {
+        color: var(--green);
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 14px;
+        padding: 16px;
+        margin: 0;
+      }
+      .nav {
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        z-index: 2;
+        background: rgba(249, 251, 247, 0.97);
+        border-top: 1px solid var(--line);
+        padding-bottom: env(safe-area-inset-bottom);
+      }
+      .navinner {
+        max-width: 680px;
+        margin: auto;
+        justify-content: space-around;
+      }
+      .nav button {
+        min-height: 62px;
+        flex: 1;
+        display: grid;
+        justify-items: center;
+        align-content: center;
+        gap: 3px;
+        font-size: 0.75rem;
+        color: var(--muted);
+        font-weight: 550;
+      }
+      .nav button[aria-current="page"] {
+        color: var(--green);
+        font-weight: 750;
+      }
+      .nav .icon {
+        width: 21px;
+        height: 21px;
+      }
+      .nav button[aria-current="page"] .icon {
+        stroke-width: 2.35;
+      }
+      .pagehead {
+        margin: 5px 1px 17px;
+      }
+      .pagehead h2 {
+        font-size: 1.6rem;
+      }
+      .pagehead p {
+        margin: 5px 0;
+      }
+      .seg {
+        padding: 4px;
+        background: #e6ece5;
+        border-radius: 13px;
+        gap: 3px;
+      }
+      .seg button {
+        flex: 1;
+        min-height: 39px;
+        font-weight: 600;
+        font-size: 0.86rem;
+        border-radius: 10px;
+        color: var(--muted);
+      }
+      .seg button[aria-pressed="true"] {
+        color: var(--ink);
+        background: #fff;
+        box-shadow: 0 1px 4px #172d1a18;
+      }
+      .quoteline {
+        padding: 15px 16px;
+      }
+      .right {
+        text-align: right;
+      }
+      .up {
+        color: var(--green);
+      }
+      .down {
+        color: var(--red);
+      }
+      .act {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .act.end {
+        justify-content: flex-end;
+        margin-top: 9px;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        min-height: 44px;
+        padding: 9px 15px;
+        border-radius: 12px;
+        font-weight: 650;
+        background: #edf2ec;
+        font-size: 0.9rem;
+      }
+      .btn.primary {
+        background: var(--green);
+        color: white;
+      }
+      .btn.danger {
+        color: var(--red);
+        background: #f8e8e5;
+      }
+      .btn.outline {
+        border: 1px solid var(--line);
+        background: white;
+      }
+      .btn.small {
+        min-height: 40px;
+        padding: 7px 14px;
+      }
+      .btn.full,
+      .grow {
+        flex: 1;
+      }
+      .tag {
+        display: inline-flex;
+        align-items: center;
+        font-size: 0.74rem;
+        line-height: 1.1;
+        font-weight: 650;
+        padding: 5px 8px;
+        border-radius: 8px;
+        background: #e9efe8;
+        color: #415b49;
+      }
+      .tag.good {
+        background: var(--mint);
+        color: #166147;
+      }
+      .tag.wait {
+        background: #f8edcf;
+        color: #77510d;
+      }
+      .tag.bad {
+        background: #f8e6e1;
+        color: var(--red);
+      }
+      .orderrow .sub {
+        margin-top: 6px;
+      }
+      .orderrow .oneline {
+        gap: 7px;
+        flex-wrap: wrap;
+      }
+      .empty {
+        padding: 23px 17px;
+        color: var(--muted);
+      }
+      .pagefoot {
+        margin: 14px 2px;
+        font-size: 0.76rem;
+        color: var(--muted);
+        line-height: 1.5;
+      }
+      dialog {
+        width: min(100%, 510px);
+        max-width: 100%;
+        max-height: min(92dvh, 820px);
+        margin: auto auto 0;
+        padding: 0;
+        border: 0;
+        border-radius: 23px 23px 0 0;
+        background: var(--paper);
+        color: var(--ink);
+        box-shadow: 0 -10px 48px #0e29192b;
+        overflow: hidden;
+      }
+      dialog::backdrop {
+        background: #0e251fc2;
+      }
+      body:has(dialog[open]) {
+        overflow: hidden;
+      }
+      .dialoginner {
+        display: flex;
+        flex-direction: column;
+        max-height: min(92dvh, 820px);
+      }
+      .grip {
+        width: 33px;
+        height: 4px;
+        margin: 9px auto 1px;
+        background: #cfdbd1;
+        border-radius: 10px;
+      }
+      .sheetbar {
+        padding: 9px 18px 10px;
+        border-bottom: 1px solid var(--line);
+      }
+      .sheetbar h2 {
+        font-size: 1.09rem;
+      }
+      .iconbtn {
+        width: 40px;
+        height: 40px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        background: #f0f4ef;
+      }
+      .sheetbody {
+        overflow: auto;
+        overscroll-behavior: contain;
+        padding: 16px 19px 18px;
+        scrollbar-gutter: stable;
+      }
+      .sheetbody > section + section,
+      .sheetbody > .sectiontitle {
+        margin-top: 16px;
+      }
+      .sheetfoot {
+        display: flex;
+        gap: 8px;
+        padding: 10px 16px max(12px, env(safe-area-inset-bottom));
+        border-top: 1px solid var(--line);
+        background: #fcfdfb;
+      }
+      .sheetfoot:empty {
+        display: none;
+      }
+      .sheetfoot .btn {
+        flex: 1;
+      }
+      .sheetfoot .btn.primary {
+        flex: 1.65;
+      }
+      .sheetlead {
+        font-size: 1.4rem;
+        margin: 9px 0 3px;
+        letter-spacing: -0.04em;
+      }
+      .info {
+        padding: 10px 12px;
+        background: #eef5ee;
+        border-radius: 12px;
+        color: #375d48;
+        line-height: 1.45;
+        font-size: 0.84rem;
+        margin: 12px 0;
+      }
+      .info.warn {
+        background: #faf2df;
+        color: #74541e;
+      }
+      .kv {
+        margin: 9px 0;
+      }
+      .kv > div {
+        display: grid;
+        grid-template-columns: minmax(90px, 1fr) minmax(0, 1.6fr);
+        gap: 12px;
+        padding: 8px 0;
+        border-bottom: 1px solid #e6ebe5;
+        font-size: 0.87rem;
+      }
+      .kv dt {
+        color: var(--muted);
+      }
+      .kv dd {
+        margin: 0;
+        text-align: right;
+        overflow-wrap: anywhere;
+      }
+      .lot {
+        padding: 12px;
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        margin-top: 9px;
+      }
+      .lot .act {
+        margin-top: 10px;
+      }
+      .field {
+        display: grid;
+        gap: 5px;
+        margin: 13px 0;
+        font-size: 0.88rem;
+        color: var(--ink);
+        font-weight: 600;
+      }
+      .field input,
+      .field select,
+      .search {
+        width: 100%;
+        border: 1px solid #c9d6cc;
+        border-radius: 10px;
+        background: #fbfcfa;
+        color: var(--ink);
+        padding: 11px;
+        font-size: 16px;
+        font-variant-numeric: tabular-nums;
+      }
+      .field small {
+        font-weight: 450;
+      }
+      .field [aria-invalid="true"] {
+        border-color: #b3483f;
+      }
+      .field .error,
+      .error {
+        color: var(--red);
+        font-size: 0.84rem;
+      }
+      .error:empty {
+        display: none;
+      }
+      .cols {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+      .cols .field {
+        min-width: 0;
+      }
+      .divider {
+        border-top: 1px solid var(--line);
+        margin: 14px 0;
+      }
+      .extras {
+        padding: 10px 0;
+      }
+      .extras summary {
+        cursor: pointer;
+        color: var(--green);
+        font-weight: 600;
+        min-height: 32px;
+      }
+      .timeline {
+        padding: 8px 0 0;
+      }
+      .event {
+        margin-left: 5px;
+        border-left: 1px solid var(--line);
+        padding: 0 0 12px 14px;
+        font-size: 0.84rem;
+      }
+      .event:last-child {
+        border: 0;
+      }
+      .event small {
+        margin-right: 8px;
+      }
+      .sr {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (min-width: 650px) {
+        main.wrap {
+          padding-top: 6px;
+        }
+        .mast {
+          padding-top: 24px;
+        }
+        .hero {
+          padding: 24px 27px 16px;
+        }
+        .chart {
+          height: 87px;
+        }
+        .stockrow,
+        .quoteline,
+        .orderrow {
+          padding: 17px 22px;
+        }
+        .metrics {
+          margin-left: 48px;
+        }
+        .nav {
+          border: 1px solid var(--line);
+          border-radius: 19px;
+          bottom: 16px;
+          left: 50%;
+          right: auto;
+          transform: translateX(-50%);
+          width: min(470px, 75%);
+          box-shadow: 0 5px 22px #223a2714;
+        }
+        .nav button {
+          min-height: 54px;
+        }
+        dialog {
+          margin: auto;
+          border-radius: 22px;
+        }
+        .grip {
+          display: none;
+        }
+      }
+      @media (max-width: 350px) {
+        .wrap {
+          padding-left: 12px;
+          padding-right: 12px;
+        }
+        .hero {
+          padding: 17px;
+        }
+        .sheetbody {
+          padding: 12px;
+        }
+        .metrics > div + div {
+          padding-left: 7px;
+        }
+        .colsplit {
+          display: block;
+        }
+      }
+      dialog,
+      .dialoginner {
+        max-height: var(--sheet-height, min(92dvh, 820px));
+      }
+      @media (max-width: 649px) {
+        dialog {
+          bottom: var(--keyboard-gap, 0px);
+        }
+      }
+      .sheetbar,
+      .sheetfoot,
+      .grip {
+        flex-shrink: 0;
+      }
+      .sheetbody {
+        min-height: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="wrap mast">
+      <div class="brand">
+        <div class="brandmark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="27" height="27">
+            <g fill="currentColor" transform="skewX(-16)">
+              <path d="M8 17h4v8H8zM15 11h4v14h-4zM22 6h4v19h-4z" />
+            </g>
+          </svg>
+        </div>
+        <div>
+          <h1>美股交易台</h1>
+          <small>独立演示 · 样例数据</small>
+        </div>
+      </div>
+      <button
+        id="modeBtn"
+        data-testid="mode"
+        class="mode"
+        aria-label="演示设置"
+      ></button>
+    </header>
+    <main class="wrap" id="page"></main>
+    <nav class="nav" aria-label="主要功能">
+      <div class="navinner" id="nav"></div>
+    </nav>
+    <dialog id="sheet" aria-labelledby="sheetTitle">
+      <div class="dialoginner">
+        <div class="grip"></div>
+        <header class="sheetbar">
+          <h2 id="sheetTitle"></h2>
+          <button
+            type="button"
+            class="iconbtn"
+            id="dismiss"
+            aria-label="关闭"
+          ></button>
+        </header>
+        <div class="sheetbody" id="sheetBody"></div>
+        <footer class="sheetfoot" id="sheetFoot"></footer>
+      </div>
+    </dialog>
+    <div id="ann" class="sr" role="status" aria-live="polite"></div>
+    <script>
+      "use strict";
+      // All balances, quotes, receipts and controls in this document are simulated locally.
+      const $ = (id) => document.getElementById(id);
+      const escapeHtml = (value) =>
+        String(value ?? "—").replace(
+          /[&<>"']/g,
+          (c) =>
+            ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;",
+            })[c],
+        );
+      const icons = {
+        holdings:
+          '<path d="M3 8h17v11H3zM3 8l13-4v4"/><path d="M15 12h5v4h-5z"/>',
+        market: '<path d="M3 18V5m0 13h18M6 14l5-6 3 3 6-7"/>',
+        orders: '<path d="M5 3h13v18l-3-2-3 2-3-2-4 2zM8 8h7M8 12h7"/>',
+        right: '<path d="m9 5 7 7-7 7"/>',
+        down: '<path d="m6 9 6 6 6-6"/>',
+        close: '<path d="M6 6l12 12M18 6 6 18"/>',
+        timer: '<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
+        check: '<path d="m4 12 5 5L20 6"/>',
+      };
+      const icon = (name, cls = "") =>
+        `<svg aria-hidden="true" class="icon ${cls}" viewBox="0 0 24 24">${icons[name] || ""}</svg>`;
+      const quotes = {
+        AAPL: { name: "苹果", mark: "Ap", price: 193.25, change: 1.53 },
+        NVDA: { name: "英伟达", mark: "Nv", price: 138.46, change: 2.18 },
+        MSFT: { name: "微软", mark: "Ms", price: 421.38, change: -0.64 },
+        TSLA: { name: "特斯拉", mark: "Ts", price: 248.31, change: -1.12 },
+      };
+      const money = (n) =>
+        Number(n).toLocaleString("en-US", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+      const qty = (n) =>
+        Number(n).toLocaleString("en-US", { maximumFractionDigits: 6 });
+      const round = (n) => Math.round(n * 1e6) / 1e6;
+      const stamp = (t) =>
+        new Date(t).toLocaleString("zh-CN", {
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        });
+      const time = (t) =>
+        new Date(t).toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        });
+      const phases = { open: "正常交易", closed: "已闭市" };
+      const stateName = {
+        ready: "待确认",
+        shadow: "只读预检",
+        expired: "预检过期",
+        replaced: "预检已替换",
+        queued: "已排队",
+        accepted: "已受理",
+        partial: "部分成交",
+        done: "已完成",
+        unknown: "待核对",
+        canceled: "已撤销",
+        protecting: "待启动保护",
+        protected: "保护已启动",
+      };
+      const actions = {
+        buy: "买入",
+        sell: "卖出",
+        adopt: "设置自动退出",
+        reduce: "减仓",
+        close: "平仓",
+        cancel: "撤销委托",
+      };
+      const storageKey = "stocks.offline.demo.v1";
+      function read(key, storage) {
+        try {
+          return JSON.parse(window[storage].getItem(key));
+        } catch {
+          return null;
+        }
+      }
+      function persist() {
+        try {
+          localStorage.setItem(storageKey, JSON.stringify(db));
+        } catch {}
+      }
+      function persistView() {
+        try {
+          sessionStorage.setItem(storageKey + ".view", JSON.stringify(ui));
+        } catch {}
+      }
+      function event(row, text) {
+        row.events ??= [];
+        row.events.push({ at: Date.now(), text });
+      }
+      function firstState() {
+        const now = Date.now();
+        const rows = [
+          {
+            id: "D-0103",
+            action: "buy",
+            s: "NVDA",
+            kind: "market",
+            amount: 100,
+            shares: 0.72223,
+            price: 138.46,
+            phase: "open",
+            state: "unknown",
+            actual: "accepted",
+            filled: 0,
+            created: now - 7 * 60000,
+          },
+          {
+            id: "D-0102",
+            action: "buy",
+            s: "AAPL",
+            kind: "limit",
+            amount: 1,
+            shares: 1,
+            price: 193,
+            phase: "open",
+            state: "partial",
+            filled: 0.4,
+            created: now - 19 * 60000,
+          },
+          {
+            id: "D-0101",
+            action: "buy",
+            s: "MSFT",
+            kind: "limit",
+            amount: 1,
+            shares: 1,
+            price: 415,
+            phase: "closed",
+            state: "queued",
+            filled: 0,
+            created: now - 36 * 60000,
+          },
+        ];
+        rows.forEach((o) => {
+          o.mode = "LIVE";
+          o.events = [{ at: o.created, text: stateName[o.state] }];
+        });
+        return {
+          v: 1,
+          mode: "LIVE",
+          phase: "open",
+          reply: "normal",
+          cash: 12642.85,
+          epoch: 1,
+          seq: 103,
+          observed: now,
+          positions: {
+            AAPL: { total: 3, available: 3 },
+            NVDA: { total: 12.5, available: 12 },
+            MSFT: { total: 4, available: 3.5 },
+          },
+          lots: [
+            {
+              id: "A-01",
+              s: "AAPL",
+              shares: 1,
+              cost: 184,
+              stop: 3,
+              days: 14,
+              take: 7,
+            },
+            {
+              id: "N-01",
+              s: "NVDA",
+              shares: 6,
+              cost: 132,
+              stop: 4,
+              days: 21,
+              take: 10,
+            },
+          ],
+          orders: rows,
+          fills: [
+            {
+              id: "F-0102-1",
+              order: "D-0102",
+              s: "AAPL",
+              action: "buy",
+              amount: 0.4,
+              price: 193,
+              t: now - 17 * 60000,
+            },
+          ],
+        };
+      }
+      let db = read(storageKey, "localStorage") || firstState();
+      if (db.v !== 1 || !Array.isArray(db.orders)) db = firstState();
+      let ui = read(storageKey + ".view", "sessionStorage") || {
+        tab: "holdings",
+        filter: "委托",
+        win: "24h",
+        view: null,
+        search: "",
+      };
+      if (!["holdings", "market", "orders"].includes(ui.tab))
+        ui.tab = "holdings";
+      let returnFocus = null;
+      const oid = (id) => db.orders.find((o) => o.id === id);
+      const getLot = (id) => db.lots.find((l) => l.id === id);
+      const holdings = (s) => db.positions[s] || { total: 0, available: 0 };
+      const lots = (s) =>
+        db.lots.filter((l) => l.s === s && l.shares > 0.0000001);
+      const running = (o) =>
+        ["queued", "accepted", "partial", "unknown", "protecting"].includes(
+          o.state,
+        );
+      const pendingSells = (lot) =>
+        db.orders
+          .filter(
+            (o) =>
+              running(o) &&
+              o.lot === lot &&
+              ["sell", "reduce", "close"].includes(o.action),
+          )
+          .reduce((n, o) => n + o.shares - o.filled, 0);
+      const lotFree = (l) => Math.max(0, round(l.shares - pendingSells(l.id)));
+      const managed = (s) => round(lots(s).reduce((n, l) => n + l.shares, 0));
+      const robot = (s) =>
+        Math.min(
+          holdings(s).available,
+          round(lots(s).reduce((n, l) => n + lotFree(l), 0)),
+        );
+      const adoptFree = (s) =>
+        round(
+          Math.max(
+            0,
+            holdings(s).available -
+              managed(s) -
+              db.orders
+                .filter((o) => o.s === s && o.action === "adopt" && running(o))
+                .reduce((n, o) => n + o.shares, 0),
+          ),
+        );
+      const activeCash = () =>
+        Math.max(
+          0,
+          db.cash -
+            db.orders
+              .filter((o) => o.action === "buy" && running(o))
+              .reduce((n, o) => n + (o.shares - o.filled) * o.price * 1.001, 0),
+        );
+      const equity = () =>
+        db.cash +
+        Object.entries(db.positions).reduce(
+          (n, [s, p]) => n + p.total * quotes[s].price,
+          0,
+        );
+      const marketPrice = (s, buy) =>
+        +(quotes[s].price + (buy ? 0.02 : -0.02)).toFixed(2);
+      function expire() {
+        let changed = false;
+        for (const o of db.orders)
+          if (
+            o.state === "ready" &&
+            (o.expires <= Date.now() || o.epoch !== db.epoch)
+          ) {
+            o.state = "expired";
+            event(o, "预检已过期，请重新预检");
+            changed = true;
+          }
+        if (changed) persist();
+      }
+      function fmtRule(o) {
+        return `止损 ${qty(o.stop)}% · ${qty(o.days)} 天${o.take ? ` · 止盈 ${qty(o.take)}%` : ""}${o.trailing ? ` · 追踪 ${qty(o.trailing)}% / ${qty(o.delta)}%` : ""}`;
+      }
+      function kv(pairs) {
+        return (
+          '<dl class="kv">' +
+          pairs
+            .filter(([, v]) => v != null)
+            .map(
+              ([k, v]) =>
+                `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`,
+            )
+            .join("") +
+          "</dl>"
+        );
+      }
+      function tag(st) {
+        const tone = ["done", "protected", "accepted", "partial"].includes(st)
+          ? "good"
+          : ["queued", "unknown", "ready", "protecting"].includes(st)
+            ? "wait"
+            : "";
+        return `<span class="tag ${tone}">${stateName[st] || "未确认"}</span>`;
+      }
+      function identity(s) {
+        const q = quotes[s];
+        return `<div class="ident"><span class="mark ${s.toLowerCase()}" aria-hidden="true">${q.mark}</span><span><b>${s}</b><small>${q.name}</small></span></div>`;
+      }
+      function btn(label, cmd, cl = "outline", attrs = "") {
+        return `<button type="button" class="btn ${cl}" data-cmd="${cmd}" ${attrs}>${escapeHtml(label)}</button>`;
+      }
+      function metric(k, v) {
+        return `<div><dt>${k}</dt><dd>${v}</dd></div>`;
+      }
+      function title(t, r = "") {
+        return `<div class="sectiontitle"><h2>${t}</h2><small>${r}</small></div>`;
+      }
+      function orderTitle(o) {
+        return o.action === "adopt" ? "自动退出" : actions[o.action] || "委托";
+      }
+      // SCREENS
+      function drawChart() {
+        const c = $("chart");
+        if (!c) return;
+        const box = c.getBoundingClientRect(),
+          ratio = window.devicePixelRatio || 1,
+          w = box.width,
+          h = box.height;
+        if (!w || !h) return;
+        c.width = w * ratio;
+        c.height = h * ratio;
+        const ctx = c.getContext("2d");
+        ctx.scale(ratio, ratio);
+        const series = {
+          "4h": [
+            21, 19, 26, 23, 28, 25, 34, 31, 38, 35, 36, 43, 38, 44, 43, 50, 48,
+            51,
+          ],
+          "24h": [
+            12, 20, 18, 21, 19, 28, 25, 27, 21, 26, 23, 33, 30, 35, 34, 44, 39,
+            43, 36, 42, 40, 47, 44, 52,
+          ],
+          "7d": [
+            21, 17, 24, 28, 21, 29, 26, 34, 32, 36, 23, 31, 27, 41, 39, 43, 36,
+            48, 52, 47, 55,
+          ],
+        }[ui.win] || [1, 2, 3];
+        const lo = Math.min(...series) - 5,
+          hi = Math.max(...series) + 4,
+          xy = series.map((v, i) => [
+            (i * (w - 8)) / (series.length - 1) + 2,
+            h - 4 - ((v - lo) / (hi - lo)) * (h - 8),
+          ]);
+        ctx.strokeStyle = "rgba(197,229,205,.13)";
+        ctx.setLineDash([3, 5]);
+        for (const y of [0.25, 0.65]) {
+          ctx.beginPath();
+          ctx.moveTo(0, h * y);
+          ctx.lineTo(w, h * y);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        const grad = ctx.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0, "rgba(168,231,144,.28)");
+        grad.addColorStop(1, "rgba(168,231,144,0)");
+        ctx.beginPath();
+        xy.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+        ctx.lineTo(w - 6, h);
+        ctx.lineTo(2, h);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.beginPath();
+        xy.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+        ctx.strokeStyle = "#b2eea0";
+        ctx.lineWidth = 2.6;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(...xy.at(-1), 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#cafeb8";
+        ctx.fill();
+      }
+      function home() {
+        const v = equity(),
+          gain = { "4h": 42.13, "24h": 138.68, "7d": 318.54 }[ui.win] || 138.68;
+        const list = Object.entries(db.positions)
+          .filter(([, p]) => p.total > 0)
+          .map(
+            ([s, p]) =>
+              `<button type="button" class="stockrow" data-cmd="holding:${s}" aria-label="查看 ${s} 持仓"><div class="stockhead">${identity(s)}${icon("right", "chev")}</div><dl class="metrics">${metric("账户持有", qty(p.total))}${metric("币安可用", qty(p.available))}${metric("机器人可卖", qty(robot(s)))}</dl></button>`,
+          )
+          .join("");
+        return `<section class="hero" aria-label="样例账户权益"><div class="hero-top"><span>账户总权益 · USDC</span><span class="heromode"><span class="dot"></span>${phases[db.phase]}</span></div><div class="value">$${money(v)}</div><div class="gain">↗ +${money(gain)} <small>（+${((gain / (v - gain)) * 100).toFixed(2)}%）</small></div><canvas id="chart" class="chart" role="img" aria-label="${ui.win} 样例权益走势"></canvas><div class="herobottom"><div class="windows" aria-label="权益区间">${["4h", "24h", "7d"].map((x) => `<button data-cmd="window:${x}" aria-pressed="${ui.win === x}">${x}</button>`).join("")}</div><small>区间权益变化</small></div></section>${title("我的持仓", "单位：股")}<div class="list">${list || '<p class="empty">当前没有股票持仓。</p>'}</div>${title("资金概览")}<div class="frame"><dl class="stats">${metric("现金余额（USDC）", money(db.cash))}${metric("可用预算（USDC）", money(activeCash()))}</dl></div>`;
+      }
+      function quoteRows(q = "") {
+        const str = q.toLowerCase();
+        return (
+          Object.entries(quotes)
+            .filter(([s, v]) => (s + v.name).toLowerCase().includes(str))
+            .map(
+              ([s, v]) =>
+                `<article class="quoteline"><div class="stockhead">${identity(s)}<div class="right"><b class="num">${money(v.price)}</b><div class="${v.change >= 0 ? "up" : "down"} sub">${v.change >= 0 ? "+" : ""}${v.change.toFixed(2)}%</div></div></div><div class="act end">${btn("买入", "ticket:buy:" + s, "small primary", `aria-label="买入 ${s}"`)}${btn("卖出", "ticket:sell:" + s, "small outline", `aria-label="卖出 ${s}"`)}</div></article>`,
+            )
+            .join("") || '<div class="empty">没有匹配的股票。</div>'
+        );
+      }
+      function market() {
+        return `<div class="pagehead"><h2>行情</h2><p class="sub">样例报价 · USD / 股 · ${phases[db.phase]}</p></div><input class="search" id="quoteSearch" type="search" aria-label="搜索股票" placeholder="搜索股票名称或代码" value="${escapeHtml(ui.search || "")}">${title("股票报价", time(db.observed) + " 采集")}<div class="list" id="quoteRows">${quoteRows(ui.search)}</div>`;
+      }
+      function orderRow(o) {
+        return `<button class="orderrow" type="button" data-cmd="receipt:${o.id}"><div class="between"><div class="oneline"><b>${o.s} · ${orderTitle(o)}</b>${tag(o.state)}</div>${icon("right", "chev")}</div><p class="sub">${o.state === "partial" ? `已成交 ${qty(o.filled)} 股 · 剩余 ${qty(o.shares - o.filled)} 股` : o.state === "queued" ? `等待${o.kind === "limit" ? "盘前、正常或盘后交易" : "正常交易时段"}` : o.action === "adopt" ? `${qty(o.shares)} 股 · ${fmtRule(o)}` : o.action === "cancel" ? `原委托 ${o.target}` : o.kind === "market" && o.action === "buy" ? `${money(o.amount)} USDC 市价预算` : `${qty(o.shares)} 股 · ${o.kind === "limit" ? "限价 " + money(o.price) : "市价"}`}</p><p class="sub">${o.id} · ${stamp(o.created)} · 模拟 ${o.mode}</p></button>`;
+      }
+      function orders() {
+        const previews = ["shadow", "ready", "expired", "replaced"];
+        const rows =
+          ui.filter === "成交"
+            ? db.fills
+                .slice()
+                .reverse()
+                .map(
+                  (f) =>
+                    `<button class="orderrow" data-cmd="receipt:${f.order}"><div class="between"><b>${f.s} · ${actions[f.action]}</b><b>${qty(f.amount)} 股</b></div><p class="sub">成交价 ${money(f.price)} USD · ${stamp(f.t)} · ${f.order}</p></button>`,
+                )
+            : db.orders
+                .filter((o) =>
+                  ui.filter === "待确认"
+                    ? previews.includes(o.state)
+                    : !previews.includes(o.state),
+                )
+                .map(orderRow);
+        return `<div class="pagehead"><h2>订单</h2><p class="sub">查看预检、委托与逐笔成交。</p></div><div class="seg" aria-label="订单类型">${["待确认", "委托", "成交"].map((t) => `<button data-cmd="filter:${t}" aria-pressed="${ui.filter === t}">${t}</button>`).join("")}</div>${title(ui.filter === "成交" ? "成交记录" : ui.filter === "待确认" ? "预检记录" : "委托记录", rows.length + " 笔")}<div class="list">${rows.join("") || '<p class="empty">当前没有此类记录。</p>'}</div>`;
+      }
+      function paintPage() {
+        expire();
+        $("modeBtn").innerHTML =
+          `<span class="dot"></span>${db.mode === "SHADOW" ? "SHADOW 只读" : "模拟 LIVE"} ${icon("down")}`;
+        $("nav").innerHTML = Object.entries({
+          holdings: "持仓",
+          market: "行情",
+          orders: "订单",
+        })
+          .map(
+            ([k, label]) =>
+              `<button type="button" data-cmd="tab:${k}" data-testid="tab-${k}" ${ui.tab === k ? 'aria-current="page"' : ""}>${icon(k)}${label}</button>`,
+          )
+          .join("");
+        $("page").innerHTML =
+          ui.tab === "holdings"
+            ? home()
+            : ui.tab === "market"
+              ? market()
+              : orders();
+        requestAnimationFrame(drawChart);
+      }
+      function sheet(titleText, body, footer = "") {
+        const el = $("sheet");
+        if (!el.open) {
+          returnFocus = document.activeElement;
+          el.showModal();
+        }
+        $("sheetTitle").textContent = titleText;
+        $("sheetBody").innerHTML = body;
+        $("sheetFoot").innerHTML = footer;
+        $("sheetBody").scrollTop = 0;
+      }
+      function holding(s) {
+        const p = holdings(s),
+          l = lots(s);
+        sheet(
+          "持仓明细",
+          `${identity(s)}<dl class="metrics">${metric("账户持有", qty(p.total))}${metric("币安可用", qty(p.available))}${metric("机器人可卖", qty(robot(s)))}</dl>${kv(
+            [
+              ["冻结 / 锁定", qty(p.total - p.available) + " 股"],
+              ["采集时间", stamp(db.observed) + " · 演示"],
+              ["可设置自动退出", qty(adoptFree(s)) + " 股"],
+            ],
+          )}${title("管理批次", l.length + " 批")}${l.map((lot) => `<div class="lot"><div class="between"><b>批次 ${lot.id}</b><span class="tag good">保护已启动</span></div><div class="sub">管理 ${qty(lot.shares)} 股 · 可卖 ${qty(Math.min(lotFree(lot), robot(s)))} 股</div><div class="sub">${fmtRule(lot)}</div><div class="act">${btn("减仓", `ticket:reduce:${s}:${lot.id}`, "small outline")}${btn("平仓", `ticket:close:${s}:${lot.id}`, "small danger")}</div></div>`).join("") || '<p class="sub">目前没有已纳管批次。</p>'}`,
+          btn("买入", `ticket:buy:${s}`, "outline") +
+            btn(
+              "设置自动退出",
+              `ticket:adopt:${s}`,
+              "primary",
+              adoptFree(s) <= 0 ? "disabled" : "",
+            ),
+        );
+      }
+      function field(name, label, value, hint = "") {
+        return `<label class="field" for="field-${name}">${label}<input type="text" inputmode="decimal" autocomplete="off" id="field-${name}" name="${name}" value="${escapeHtml(value || "")}">${hint ? `<small>${escapeHtml(hint)}</small>` : ""}<span class="error" id="err-${name}"></span></label>`;
+      }
+      function setView(v) {
+        ui.view = v;
+        persistView();
+        paintSheet();
+      }
+      function closeView() {
+        ui.view = null;
+        persistView();
+        if ($("sheet").open) $("sheet").close();
+        paintPage();
+        const originalCommand = returnFocus?.dataset.cmd;
+        const trigger =
+          returnFocus?.isConnected && returnFocus !== document.body
+            ? returnFocus
+            : originalCommand &&
+              document.querySelector(
+                `[data-cmd="${CSS.escape(originalCommand)}"]`,
+              );
+        (trigger || document.querySelector('nav [aria-current="page"]'))?.focus(
+          { preventScroll: true },
+        );
+      }
+      function newTicket(action, s, lot) {
+        const owned = lots(s).find((l) => lotFree(l) > 0);
+        if (!quotes[s]) return;
+        setView({
+          type: "ticket",
+          d: {
+            action,
+            s,
+            kind: ["buy", "sell"].includes(action) ? "limit" : "market",
+            lot:
+              lot ||
+              (["sell", "reduce", "close"].includes(action) ? owned?.id : "") ||
+              "",
+            amount: "",
+            price: "",
+            cost: "",
+            stop: "",
+            days: "",
+            take: "",
+            trailing: "",
+            delta: "",
+            extras: false,
+          },
+        });
+      }
+      function sideField(d) {
+        const l = getLot(d.lot),
+          p = holdings(d.s);
+        if (d.action === "adopt")
+          return `<p class="info">可纳管 ${qty(adoptFree(d.s))} 股 · 已管理 ${qty(managed(d.s))} 股</p>`;
+        if (["sell", "reduce", "close"].includes(d.action)) {
+          const choice =
+            d.action === "sell"
+              ? `<label class="field">出售批次<select name="lot">${
+                  lots(d.s)
+                    .map(
+                      (l) =>
+                        `<option ${l.id === d.lot ? "selected" : ""} value="${l.id}">${l.id} · 可卖 ${qty(Math.min(lotFree(l), p.available))} 股</option>`,
+                    )
+                    .join("") || '<option value="">无可卖批次</option>'
+                }</select></label>`
+              : "";
+          return `${choice}<p class="info">${l ? `批次 ${l.id} · 可卖 ${qty(Math.min(lotFree(l), p.available))} 股` : "暂无可卖管理批次，请先为已有股票设置自动退出。"}</p>`;
+        }
+        return `<p class="info">可用预算 ${money(activeCash())} USDC</p>`;
+      }
+      function ticket(d) {
+        const adopt = d.action === "adopt",
+          trade = ["buy", "sell"].includes(d.action),
+          budget = d.action === "buy" && d.kind === "market",
+          close = d.action === "close";
+        const types = trade
+          ? `<div class="seg" aria-label="委托方式">${["limit", "market"].map((k) => `<button type="button" data-cmd="kind:${k}" aria-pressed="${d.kind === k}">${k === "limit" ? "限价" : "市价"}</button>`).join("")}</div>`
+          : "";
+        const body = `<div class="tickethead">${identity(d.s)}<span class="tag">${db.mode === "SHADOW" ? "SHADOW 只读" : "模拟 LIVE"}</span></div>${sideField(d)}<form id="ticketFields" novalidate>${types}${close ? `<p class="info warn">平仓范围为此批次全部可卖股数。</p>` : field("amount", adopt ? "纳管股数" : budget ? "买入预算（USDC）" : "股数", d.amount)}${trade && d.kind === "limit" ? field("price", "每股限价（USD）", d.price, `买一 ${money(marketPrice(d.s, false))} · 卖一 ${money(marketPrice(d.s, true))}`) : ""}${adopt ? `${field("cost", "每股成本（USDC）", d.cost)}<div class="cols">${field("stop", "止损（%）", d.stop)}${field("days", "期限（天）", d.days)}</div><details class="extras" id="optional" ${d.extras ? "open" : ""}><summary>止盈与追踪止盈（可选）</summary>${field("take", "止盈（%）", d.take)}<div class="cols">${field("trailing", "追踪启动（%）", d.trailing)}${field("delta", "追踪回撤（%）", d.delta)}</div></details><p class="info warn">保护启动后，触发退出条件时可卖出本批股票。</p>` : ""}<p class="error" id="formError" role="alert"></p></form>`;
+        const lab = adopt
+          ? "复核自动退出"
+          : d.action === "close"
+            ? "复核平仓"
+            : d.action === "reduce"
+              ? "复核减仓"
+              : d.action === "buy"
+                ? "复核买单"
+                : "复核卖单";
+        sheet(
+          actions[d.action],
+          body,
+          btn(lab, "review", "primary", `data-testid="review"`),
+        );
+      }
+      // WORKFLOW
+      function issueId() {
+        return "D-" + String(++db.seq).padStart(4, "0");
+      }
+      function build(d) {
+        const issue = (name, msg) => {
+          const e = new Error(msg);
+          e.field = name;
+          throw e;
+        };
+        const n = (
+          name,
+          label,
+          { percent = false, integer = false, optional = false } = {},
+        ) => {
+          const str = String(d[name] ?? "").trim();
+          if (!str && optional) return null;
+          if (
+            !/^(?:\d+(?:\.\d{1,6})?|\.\d{1,6})$/.test(str) ||
+            !Number.isFinite(+str) ||
+            +str <= 0 ||
+            +str > 1e9
+          )
+            issue(name, `请输入有效${label}，最多六位小数。`);
+          if (percent && +str >= 100) issue(name, `${label}须低于 100%。`);
+          if (integer && (!Number.isInteger(+str) || +str > 365))
+            issue(name, "请输入 1 至 365 的整天数。");
+          return +str;
+        };
+        const p = {
+          action: d.action,
+          s: d.s,
+          lot: d.lot || "",
+          kind: d.kind,
+          mode: db.mode,
+          phase: db.phase,
+          epoch: db.epoch,
+          created: Date.now(),
+          expires: Date.now() + 300000,
+          filled: 0,
+        };
+        const own = getLot(p.lot),
+          max = own && own.s === p.s ? Math.min(robot(p.s), lotFree(own)) : 0;
+        if (p.action === "adopt") {
+          p.shares = p.amount = n("amount", "股数");
+          if (p.shares > adoptFree(p.s))
+            issue("amount", `最多可纳管 ${qty(adoptFree(p.s))} 股。`);
+          p.cost = n("cost", "每股成本");
+          p.stop = n("stop", "止损", { percent: true });
+          p.days = n("days", "期限", { integer: true });
+          p.take = n("take", "止盈", { percent: true, optional: true });
+          p.trailing = n("trailing", "追踪启动", {
+            percent: true,
+            optional: true,
+          });
+          p.delta = n("delta", "追踪回撤", { percent: true, optional: true });
+          if (!!p.trailing !== !!p.delta)
+            issue(
+              p.trailing ? "delta" : "trailing",
+              "请同时填写追踪启动和回撤。",
+            );
+          p.price = marketPrice(p.s, false);
+          return p;
+        }
+        p.price =
+          d.kind === "limit"
+            ? n("price", "限价")
+            : marketPrice(p.s, d.action === "buy");
+        if (d.action === "close") {
+          if (!max) issue("amount", "该批次已无可卖股数。");
+          p.shares = p.amount = max;
+        } else {
+          p.amount = n(
+            "amount",
+            d.action === "buy" && d.kind === "market" ? "预算" : "股数",
+          );
+          p.shares =
+            d.action === "buy" && d.kind === "market"
+              ? Math.floor((p.amount / p.price) * 1e6) / 1e6
+              : p.amount;
+        }
+        if (p.shares <= 0) issue("amount", "当前预算不足以买入最小股数。");
+        if (
+          d.action === "buy" &&
+          p.shares * p.price * 1.001 > activeCash() + 1e-7
+        )
+          issue(
+            "amount",
+            `预计金额和费用超过可用 ${money(activeCash())} USDC。`,
+          );
+        if (d.action !== "buy" && p.shares > max)
+          issue("amount", `该批次最多可卖 ${qty(max)} 股。`);
+        return p;
+      }
+      function announceError(err) {
+        $("ticketFields")
+          ?.querySelectorAll("[aria-invalid]")
+          .forEach((x) => x.removeAttribute("aria-invalid"));
+        $("ticketFields")
+          ?.querySelectorAll(".error")
+          .forEach((x) => (x.textContent = ""));
+        const input = document.querySelector(
+            `[name="${err.field || "amount"}"]`,
+          ),
+          holder = $("err-" + err.field);
+        if (input && holder) {
+          const details = input.closest("details");
+          if (details) details.open = true;
+          holder.textContent = err.message;
+          input.setAttribute("aria-invalid", "true");
+          input.setAttribute("aria-describedby", holder.id);
+          input.focus();
+          requestAnimationFrame(() =>
+            input.scrollIntoView({ block: "center" }),
+          );
+        } else if ($("formError")) $("formError").textContent = err.message;
+      }
+      function review() {
+        const d = ui.view?.d;
+        if (!d || ui.view.type !== "ticket") return;
+        let p;
+        try {
+          p = build(d);
+        } catch (e) {
+          announceError(e);
+          return;
+        }
+        const old = oid(d.previous);
+        if (old?.state === "ready") {
+          old.state = "replaced";
+          event(old, "参数已重新预检");
+        }
+        const row = {
+          ...p,
+          id: issueId(),
+          state: db.mode === "SHADOW" ? "shadow" : "ready",
+          draft: { ...d },
+          events: [],
+        };
+        event(row, stateName[row.state]);
+        db.orders.unshift(row);
+        persist();
+        setView({ type: "receipt", id: row.id });
+        paintPage();
+      }
+      function previewCancel(id) {
+        const target = oid(id);
+        if (
+          !target ||
+          !["accepted", "partial", "queued"].includes(target.state)
+        )
+          return;
+        const existing = db.orders.find(
+          (o) =>
+            o.action === "cancel" && o.target === id && o.state === "ready",
+        );
+        if (existing) {
+          setView({ type: "receipt", id: existing.id });
+          return;
+        }
+        const o = {
+          id: issueId(),
+          action: "cancel",
+          s: target.s,
+          mode: db.mode,
+          epoch: db.epoch,
+          kind: target.kind,
+          phase: db.phase,
+          price: target.price,
+          shares: round(target.shares - target.filled),
+          filled: 0,
+          target: id,
+          created: Date.now(),
+          expires: Date.now() + 300000,
+          state: db.mode === "SHADOW" ? "shadow" : "ready",
+          events: [],
+        };
+        event(o, stateName[o.state]);
+        db.orders.unshift(o);
+        persist();
+        setView({ type: "receipt", id: o.id });
+        paintPage();
+      }
+      function confirm(id) {
+        expire();
+        const o = oid(id);
+        if (
+          !o ||
+          o.state !== "ready" ||
+          o.epoch !== db.epoch ||
+          o.mode !== "LIVE" ||
+          db.mode !== "LIVE"
+        ) {
+          paintPage();
+          paintSheet();
+          return;
+        }
+        if (o.action === "cancel") {
+          const target = oid(o.target);
+          if (
+            !target ||
+            !["queued", "accepted", "partial"].includes(target.state)
+          ) {
+            o.state = "expired";
+            event(o, "原委托状态已变化，请重新复核");
+            persist();
+            paintPage();
+            paintSheet();
+            return;
+          }
+        } else {
+          try {
+            const validated = build(o.draft);
+            if (o.action === "close" && validated.shares !== o.shares)
+              throw new Error("批次股数已有变化，请重新预检。");
+          } catch (e) {
+            o.state = "expired";
+            event(o, e.message);
+            persist();
+            paintPage();
+            paintSheet();
+            return;
+          }
+        }
+        const next =
+          o.action === "cancel"
+            ? "done"
+            : o.action === "adopt"
+              ? "protecting"
+              : db.phase === "closed"
+                ? "queued"
+                : "accepted";
+        o.actual = next;
+        o.state = db.reply === "timeout" ? "unknown" : next;
+        event(o, stateName[o.state]);
+        if (o.action === "cancel") {
+          const target = oid(o.target);
+          target.state = "canceled";
+          event(target, `已撤销剩余委托 · ${o.id}`);
+        }
+        if (db.reply === "timeout") db.reply = "normal";
+        persist();
+        ui.filter = "委托";
+        ui.tab = "orders";
+        persistView();
+        paintPage();
+        paintSheet();
+      }
+      function check(id) {
+        const o = oid(id);
+        if (!o || o.state !== "unknown") return;
+        o.state = o.actual || "accepted";
+        event(o, "按原编号核对 · " + stateName[o.state]);
+        if (o.action === "cancel" && o.state === "done") {
+          const target = oid(o.target);
+          if (target && running(target)) {
+            target.state = "canceled";
+            event(target, "已撤销剩余委托");
+          }
+        }
+        persist();
+        paintPage();
+        paintSheet();
+      }
+      function advance(id, kind) {
+        const o = oid(id);
+        if (!o || db.mode !== "LIVE") return;
+        if (o.state === "protecting") {
+          db.lots.push({
+            id: "L-" + o.id.slice(2),
+            s: o.s,
+            shares: o.shares,
+            cost: o.cost,
+            stop: o.stop,
+            days: o.days,
+            take: o.take,
+            trailing: o.trailing,
+            delta: o.delta,
+          });
+          o.state = "protected";
+          event(o, "保护已启动，批次 L-" + o.id.slice(2));
+        } else if (o.state === "queued") {
+          if (db.phase !== "open") return;
+          o.state = "accepted";
+          event(o, "进入正常时段，已受理");
+        } else if (["accepted", "partial"].includes(o.state)) {
+          const left = round(o.shares - o.filled),
+            delta =
+              kind === "part" && left > 0.000001
+                ? Math.max(0.000001, Math.floor(left * 0.4 * 1e6) / 1e6)
+                : left;
+          if (delta <= 0) return;
+          const pos = (db.positions[o.s] ??= { total: 0, available: 0 });
+          const sell = o.action !== "buy";
+          if (sell) {
+            const l = getLot(o.lot);
+            if (!l || l.shares < delta || pos.available < delta) return;
+            l.shares = round(l.shares - delta);
+          }
+          pos.total = round(pos.total + (sell ? -delta : delta));
+          pos.available = round(pos.available + (sell ? -delta : delta));
+          const amt = delta * o.price;
+          db.cash = round(db.cash + (sell ? amt : -amt) - amt * 0.001);
+          o.filled = round(o.filled + delta);
+          o.state = o.filled >= o.shares ? "done" : "partial";
+          db.fills.push({
+            id: `F-${o.id}-${db.fills.length + 1}`,
+            s: o.s,
+            order: o.id,
+            action: o.action,
+            amount: delta,
+            price: o.price,
+            t: Date.now(),
+          });
+          event(o, `成交 ${qty(delta)} 股 · ${stateName[o.state]}`);
+        } else return;
+        db.observed = Date.now();
+        persist();
+        paintPage();
+        paintSheet();
+      }
+      function receipt(o) {
+        if (!o) {
+          closeView();
+          return;
+        }
+        const isPreview = ["ready", "shadow", "expired", "replaced"].includes(
+          o.state,
+        );
+        const trade = !["adopt", "cancel"].includes(o.action),
+          budget = o.kind === "market" && o.action === "buy";
+        const qtyName =
+          o.action === "cancel"
+            ? "待撤余量"
+            : o.action === "adopt"
+              ? "纳管股数"
+              : budget
+                ? "参考股数"
+                : "委托股数";
+        const summary =
+          o.action === "adopt"
+            ? `${qty(o.shares)} 股 · 每股成本 ${money(o.cost)} USDC`
+            : o.action === "cancel"
+              ? `撤销 ${o.target} 的剩余委托`
+              : budget
+                ? `${money(o.amount)} USDC · 市价买入`
+                : `${qty(o.shares)} 股 · ${o.kind === "limit" ? "限价 " + money(o.price) + " USD" : "市价"}`;
+        let pairs = [
+          [
+            "模式",
+            o.mode === "SHADOW" ? "SHADOW · 只读预检" : "LIVE · 本地模拟",
+          ],
+          ["方向 / 操作", actions[o.action]],
+          ["标的", o.s],
+          [qtyName, qty(o.shares) + " 股"],
+        ];
+        if (trade) {
+          pairs.push(
+            [
+              o.kind === "limit" ? "每股限价" : "模拟盘口参考",
+              money(o.price) + " USD / 股",
+            ],
+            [
+              budget ? "买入预算" : "预计交易金额",
+              money(budget ? o.amount : o.shares * o.price) + " USDC",
+            ],
+            [
+              "估计费用（样例费率 0.1%）",
+              money(o.shares * o.price * 0.001) + " USDC",
+            ],
+            [
+              "执行时段",
+              o.kind === "limit" ? "盘前、正常及盘后" : "正常交易时段",
+            ],
+          );
+        }
+        if (o.action === "adopt")
+          pairs.push(
+            ["每股成本", money(o.cost) + " USDC"],
+            ["纳管参考买一", money(o.price) + " USD / 股"],
+            ["退出条件", fmtRule(o)],
+          );
+        if (o.lot) pairs.push(["归属批次", o.lot]);
+        if (o.action === "cancel")
+          pairs.push(
+            ["原委托", o.target],
+            [
+              "原委托价格",
+              o.kind === "limit" ? money(o.price) + " USD" : "市价",
+            ],
+          );
+        if (
+          o.state === "partial" ||
+          (o.state === "done" && trade) ||
+          (o.state === "canceled" && o.filled)
+        )
+          pairs.push(
+            ["已成交", qty(o.filled) + " 股"],
+            ["剩余", qty(o.shares - o.filled) + " 股"],
+          );
+        if (trade || o.action === "cancel")
+          pairs.push(["预检时市场", phases[o.phase]]);
+        if (o.expires && isPreview)
+          pairs.push(["预检有效至", stamp(o.expires)]);
+        pairs.push(["意向编号", o.id]);
+        const tip =
+          o.state === "shadow"
+            ? "本次只读预检。切换模式后，请重新生成交易单。"
+            : o.state === "expired"
+              ? "预检已失效，请按当前模式和参数重新复核。"
+              : o.state === "unknown"
+                ? "模拟响应超时，是否受理待核对。请按原编号查询。"
+                : o.state === "queued"
+                  ? `等待${o.kind === "limit" ? "盘前、正常或盘后交易" : "正常交易时段"}，开市后需再次通过校验。`
+                  : o.state === "protecting"
+                    ? "股票已预留，保护待启动。"
+                    : o.state === "protected"
+                      ? "本批保护已启动，触发条件后可卖出。"
+                      : o.action === "adopt" && o.state === "ready"
+                        ? "启动保护后，触发退出条件时可卖出此批股票。"
+                        : "";
+        let foot = "";
+        if (o.state === "ready") {
+          if (o.draft)
+            foot += btn(
+              "返回修改",
+              `edit:${o.id}`,
+              "outline",
+              'data-testid="edit"',
+            );
+          foot += btn(
+            o.action === "adopt"
+              ? "确认模拟纳管"
+              : o.action === "cancel"
+                ? "确认模拟撤单"
+                : "确认模拟" + actions[o.action],
+            `confirm:${o.id}`,
+            "primary",
+            'data-testid="confirm"',
+          );
+        } else if (o.state === "unknown")
+          foot = btn(
+            "按原编号核对",
+            `check:${o.id}`,
+            "primary",
+            'data-testid="reconcile"',
+          );
+        else if (["shadow", "expired", "replaced"].includes(o.state) && o.draft)
+          foot = btn(
+            o.state === "shadow" ? "返回修改" : "重新预检",
+            `edit:${o.id}`,
+            "outline",
+            'data-testid="edit"',
+          );
+        else if (
+          ["queued", "accepted", "partial"].includes(o.state) &&
+          db.mode === "LIVE"
+        )
+          foot = btn("撤销剩余委托", `cancel:${o.id}`, "outline");
+        if (
+          !foot &&
+          o.action === "cancel" &&
+          ["shadow", "expired"].includes(o.state) &&
+          ["queued", "accepted", "partial"].includes(oid(o.target)?.state)
+        )
+          foot = btn("重新预检撤单", `cancel:${o.target}`, "outline");
+        if (!foot) foot = btn("完成", "close", "outline");
+        const progress =
+          db.mode === "LIVE" &&
+          (o.state === "protecting" ||
+            (o.state === "queued" && db.phase === "open") ||
+            ["accepted", "partial"].includes(o.state));
+        const more = progress
+          ? `<details class="extras"><summary>演示进度控制</summary><div class="act">${["accepted", "partial"].includes(o.state) ? btn("模拟部分成交", `advance:${o.id}:part`, "small outline") + btn("模拟全部成交", `advance:${o.id}:all`, "small outline") : btn(o.state === "protecting" ? "模拟保护启动" : "模拟开市受理", `advance:${o.id}:all`, "small outline")}</div></details>`
+          : "";
+        sheet(
+          isPreview ? "订单复核" : "订单回执",
+          `<div class="between">${identity(o.s)}${tag(o.state)}</div><h3 class="sheetlead">${orderTitle(o)}</h3><p class="sub">${escapeHtml(summary)}</p>${tip ? `<p class="info ${["unknown", "expired", "ready"].includes(o.state) ? "warn" : ""}">${tip}</p>` : ""}${kv(pairs)}${
+            !isPreview && o.events?.length
+              ? `<section><b>处理记录</b><div class="timeline">${o.events
+                  .slice()
+                  .reverse()
+                  .map(
+                    (e) =>
+                      `<div class="event"><small>${time(e.at)}</small>${escapeHtml(e.text)}</div>`,
+                  )
+                  .join("")}</div></section>`
+              : ""
+          }${more}`,
+          foot,
+        );
+      }
+      // INTERACTION
+      function settings() {
+        const options = (cmd, active, values) =>
+          `<div class="seg">${values.map(([k, label]) => `<button data-cmd="${cmd}:${k}" aria-pressed="${active === k}">${label}</button>`).join("")}</div>`;
+        sheet(
+          "演示设置",
+          `<p class="sub">所有持仓、行情和回执均为本机样例。可在这里切换演示情景。</p>${title("交易模式")}${options(
+            "mode",
+            db.mode,
+            [
+              ["LIVE", "模拟 LIVE"],
+              ["SHADOW", "SHADOW 只读"],
+            ],
+          )}<p class="sub">切换模式后，旧的待确认预检立即失效。</p>${title("市场时段")}${options(
+            "phase",
+            db.phase,
+            [
+              ["open", "盘中"],
+              ["closed", "闭市"],
+            ],
+          )}${title("下一次确认回执")}${options("reply", db.reply, [
+            ["normal", "正常返回"],
+            ["timeout", "模拟超时"],
+          ])}<p class="sub">超时后可用原编号核对。</p><div class="divider"></div><div class="act">${btn("使待确认预检过期", "expire", "small outline")}${btn("重置演示数据", "reset", "small outline")}</div>`,
+          btn("完成", "close", "primary"),
+        );
+      }
+      function paintSheet() {
+        const v = ui.view;
+        if (!v) return;
+        expire();
+        if (v.type === "holding" && quotes[v.s]) holding(v.s);
+        else if (v.type === "ticket" && quotes[v.d?.s]) ticket(v.d);
+        else if (v.type === "receipt") receipt(oid(v.id));
+        else if (v.type === "settings") settings();
+        else if (v.type === "reset")
+          sheet(
+            "重置演示数据",
+            "<p>这会清除本机演示中新增的委托、成交和管理批次，并恢复样例持仓。</p>",
+            btn("保留数据", "settings", "outline") +
+              btn("确认重置演示", "doreset", "danger"),
+          );
+        else closeView();
+      }
+      function handle(command) {
+        const [cmd, a, b, c] = command.split(":");
+        if (cmd === "tab") {
+          ui.tab = a;
+          ui.view = null;
+          persistView();
+          paintPage();
+          scrollTo(0, 0);
+          return;
+        }
+        if (cmd === "window") {
+          ui.win = a;
+          persistView();
+          paintPage();
+          return;
+        }
+        if (cmd === "filter") {
+          ui.filter = a;
+          persistView();
+          paintPage();
+          return;
+        }
+        if (cmd === "holding") {
+          setView({ type: "holding", s: a });
+          return;
+        }
+        if (cmd === "settings" || cmd === "reset") {
+          setView({ type: cmd });
+          return;
+        }
+        if (cmd === "ticket") {
+          newTicket(a, b, c);
+          return;
+        }
+        if (cmd === "kind") {
+          if (ui.view.d.kind !== a) {
+            ui.view.d.kind = a;
+            ui.view.d.amount = "";
+            ui.view.d.price = "";
+            persistView();
+            paintSheet();
+          }
+          return;
+        }
+        if (cmd === "review") {
+          review();
+          return;
+        }
+        if (cmd === "close") {
+          closeView();
+          return;
+        }
+        if (cmd === "receipt") {
+          setView({ type: "receipt", id: a });
+          return;
+        }
+        if (cmd === "confirm") {
+          confirm(a);
+          return;
+        }
+        if (cmd === "edit") {
+          const o = oid(a);
+          if (o?.draft)
+            setView({ type: "ticket", d: { ...o.draft, previous: o.id } });
+          return;
+        }
+        if (cmd === "cancel") {
+          previewCancel(a);
+          return;
+        }
+        if (cmd === "check") {
+          check(a);
+          return;
+        }
+        if (cmd === "advance") {
+          advance(a, b);
+          return;
+        }
+        if (cmd === "mode" && ["LIVE", "SHADOW"].includes(a) && a !== db.mode) {
+          db.mode = a;
+          db.epoch++;
+          expire();
+        }
+        if (cmd === "phase") db.phase = a;
+        if (cmd === "reply") db.reply = a;
+        if (cmd === "expire") {
+          for (const o of db.orders)
+            if (o.state === "ready") o.expires = Date.now() - 1;
+          expire();
+          $("ann").textContent = "待确认预检已过期。";
+        }
+        if (cmd === "doreset") {
+          db = firstState();
+          ui = {
+            tab: "holdings",
+            win: "24h",
+            filter: "委托",
+            search: "",
+            view: null,
+          };
+          persist();
+          closeView();
+          return;
+        }
+        persist();
+        paintPage();
+        paintSheet();
+      }
+      $("dismiss").innerHTML = icon("close");
+      $("dismiss").onclick = closeView;
+      $("modeBtn").onclick = () => setView({ type: "settings" });
+      document.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-cmd]");
+        if (b && !b.disabled) handle(b.dataset.cmd);
+      });
+      document.addEventListener("input", (e) => {
+        const el = e.target;
+        if (el.id === "quoteSearch") {
+          ui.search = el.value;
+          persistView();
+          $("quoteRows").innerHTML = quoteRows(el.value);
+          return;
+        }
+        if (ui.view?.type !== "ticket" || !el.name || !el.closest("#sheetBody"))
+          return;
+        ui.view.d[el.name] = el.value;
+        el.removeAttribute("aria-invalid");
+        const err = $("err-" + el.name);
+        if (err) err.textContent = "";
+        persistView();
+      });
+      document.addEventListener("change", (e) => {
+        if (e.target.name === "lot" && ui.view?.type === "ticket") {
+          ui.view.d.lot = e.target.value;
+          ui.view.d.amount = "";
+          persistView();
+          paintSheet();
+        }
+      });
+      document.addEventListener(
+        "toggle",
+        (e) => {
+          if (e.target.id === "optional" && ui.view?.type === "ticket") {
+            ui.view.d.extras = e.target.open;
+            persistView();
+          }
+        },
+        true,
+      );
+      document.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (e.target.id === "ticketFields") review();
+      });
+      $("sheet").addEventListener("cancel", (e) => {
+        e.preventDefault();
+        closeView();
+      });
+      $("sheet").addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) {
+          const r = e.currentTarget.getBoundingClientRect();
+          if (
+            e.clientX < r.left ||
+            e.clientX > r.right ||
+            e.clientY < r.top ||
+            e.clientY > r.bottom
+          )
+            closeView();
+        }
+      });
+      window.addEventListener("storage", (e) => {
+        if (e.key !== storageKey || !e.newValue) return;
+        const updated = read(storageKey, "localStorage");
+        if (!updated || updated.v !== 1) return;
+        db = updated;
+        paintPage();
+        if (ui.view?.type !== "ticket") paintSheet();
+      });
+      function fitViewport() {
+        const vv = window.visualViewport;
+        const height = vv ? vv.height : innerHeight;
+        document.documentElement.style.setProperty(
+          "--sheet-height",
+          Math.min(height * 0.94, 820) + "px",
+        );
+        document.documentElement.style.setProperty(
+          "--keyboard-gap",
+          Math.max(0, innerHeight - height - (vv?.offsetTop || 0)) + "px",
+        );
+        if (document.activeElement?.matches("#sheet input"))
+          requestAnimationFrame(() =>
+            document.activeElement.scrollIntoView({ block: "nearest" }),
+          );
+      }
+      window.addEventListener("resize", () => {
+        fitViewport();
+        drawChart();
+      });
+      window.visualViewport?.addEventListener("resize", fitViewport);
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+          expire();
+          if (ui.view?.type === "receipt") paintSheet();
+        }
+      });
+      setInterval(() => {
+        if (
+          ui.view?.type === "receipt" &&
+          oid(ui.view.id)?.state === "ready" &&
+          oid(ui.view.id).expires <= Date.now()
+        ) {
+          paintPage();
+          paintSheet();
+        }
+      }, 1000);
+      fitViewport();
+      persist();
+      paintPage();
+      if (ui.view) paintSheet();
+    </script>
+  </body>
+</html>

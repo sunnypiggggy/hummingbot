@@ -57,7 +57,6 @@ class BinanceStocksAPIUserStreamDataSource(UserStreamTrackerDataSource):
                     self._current_listen_key = await self._get_listen_key()
                     self._last_listen_key_refresh = self._time()
                     self._listen_key_initialized_event.set()
-                    self._connector.set_account_authorized(True)
                 elif self._time() - self._last_listen_key_refresh >= CONSTANTS.LISTEN_KEY_KEEP_ALIVE_SECONDS:
                     renewed = await self._get_listen_key(self._current_listen_key)
                     if renewed != self._current_listen_key:
@@ -67,7 +66,6 @@ class BinanceStocksAPIUserStreamDataSource(UserStreamTrackerDataSource):
         except asyncio.CancelledError:
             raise
         except Exception:
-            self._connector.set_account_authorized(False)
             self._current_listen_key = None
             self._listen_key_initialized_event.clear()
             raise

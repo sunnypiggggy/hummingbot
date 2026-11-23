@@ -1,12 +1,27 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from decimal import Decimal
+from decimal import Decimal, ROUND_UP
 from typing import Any, Dict, Optional
 
 
 TRADE_SIDE_VALUES = {"BUY": 1, "SELL": 2, "1": 1, "2": 2}
 ORDER_TYPE_VALUES = {"MARKET": 1, "LIMIT": 2, "1": 1, "2": 2}
+
+
+def equity_fee_reserve(principal: Decimal) -> Decimal:
+    """Reserve the larger of the minimum and percentage stock fee, rounded up to a USDC cent."""
+    return max(Decimal("0.35"), principal * Decimal("0.001")).quantize(Decimal(".01"), rounding=ROUND_UP)
+
+
+def principal_for(budget: Decimal) -> Decimal:
+    upper = min(budget - Decimal("0.35"), budget / Decimal("1.001"))
+    return budget - equity_fee_reserve(upper)
+
+
+def session_round_owner(round_id: str) -> str:
+    # ':' is forbidden in public executor IDs and user-selectable lot names.
+    return ":round:" + round_id
 
 
 def _name(value: Any) -> str:

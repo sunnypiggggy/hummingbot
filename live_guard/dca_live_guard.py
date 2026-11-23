@@ -21,6 +21,10 @@ from urllib.parse import quote
 import requests
 import yaml
 
+try:
+    from btc_v23_buy_guard import read_v23_buy_gate
+except ModuleNotFoundError:
+    from scripts.btc_v23_buy_guard import read_v23_buy_gate
 from dca_live_common import (
     ACCOUNT_NAME,
     COMBINED_LOSS_LIMIT,
@@ -1144,7 +1148,10 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
                 output.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
         log = LOG.info if event == "inventory_dust_classified" else LOG.warning
         log("%s %s", event, json.dumps(details, ensure_ascii=False, default=str))
-        self._emit_notification(event, details)
+        try:
+            self._emit_notification(event, details)
+        except (OSError, ValueError) as exc:
+            LOG.warning("DCA notification failed after %s: %s", event, type(exc).__name__)
 
     def _emit_notification(self, audit_event: str, details: Dict[str, Any]) -> None:
         path = getattr(self, "notification_path", None)
@@ -1276,6 +1283,9 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
                 requires_manual_action=manual_action,
                 correlation_id=correlation,
                 details={
+                    "cooldown_until": recovery.get("cooldown_until"),
+                    "auto_reentry_enabled": getattr(self, "auto_reentry_enabled", None),
+                    "healthy_cycles_required": REQUIRED_HEALTHY_CYCLES,
                     "remaining_base": recovery.get("remaining_base"),
                     "ownership_source": recovery.get("ownership_source"),
                     "executor_takeover_stage": recovery.get("executor_takeover_stage"),
@@ -1765,9 +1775,13 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
         mapped = {}
         for dca_pair, source_pair in V22_PAIR_MAP.items():
             source = contract.get("pairs", {}).get(source_pair, {})
+            native_buy = bool(healthy and source.get("buy_enabled"))
+            v23 = read_v23_buy_gate(self.v21_gate_path, "dca", dca_pair)
             mapped[dca_pair] = {
                 "source_pair": source_pair,
-                "buy_enabled": bool(source.get("buy_enabled")) if healthy else False,
+                "buy_enabled": native_buy and v23["buy_enabled"],
+                "v22_buy_enabled": native_buy,
+                "btc_v23": v23,
                 "risk_off_active": bool(source.get("risk_off_active", True)),
                 "model_signal": (
                     str(source.get("model_signal") or (
@@ -2161,12 +2175,15 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
             }
             if self._continuous_mode() == "enforce":
                 reasons["continuous_entry_enabled"] = entry_enabled
+            if technical.get("btc_v23", {}).get("enabled"):
+                reasons["btc_v23"] = technical["btc_v23"]["reason"]
             aggregate["bots"][bot_name] = {
                 "pair": pair, "buy_enabled": buy_enabled,
                 "sell_enabled": sell_enabled, "reasons": reasons,
                 "fomc_buy_enabled": bool(macro["buy_enabled"]),
                 "fomc_sell_enabled": bool(macro["sell_enabled"]),
-                "v22_buy_enabled": bool(technical["buy_enabled"]),
+                "v22_buy_enabled": bool(technical.get("v22_buy_enabled", technical["buy_enabled"])),
+                "btc_v23": technical.get("btc_v23"),
                 "v22_event_id": technical.get("event_id"),
                 "capital_buy_ready": bool(capital["buy_ready"]),
                 "capital_gate_enforced": False,
@@ -2179,7 +2196,7 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
                 or previous_macro.get("healthy") != macro.get("healthy")
             )
             v22_changed = (
-                previous_bot.get("v22_buy_enabled") != technical.get("buy_enabled")
+                previous_bot.get("v22_buy_enabled") != technical.get("v22_buy_enabled", technical.get("buy_enabled"))
             )
             controller_result: Dict[str, Any] = {"status": "observation_only"}
             controller_error = ""
@@ -2218,7 +2235,7 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
                 "effective_buy_enabled": buy_enabled,
                 "effective_sell_enabled": sell_enabled,
                 "recovery_phase": recovery["phase"],
-                "execution_applied": bool(risk_actions_enabled and not controller_error),
+                "execution_applied": controller_applied,
                 "controller_update_status": controller_result.get("status", "unknown"),
                 "controller_update_error": controller_error,
             }
@@ -2233,7 +2250,7 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
             if v22_changed:
                 self._audit(
                     "v22_gate_transition", bot=bot_name, pair=pair,
-                    buy_enabled=technical["buy_enabled"], sell_enabled=True,
+                    buy_enabled=technical.get("v22_buy_enabled", technical["buy_enabled"]), sell_enabled=True,
                     reason=technical["reason"], probability=technical.get("probability"),
                     source_pair=technical.get("source_pair"),
                     **common_transition_details,
@@ -3227,9 +3244,12 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
         pending_reentry = bool(current.get("reentry") or current.get("reentry_filled"))
         if current["phase"] != ACTIVE and not (
             current["phase"] == REENTRY and pending_reentry
-            and (mechanism != current.get("mechanism") or mechanism == "v22_weekly_buy_gate")
+            and (mechanism != current.get("mechanism")
+                 or mechanism in {"v22_weekly_buy_gate", "btc_v23_owned_exit"})
         ):
             return
+        if mechanism == "btc_v23_owned_exit" and rank.get(effective_recovery_scope(current), -1) > rank[scope]:
+            scope = effective_recovery_scope(current)
         replacement = trigger_state(
             mechanism=mechanism, scope=scope, now=time.time(),
             trigger_value=trigger_value, signal_price=snapshot["mark_price"], reason=reason,
@@ -3975,6 +3995,14 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
                             scope="technical", trigger_value=technical.get("probability"),
                             reason=str(technical.get("reason", "v22_risk_off")),
                         )
+                    elif v21_contract.get("schema") == V22_CONTRACT_SCHEMA and technical.get("execution_authorized"):
+                        v23 = technical.get("btc_v23", {})
+                        if v23.get("force_exit"):
+                            self._trigger_recoverable(
+                                bot_name, snapshot, mechanism="btc_v23_owned_exit",
+                                scope="technical", trigger_value=v23["signal_ts"],
+                                reason=v23["reason"],
+                            )
         self._apply_aggregate_gates(
             snapshots, risk_actions_enabled=risk_actions_enabled
         )

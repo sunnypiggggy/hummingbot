@@ -84,13 +84,13 @@ def _typed_request_context(mode="PAPER", phase="MARKET_OPEN"):
 
 class RouterSemanticsTests(IsolatedAsyncioTestCase):
     async def test_typed_preview_and_create_preserve_config_and_execution_scope(self):
-        for mode in ("PAPER", "LIVE"):
+        for mode in ("PAPER", "SHADOW", "LIVE"):
             for payload, create, preview, config in _typed_requests():
                 with self.subTest(mode=mode, executor_type=config["type"]):
                     request = _typed_request_context(mode)
                     state = request.app.state
                     scope = {
-                        "execution_scope": mode.lower(), "binance_economic_request": False if mode == "PAPER" else None,
+                        "execution_scope": mode.lower(), "binance_economic_request": None if mode == "LIVE" else False,
                     }
                     self.assertEqual({"allowed": True, **scope}, await preview(payload, request))
                     state.stocks_policy.preview.assert_awaited_once_with(

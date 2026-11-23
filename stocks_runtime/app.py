@@ -36,8 +36,14 @@ from hummingbot.strategy_v2.executors.position_executor.data_types import Positi
 from hummingbot.strategy_v2.models.base import RunnableStatus  # noqa: E402
 
 from stocks_runtime.binance_client import BinanceStocksReadClient  # noqa: E402
-from stocks_runtime.auth import auth_user  # noqa: E402
+from stocks_runtime.adoption import LiveAdoptions, reconcile_adoptions  # noqa: E402
+from stocks_runtime.live_account import LiveStocksAccount  # noqa: E402
+from stocks_runtime.live_buy_catalog import LIVE_BUY_ADDITIONS, eligible_live_buy_additions  # noqa: E402
+from stocks_runtime.reconciliation import HistoryReconciler  # noqa: E402
+from stocks_runtime.auth import auth_user, require_session_live_confirmation  # noqa: E402
 from stocks_runtime.async_orders import AsyncStocksOrderScheduler  # noqa: E402
+from stocks_runtime.session_orders import SessionOrders  # noqa: E402
+from stocks_runtime.session_rounds import SessionRounds, router as session_round_router  # noqa: E402
 from stocks_runtime.ledger import LedgerLimits, PostgresManagedLedger  # noqa: E402
 from stocks_runtime.market_calendar import (  # noqa: E402
     persisted_market_state_is_current,
@@ -100,7 +106,7 @@ def _items(payload: Any) -> list[Dict[str, Any]]:
     if isinstance(payload, list):
         return [item for item in payload if isinstance(item, dict)]
     if isinstance(payload, dict):
-        for key in ("symbols", "data", "items"):
+        for key in ("symbols", "data", "items", "rows"):
             if isinstance(payload.get(key), list):
                 return [item for item in payload[key] if isinstance(item, dict)]
     return []
@@ -156,15 +162,22 @@ async def _refresh_runtime(app, stop: asyncio.Event) -> None:
     policy = app.state.stocks_policy
     while not stop.is_set():
         try:
+            held_symbols = set()
             if app.state.stocks_settings.mode == "PAPER":
                 await app.state.stocks_paper_broker.reconcile_managed_fills()
                 await _synchronize_position_inventory(app)
                 account = await app.state.stocks_paper_broker.account()
                 total = Decimal(account["equity"])
                 available = Decimal(account["available_cash"])
+                ledger.set_quote_balances(total, available)
+                await app.state.stocks_paper_broker.snapshot_equity_if_due()
             else:
-                total, available = await client.funding_usdc()
-            ledger.set_quote_balances(total, available)
+                try:
+                    snapshot = await app.state.stocks_live_account.refresh()
+                    held_symbols.update(row["symbol"] for row in snapshot["items"] if row["total"])
+                except Exception as exc:
+                    logger.warning("Stocks funding wallet refresh failed (%s)", type(exc).__name__)
+                held_symbols.update(await ledger.managed_positions())
             await _synchronize_market_state(app)
             symbols = _direct_symbols(app.state.stocks_market_info)
             refresh = await refresh_whitelist_quotes(
@@ -173,21 +186,28 @@ async def _refresh_runtime(app, stop: asyncio.Event) -> None:
                 available_symbols=symbols,
                 connector=getattr(app.state, "stocks_connector", None),
                 market_data_service=app.state.market_data_service,
+                held_symbols=held_symbols,
             )
             prices = refresh.prices
             app.state.stocks_price_symbols = list(refresh.symbols)
             app.state.stocks_price_errors = dict(refresh.errors)
             connector = getattr(app.state, "stocks_connector", None)
+            if connector is not None and app.state.stocks_settings.mode != "PAPER":
+                await connector._update_balances()
             trading_date = (
                 connector.market_state_metadata.get("trading_date") if connector is not None else None
             ) or _trading_date(app.state.stocks_market_info)
             policy.update_market(symbols, prices, trading_date)
             if client.api_key and app.state.stocks_settings.mode != "PAPER":
                 await _detect_external_activity(app)
+                await _synchronize_position_inventory(app)
+                if app.state.stocks_history.ready:
+                    await reconcile_adoptions(app)
+                await app.state.stocks_live_account.record_equity(prices)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.error("Stocks reconciliation refresh failed: %s", exc, exc_info=True)
+            logger.error("Stocks reconciliation refresh failed (%s)", type(exc).__name__)
         try:
             await asyncio.wait_for(stop.wait(), timeout=5)
         except asyncio.TimeoutError:
@@ -285,33 +305,17 @@ async def _synchronize_market_state(app, *, bootstrap: bool = False) -> None:
 
 
 async def _detect_external_activity(app) -> None:
-    """Latch only new post-activation non-runtime trades; historical holdings stay external."""
-    activated_ms = app.state.stocks_activation_ms
-    if not activated_ms:
+    """Reconcile the signed account history and protect existing managed exposure."""
+    if not await app.state.stocks_history.refresh(app.state.stocks_read_client):
         return
-    history = _items(await app.state.stocks_read_client.trade_history(limit=100))
-    managed = await app.state.stocks_ledger.managed_order_ids()
-    for trade in history:
-        ts = int(trade.get("time", trade.get("tradeTime", trade.get("updateTime", 0))) or 0)
-        if 0 < ts < 10**12:
-            ts *= 1000
-        client_id = str(trade.get("clientOrderId", ""))
-        if ts >= activated_ms and client_id not in managed:
-            await app.state.stocks_ledger.mark_external_activity({
-                "time": ts,
-                "symbol": trade.get("symbol"),
-                "side": trade.get("side"),
-                "reason": "non_runtime_prefix_equity_trade_after_activation",
-            })
-            for executor_id, executor in list(app.state.executor_service._active_executors.items()):
-                metadata = app.state.executor_service._executor_metadata.get(executor_id, {})
-                if metadata.get("account_name") != "stocks_managed":
-                    continue
-                if hasattr(executor, "freeze_entry_due_external_activity"):
-                    executor.freeze_entry_due_external_activity()
-                elif str(metadata.get("config", {}).get("side", "")).upper() == "BUY":
-                    await app.state.executor_service.stop_executor(executor_id, keep_position=True)
-            return
+    for executor_id, executor in list(app.state.executor_service._active_executors.items()):
+        metadata = app.state.executor_service._executor_metadata.get(executor_id, {})
+        if metadata.get("account_name") != "stocks_managed":
+            continue
+        if hasattr(executor, "freeze_entry_due_external_activity"):
+            executor.freeze_entry_due_external_activity()
+        elif str(metadata.get("config", {}).get("side", "")).upper() == "BUY":
+            await app.state.executor_service.stop_executor(executor_id, keep_position=True)
 
 
 def _install_executor_policy(app) -> None:
@@ -371,6 +375,7 @@ def _install_executor_policy(app) -> None:
         executor = service._active_executors.get(executor_id)
         close_type = getattr(getattr(executor, "close_type", None), "name", "COMPLETED")
         broker = getattr(app.state, "stocks_paper_broker", None)
+        adoptions = getattr(app.state, "stocks_adoptions", None)
         if broker is not None and executor is not None:
             metadata = service._executor_metadata.get(executor_id, {})
             state = executor.paper_checkpoint_state() if hasattr(executor, "paper_checkpoint_state") else {}
@@ -381,8 +386,12 @@ def _install_executor_policy(app) -> None:
                 state,
                 "TERMINATED",
             )
+        if adoptions is not None and executor is not None:
+            await adoptions.checkpoint_executor(executor_id, executor)
         await original_complete(executor_id)
         await app.state.stocks_ledger.release_intent(executor_id, close_type or "COMPLETED")
+        if adoptions is not None:
+            await adoptions.finish_if_adopted(executor_id, close_type or "COMPLETED")
 
     service.create_executor = guarded_create
     service._handle_executor_completion = guarded_complete
@@ -539,10 +548,10 @@ async def stocks_lifespan(runtime_app):
             limits,
             settings.order_prefix,
             schema="binance_stocks_paper" if paper_mode else "binance_stocks",
-            leader_lock_id=0x48425350415045 if paper_mode else None,  # "HBSPAPE"
+            leader_lock_id=0x48425350415045 if paper_mode else 0x4842534C495645,
         )
         await ledger.initialize()
-        await ledger.set_live_authorized(settings.mode == "LIVE" and settings.live_authorized)
+        await ledger.set_live_authorized(False)
         if paper_mode:
             broker = PostgresPaperBroker(
                 ledger,
@@ -585,40 +594,55 @@ async def stocks_lifespan(runtime_app):
         runtime_app.state.stocks_price_symbols = []
         runtime_app.state.stocks_price_errors = {}
         runtime_app.state.stocks_policy = StocksExecutorPolicy(ledger, settings.mode, settings.live_authorized)
+        if not paper_mode:
+            live_account = LiveStocksAccount(ledger, client)
+            await live_account.initialize()
+            runtime_app.state.stocks_live_account = live_account
+            runtime_app.state.stocks_adoptions = LiveAdoptions(ledger)
+            runtime_app.state.stocks_history = await HistoryReconciler.initialize(
+                ledger, activation_ms=runtime_app.state.stocks_activation_ms,
+            )
+            runtime_app.state.stocks_policy.live_account = live_account
+            runtime_app.state.stocks_policy.history = runtime_app.state.stocks_history
         direct_symbols = _direct_symbols(market_info)
         default_whitelist = {
             symbol.strip().upper()
             for symbol in os.getenv("BINANCE_STOCKS_DEFAULT_WHITELIST", "AAPL,TSLA,SPY,QQQ").split(",")
             if symbol.strip().upper() in direct_symbols
         }
+        if settings.mode == "LIVE":
+            default_whitelist.difference_update(LIVE_BUY_ADDITIONS)
+            default_whitelist.update(
+                eligible_live_buy_additions(_items(market_info), now_ms=time.time_ns() // 1_000_000)
+            )
         whitelist_pairs = [f"{symbol}-USDC" for symbol in sorted(default_whitelist)]
-        if paper_mode and credentials:
+        if credentials:
+            from hummingbot.connector.exchange.binance_stocks.binance_stocks_exchange import BinanceStocksExchange
             from hummingbot.connector.exchange.binance_stocks.binance_stocks_position_provider import (
                 ManagedLedgerEquityPositionProvider,
             )
 
             original_factory = connector_service._create_trading_connector
 
-            def paper_connector_factory(account_name, connector_name):
+            def stocks_connector_factory(account_name, connector_name):
                 if account_name == settings.account_name and connector_name == "binance_stocks":
-                    return BinanceStocksPaperExchange(
-                        binance_stocks_api_key=str(credentials["binance_stocks_api_key"]),
-                        binance_stocks_api_secret=str(credentials["binance_stocks_api_secret"]),
-                        quote_asset="USDC",
-                        wallet_type="CARD",
-                        trading_session="EXTENDED",
-                        time_in_force="DAY",
+                    options = dict(
+                        **credentials,
                         # A non-empty, operator-controlled list is required for
                         # ExchangePyBase to start the public market-state stream.
                         # This subscribes calendar plus only the whitelist's
                         # Quote/status/tradability channels, never all tickers.
                         trading_pairs=whitelist_pairs,
-                        position_provider=ManagedLedgerEquityPositionProvider(ledger, source="paper_ledger"),
-                        paper_broker=broker,
+                        position_provider=ManagedLedgerEquityPositionProvider(
+                            ledger, source="paper_ledger" if paper_mode else "managed_ledger_non_authoritative",
+                        ),
                     )
+                    if paper_mode:
+                        return BinanceStocksPaperExchange(paper_broker=broker, **options)
+                    return BinanceStocksExchange(**options)
                 return original_factory(account_name, connector_name)
 
-            connector_service._create_trading_connector = paper_connector_factory
+            connector_service._create_trading_connector = stocks_connector_factory
 
         if credentials:
             accounts = runtime_app.state.accounts_service
@@ -627,10 +651,22 @@ async def stocks_lifespan(runtime_app):
             await accounts.add_credentials(settings.account_name, "binance_stocks", credentials)
             connector = await accounts.get_connector_instance(settings.account_name, "binance_stocks")
             if not paper_mode:
-                from hummingbot.connector.exchange.binance_stocks.binance_stocks_position_provider import (
-                    ManagedLedgerEquityPositionProvider,
-                )
-                connector._position_provider = ManagedLedgerEquityPositionProvider(ledger)
+                economic_authorized = False
+                if settings.mode == "LIVE" and settings.live_authorized and settings.disclaimer_confirmed:
+                    permissions = await client.api_restrictions()
+                    economic_authorized = (
+                        permissions.get("enableReading") is True
+                        and permissions.get("enableSpotAndMarginTrading") is True
+                        and permissions.get("ipRestrict") is True
+                        and permissions.get("enableWithdrawals") is False
+                    )
+                    if not economic_authorized:
+                        logger.warning("Binance Stocks LIVE credential permissions do not pass verification")
+                connector.set_account_authorized(economic_authorized)
+                connector.set_economic_authorized(economic_authorized)
+                connector.set_new_risk_gate(runtime_app.state.stocks_policy.new_risk_ready)
+                runtime_app.state.stocks_economic_authorized = economic_authorized
+                await ledger.set_live_authorized(economic_authorized)
         runtime_app.state.stocks_connector = connector
         if connector is not None:
             _start_whitelist_order_book_tracker(connector)
@@ -640,22 +676,31 @@ async def stocks_lifespan(runtime_app):
         runtime_app.state.stocks_policy.update_market(direct_symbols, {}, _trading_date(market_info))
         _install_executor_policy(runtime_app)
         runtime_app.state.stocks_async_scheduler = AsyncStocksOrderScheduler(runtime_app)
+        if not paper_mode:
+            session_orders = runtime_app.state.stocks_session_orders = SessionOrders(runtime_app)
+            await session_orders.initialize()
+            rounds = runtime_app.state.stocks_session_rounds = SessionRounds(ledger, session_orders)
+            await rounds.initialize()
+            if settings.mode == "LIVE" and connector is not None:
+                connector.set_session_limit_guard(session_orders.final_guard)
         # The upstream service assumes every connector has a bulk ticker endpoint. Binance
         # Stocks only exposes one-symbol Quote, so its generic collector would inspect all
         # ~8k symbols and emit a warning every 30 seconds. _refresh_runtime instead refreshes
         # only the operator whitelist and pushes those mids into this rate provider.
         if paper_mode:
             await _restore_paper_executors(runtime_app)
-        else:
-            await executor_service.cleanup_orphaned_executors()
-            await executor_service.recover_positions_from_db()
+        # Live recovery uses the Stocks ledger and exchange order identities.
+        # Generic startup recovery may cancel or recreate unverified orders.
         executor_service.start()
         tasks.append(asyncio.create_task(_refresh_runtime(runtime_app, stop)))
         tasks.append(asyncio.create_task(runtime_app.state.stocks_async_scheduler.run(stop)))
+        if settings.mode == "LIVE":
+            tasks.append(asyncio.create_task(session_orders.run(stop)))
+            tasks.append(asyncio.create_task(rounds.run(stop)))
         if paper_mode:
             tasks.append(asyncio.create_task(_checkpoint_paper_executors(runtime_app, stop)))
-            from stocks_runtime.database_capacity import run as maintain_database
-            tasks.append(asyncio.create_task(maintain_database(runtime_app, stop)))
+        from stocks_runtime.database_capacity import run as maintain_database
+        tasks.append(asyncio.create_task(maintain_database(runtime_app, stop)))
         try:
             yield
         finally:
@@ -683,6 +728,8 @@ app = FastAPI(
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.include_router(executors_router.router, dependencies=[Depends(auth_user)])
 app.include_router(stocks_router)
+app.include_router(session_round_router)
+app.middleware("http")(require_session_live_confirmation)
 
 
 @app.middleware("http")
@@ -702,4 +749,22 @@ async def restrict_runtime_surface(request: Request, call_next):
                 status_code=403,
                 content={"detail": "use the ownership-checked /stocks/executors cancel/close endpoints"},
             )
+    if request.method == "POST":
+        economic = path in {
+            "/executors/", "/stocks/executors", "/stocks/order-executors",
+            "/stocks/position-executors", "/stocks/adoptions",
+        } or (
+            path.startswith("/stocks/executors/")
+            and path.rsplit("/", 1)[-1] in {"cancel", "close", "reduce"}
+        )
+        mode = request.app.state.stocks_settings.mode
+        expected = request.headers.get("X-Stock-Expected-Mode")
+        if economic and expected and expected != mode:
+            return JSONResponse(status_code=409, content={"detail": "交易模式已变化，请重新预检"})
+        if economic and mode == "LIVE" and (
+            not getattr(request.app.state, "stocks_economic_authorized", False) or expected != "LIVE"
+        ):
+            return JSONResponse(status_code=409, content={"detail": "实盘权限未通过验证或缺少实盘确认"})
+        if path.startswith("/stocks/scheduled-executors/") and path.endswith("/cancel") and expected and expected != mode:
+            return JSONResponse(status_code=409, content={"detail": "交易模式已变化，请重新预检"})
     return await call_next(request)

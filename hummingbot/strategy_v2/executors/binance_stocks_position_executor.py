@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 from typing import Optional
 
+from hummingbot.connector.exchange.binance_stocks.binance_stocks_order_context import position_order_context
+
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.event.events import OrderCancelledEvent, OrderFilledEvent
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
@@ -67,6 +69,34 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         self._external_entry_frozen = False
         self._recovered_entry_frozen = False
         self._external_exit_filled = Decimal("0")
+        self._exit_only = False
+        self._live_exit_capacity = None
+
+    def adopt_existing_position(self, quantity, reference_price, adopted_at):
+        """Seed protection without registering a synthetic BUY or locking cash."""
+        self._exit_only = True
+        self._entry_filled_backup = Decimal(quantity)
+        self._entry_quote_backup = Decimal(quantity) * Decimal(reference_price)
+        self._first_fill_timestamp = float(adopted_at)
+
+    async def on_start(self):
+        if self._exit_only or self._recovered_entry_frozen:
+            # Ownership was validated before start. An expired exit timer is
+            # handled by control_time_limit, including after a process restart.
+            return
+        await super().on_start()
+
+    def place_order(self, *args, **kwargs):
+        side = kwargs.get("side")
+        if self._exit_only and side != TradeType.SELL:
+            raise PermissionError("An adopted stock position may only submit SELL orders")
+        role = ("open_order_id" if side == TradeType.BUY else
+                "close_order_id" if self.status == RunnableStatus.SHUTTING_DOWN else "take_profit_order_id")
+        token = position_order_context.set((self.config.id, role, self.paper_checkpoint_state()))
+        try:
+            return super().place_order(*args, **kwargs)
+        finally:
+            position_order_context.reset(token)
 
     @property
     def end_time(self) -> Optional[float]:
@@ -119,23 +149,46 @@ class BinanceStocksPositionExecutor(PositionExecutor):
     def open_and_close_volume_match(self):
         return self.open_filled_amount == 0 or self.amount_to_close < self.trading_rules.min_order_size
 
+    async def control_task(self):
+        connector = self.connectors[self.config.connector_name]
+        store = getattr(getattr(connector, "_position_provider", None), "_store", None)
+        if getattr(store, "SCHEMA", None) == "binance_stocks" and self.open_filled_amount:
+            self._live_exit_capacity = await store.live_exit_capacity(
+                self.config.id, self.config.trading_pair.split("-")[0]
+            )
+        await super().control_task()
+
+    def _can_submit_exit(self):
+        connector = self.connectors[self.config.connector_name]
+        symbol = self.config.trading_pair.split("-")[0]
+        return (
+            connector.market_phase in {"MARKET_OPEN", "PRE_MARKET", "POST_MARKET"}
+            and connector.latest_quote(symbol) is not None
+            and connector._trading_status.get(symbol) in {"TRADING", "ACTIVE", "NORMAL"}
+            and connector._tradability.get(symbol) in {"BOTH", "BUY_SELL", "ALL", "SELL"}
+            and (self._live_exit_capacity is None or self.amount_to_close <= self._live_exit_capacity)
+        )
+
     def control_barriers(self):
         # Protect every confirmed partial fill; waiting for the full DAY entry
         # order to fill would leave fractional inventory unprotected.
-        if self.open_filled_amount >= self.trading_rules.min_order_size:
+        connector = self.connectors[self.config.connector_name]
+        if (self.open_filled_amount >= self.trading_rules.min_order_size
+                and connector.latest_quote(self.config.trading_pair.split("-")[0]) is not None):
             self.control_stop_loss()
             if self.status != RunnableStatus.RUNNING:
                 return
             self.control_trailing_stop()
             if self.status != RunnableStatus.RUNNING:
                 return
-            self.control_take_profit()
+            if self._can_submit_exit():
+                self.control_take_profit()
             if self.status != RunnableStatus.RUNNING:
                 return
         self.control_time_limit()
 
     def control_open_order(self):
-        if not self._external_entry_frozen and not self._recovered_entry_frozen:
+        if not self._exit_only and not self._external_entry_frozen and not self._recovered_entry_frozen:
             super().control_open_order()
 
     def freeze_entry_due_external_activity(self):
@@ -186,7 +239,8 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         self._status = RunnableStatus.SHUTTING_DOWN
 
     def _submit_session_appropriate_close(self):
-        if self._close_order is not None or self.amount_to_close < self.trading_rules.min_order_size:
+        if (self._close_order is not None or self.amount_to_close < self.trading_rules.min_order_size
+                or not self._can_submit_exit()):
             return
         # Do not race a risk exit against a still-open entry or take-profit
         # order. Their cancel events carry the final partial fills into the
@@ -221,6 +275,38 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         self._close_order = TrackedOrder(order_id=order_id)
         self._close_order_extended = instruction.order_type is OrderType.LIMIT
         self._close_order_submitted_at = self._strategy.current_timestamp
+
+    async def control_shutdown_process(self):
+        # Waiting for a session, wallet update, or cancel acknowledgement does
+        # not consume an exchange failure retry. Poll an actual working close
+        # even while it is open so an extended-hours limit can be repriced.
+        for tracked in (self._open_order, self._take_profit_limit_order, self._close_order):
+            if tracked and not tracked.order:
+                tracked.order = self.get_in_flight_order(self.config.connector_name, tracked.order_id)
+                if tracked.order is None:
+                    return
+        if any(order and order.order.is_open for order in (self._open_order,self._take_profit_limit_order)):
+            self.cancel_open_orders()
+            return
+        close = self._close_order
+        if self.close_type == CloseType.POSITION_HOLD:
+            if close and close.order.is_open:
+                self._strategy.cancel(self.config.connector_name,self.config.trading_pair,close.order_id)
+            else:
+                self.stop()
+            return
+        if close and close.order.is_open:
+            await self.control_close_order()
+            return
+        if self.open_and_close_volume_match():
+            self.stop()
+            return
+        if close:
+            self._exit_filled_backup += close.order.executed_amount_base
+            self._exit_quote_backup += close.order.executed_amount_quote
+            self._fees_quote_backup += close.cum_fees_quote
+            self._close_order = None
+        await self.control_close_order()
 
     async def control_close_order(self):
         connector = self.connectors[self.config.connector_name]
@@ -284,6 +370,7 @@ class BinanceStocksPositionExecutor(PositionExecutor):
             ),
             "external_entry_frozen": self._external_entry_frozen,
             "recovered_entry_frozen": self._recovered_entry_frozen,
+            "exit_only": self._exit_only,
             "external_exit_filled": str(self._external_exit_filled),
             "current_retries": self._current_retries,
         }
@@ -313,6 +400,7 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         self._trailing_stop_trigger_pct = Decimal(str(trailing)) if trailing is not None else None
         self._external_entry_frozen = bool(state.get("external_entry_frozen", False))
         self._recovered_entry_frozen = bool(state.get("recovered_entry_frozen", False))
+        self._exit_only = self._exit_only or bool(state.get("exit_only", False))
         self._external_exit_filled = Decimal(str(state.get("external_exit_filled", "0")))
         self._current_retries = int(state.get("current_retries", 0))
         status = str(state.get("status", "RUNNING"))

@@ -51,10 +51,14 @@ def floor(value,step):
     return grid.quantize(max(0.,value),step)
 
 
-def dca_replay(frames,signals,filters,scenario):
+def dca_replay(frames,signals,filters,scenario,*,price_action='none',slippage_bps=2.):
+    slippage = grid.taker_slippage_rate(slippage_bps)
+    reentry_reserve = 1 + (.001 + slippage)
     arrays={p:f[['timestamp','open','high','low','close']].to_numpy() for p,f in frames.items()}
     times=next(iter(arrays.values()))[:,0].astype('int64')
     gates={p:gate_on_bars(signals,p.replace('USDT','FDUSD'),times,scenario=='with_v22') for p in frames}
+    price_gates = {p: grid.btc_price_gate_on_bars(signals, p, times, price_action) for p in frames}
+    buy_blocks = {p: gates[p] | price_gates[p] for p in frames}
     books={}
     for pair,rows in arrays.items():
         price=float(rows[0,1]);base=floor(95/price,filters[pair]['step_size'])
@@ -66,7 +70,7 @@ def dca_replay(frames,signals,filters,scenario):
 
     def trade(book,side,quantity,price,ts,reason,taker,executor_id=None):
         if quantity<=0:return
-        execution=price*(1+(.0002 if side=='BUY' else -.0002)) if taker else price
+        execution=price*(1+(slippage if side=='BUY' else -slippage)) if taker else price
         notional=quantity*execution;fee=notional*.001
         if side=='BUY':
             if notional+fee>book.quote+1e-8:raise AssertionError('DCA overspend')
@@ -81,8 +85,8 @@ def dca_replay(frames,signals,filters,scenario):
 
     def reenter(book,price,ts):
         target=max(0.,95-book.base*price)
-        if book.quote < target*1.0012:return False
-        quantity=floor(target/(price*1.0002*1.001),filters[book.pair]['step_size'])
+        if book.quote < target*reentry_reserve:return False
+        quantity=floor(target/(price*(1+slippage)*1.001),filters[book.pair]['step_size'])
         if quantity*price>=filters[book.pair]['minimum_notional']:
             trade(book,'BUY',quantity,price,ts,'REENTRY',True)
         book.baseline_base=book.base
@@ -99,6 +103,12 @@ def dca_replay(frames,signals,filters,scenario):
             if gates[pair][i] and book.active:
                 book.pending='V22_RISK_OFF'
                 book.reenter_pending=False
+            elif price_action == 'exit' and price_gates[pair][i] and book.active:
+                if book.pending in ('', 'TAKE_PROFIT', 'STOP_LOSS', 'TIME_LIMIT'):
+                    if book.pending == 'STOP_LOSS':
+                        book.until = max(book.until, ts + 1800)
+                    book.pending = 'BTC_PRICE_PROTECTION'
+                    book.reenter_pending = False
             if book.pending:
                 reason=book.pending
                 if reason in {'TAKE_PROFIT','STOP_LOSS','TIME_LIMIT'}:
@@ -120,8 +130,8 @@ def dca_replay(frames,signals,filters,scenario):
                     events.append(dict(pair=pair,ts=ts,kind='EXIT_COMPLETE',reason=reason,dust_value=book.base*opens[pair]))
         # Portfolio re-entry is all-or-none and still requires both model gates.
         if portfolio_halted and ts>=portfolio_until:
-            ready=all(book.healthy>=3 and not gates[p][i] and ts>=book.until and
-                      book.quote>=max(0.,95-book.base*opens[p])*1.0012 for p,book in books.items())
+            ready=all(book.healthy>=3 and not buy_blocks[p][i] and ts>=book.until and
+                      book.quote>=max(0.,95-book.base*opens[p])*reentry_reserve for p,book in books.items())
             if ready:
                 for p,book in books.items():assert reenter(book,opens[p],ts)
                 portfolio_halted=False
@@ -129,11 +139,16 @@ def dca_replay(frames,signals,filters,scenario):
         if not portfolio_halted:
             for p,book in books.items():
                 if book.reenter_pending:
-                    if gates[p][i] or ts<book.until:book.reenter_pending=False
+                    if buy_blocks[p][i] or ts<book.until:book.reenter_pending=False
                     else:reenter(book,opens[p],ts)
         for pair,book in books.items():
             high,low=arrays[pair][i,2:4]
             executor=book.executor
+            if price_gates[pair][i] and executor and (i == 0 or not price_gates[pair][i-1]):
+                if executor['quantity']:
+                    executor['orders'] = [o for o in executor['orders'] if o['filled']]
+                else:
+                    book.executor = executor = None
             if book.active and ts>=book.until and not gates[pair][i] and executor:
                 for order in executor['orders']:
                     if not order['filled'] and low<=order['price']:
@@ -154,11 +169,11 @@ def dca_replay(frames,signals,filters,scenario):
                 reason='STRATEGY_LOSS' if value<=book.cycle_baseline-16 else 'STRATEGY_DRAWDOWN' if value<=book.peak*.92 else ''
                 if reason:book.pending=reason
             else:
-                healthy=not gates[pair][i] and ts+300>=max(book.until,portfolio_until)
+                healthy=not buy_blocks[pair][i] and ts+300>=max(book.until,portfolio_until)
                 book.healthy=book.healthy+1 if healthy else 0
                 if book.healthy>=3 and not portfolio_halted:book.reenter_pending=True
             # Orders are constructed at the completed close, eligible next bar only.
-            if book.active and not book.pending and not book.executor and ts+300>=book.until and not gates[pair][i]:
+            if book.active and not book.pending and not book.executor and ts+300>=book.until and not buy_blocks[pair][i]:
                 budget=min(95.,max(0.,book.quote))/1.001
                 orders=[]
                 for spread,weight in zip((.01,.02,.04,.08),(.1,.2,.3,.4)):
@@ -181,6 +196,8 @@ def dca_replay(frames,signals,filters,scenario):
                                risk_off=bool(gates[p][i]),active=b.active,cycle_peak=b.peak,cycle_baseline=b.cycle_baseline,
                                phase='EXITING' if b.pending else 'ACTIVE' if b.active else
                                'COOLDOWN' if ts+300<max(b.until,portfolio_until) else 'REENTRY'))
+            if price_action != 'none':
+                equity[-1]['price_protection'] = bool(price_gates[p][i])
     return pd.DataFrame(equity),pd.DataFrame(trades),pd.DataFrame(events),books
 
 

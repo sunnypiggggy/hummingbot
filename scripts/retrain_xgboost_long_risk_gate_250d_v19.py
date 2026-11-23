@@ -41,6 +41,8 @@ OUTPUT_DIR = Path("results/backtests/xgboost_grid_long_risk_gate_v19_250d")
 SOURCE_DIR = Path("results/backtests/eth_xgboost_long_risk_gate_v15_250d")
 PAIRS = ("BTC-FDUSD", "ETH-FDUSD")
 TARGETS = ("long_event_72h", "long_event_120h")
+ONSET_PERSISTENCE_HOURS = 12
+ONSET_HISTORY_HOURS = 24
 HOUR = 3600
 DAY = 24 * HOUR
 START_TS = int(pd.Timestamp("2025-11-23T15:00:00Z").timestamp())
@@ -189,30 +191,38 @@ def add_structure_features(panel: pd.DataFrame) -> pd.DataFrame:
     return output.reset_index(drop=True)
 
 
-def event_onset_target(regime: pd.Series, horizon: int, lead_hours: int = 24) -> tuple[pd.Series, pd.Series]:
-    """Predict a new persistent-risk onset within the next lead window.
-
-    Tail rows without a fully observed regime horizon remain NaN.  Positive
-    rows receive inverse-overlap uniqueness weights by onset event.
-    """
+def accepted_event_onsets(regime: pd.Series) -> np.ndarray:
+    """Locate event starts using the frozen persistence and refractory rules."""
     values = regime.astype("float").to_numpy()
     valid = np.isfinite(values)
     # The original forward-risk label can flicker around its threshold.  An
     # event begins only when at least 9 of the next 12 labels describe the
     # persistent regime and no more than 6 of the prior 24 do.  This turns a
     # long decline into one onset rather than dozens of correlated positives.
-    future_persistence = pd.Series(values).rolling(12, min_periods=12).mean().shift(-11).to_numpy()
-    prior_risk = pd.Series(values).rolling(24, min_periods=24).mean().shift(1).to_numpy()
+    observed = pd.Series(values)
+    future_persistence = observed.rolling(ONSET_PERSISTENCE_HOURS).mean().shift(1 - ONSET_PERSISTENCE_HOURS).to_numpy()
+    prior_risk = observed.rolling(ONSET_HISTORY_HOURS).mean().shift(1).to_numpy()
     onset = valid & (future_persistence >= .75) & (prior_risk <= .25)
     # Enforce a 48-hour refractory period between adjacent onset candidates.
     accepted = np.zeros(len(values), dtype=bool); last = -10**9
     for position in np.flatnonzero(onset):
         if position - last >= 48:
             accepted[position] = True; last = int(position)
-    onset = accepted
-    target = np.full(len(values), np.nan)
-    uniqueness = np.ones(len(values), dtype=float)
-    last_usable = len(values) - lead_hours - horizon
+    return accepted
+
+
+def event_onset_target(regime: pd.Series, horizon: int, lead_hours: int = 24) -> tuple[pd.Series, pd.Series]:
+    """Build the frozen event label and inverse-overlap weights."""
+    onset = accepted_event_onsets(regime)
+    return event_targets_from_onsets(onset, regime.index, horizon, lead_hours)
+
+
+def event_targets_from_onsets(
+    onset: np.ndarray, index_labels: pd.Index, horizon: int, lead_hours: int,
+) -> tuple[pd.Series, pd.Series]:
+    target = np.full(len(onset), np.nan)
+    uniqueness = np.ones(len(onset), dtype=float)
+    last_usable = len(onset) - lead_hours - horizon
     for index in range(max(0, last_usable + 1)):
         future = np.flatnonzero(onset[index:index + lead_hours + 1])
         target[index] = float(len(future) > 0)
@@ -220,7 +230,7 @@ def event_onset_target(regime: pd.Series, horizon: int, lead_hours: int = 24) ->
             event_index = index + int(future[0])
             eligible = np.arange(max(0, event_index - lead_hours), event_index + 1)
             uniqueness[index] = 1.0 / max(1, len(eligible))
-    return pd.Series(target, index=regime.index), pd.Series(uniqueness, index=regime.index)
+    return pd.Series(target, index=index_labels), pd.Series(uniqueness, index=index_labels)
 
 
 def prepare_panel(source: pd.DataFrame) -> pd.DataFrame:
@@ -273,9 +283,21 @@ def sample_weights(frame: pd.DataFrame) -> np.ndarray:
 def fit_leakage_safe(frame: pd.DataFrame, cutoff: int, config: Mapping[str, Any], features: Sequence[str]) -> tuple[XGBClassifier, pd.DataFrame, dict[str, Any]]:
     mature, development, early_train, early = split_training(frame, cutoff)
     calibration = mature.loc[~mature.index.isin(development.index)].copy()
+    return fit_partitioned_week(
+        mature, development, early_train, early, calibration, cutoff, config, features,
+    )
+
+
+def fit_partitioned_week(
+    mature: pd.DataFrame, development: pd.DataFrame, early_train: pd.DataFrame,
+    early: pd.DataFrame, calibration: pd.DataFrame, cutoff: int,
+    config: Mapping[str, Any], features: Sequence[str], *, xgb_threads: int | None = None,
+) -> tuple[XGBClassifier, pd.DataFrame, dict[str, Any]]:
+    """Fit the same learner to the partitions supplied by the calling protocol."""
+    thread_override = {} if xgb_threads is None else {"n_jobs": xgb_threads}
     cap = int(config["n_estimators"]); trees = cap; score = np.nan
     if bool(config["uses_early_stopping"]):
-        model = XGBClassifier(**tune.config_params(config), early_stopping_rounds=50)
+        model = XGBClassifier(**(tune.config_params(config) | thread_override), early_stopping_rounds=50)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             model.fit(early_train[list(features)], early_train.target.astype(int),
@@ -283,7 +305,7 @@ def fit_leakage_safe(frame: pd.DataFrame, cutoff: int, config: Mapping[str, Any]
                       eval_set=[(early[list(features)], early.target.astype(int))], verbose=False)
         trees = min(cap, max(1, int(getattr(model, "best_iteration", cap - 1)) + 1))
         score = float(getattr(model, "best_score", np.nan))
-    final = XGBClassifier(**tune.config_params(config, n_estimators=trees))
+    final = XGBClassifier(**(tune.config_params(config, n_estimators=trees) | thread_override))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         final.fit(development[list(features)], development.target.astype(int),

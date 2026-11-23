@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Any, Dict, Optional
 
 from stocks_runtime.ledger import LedgerLimitExceeded, PostgresManagedLedger
-from stocks_runtime.executor_config import order_type_name, trade_side_name
+from stocks_runtime.executor_config import equity_fee_reserve, order_type_name, principal_for, session_round_owner, trade_side_name
 
 
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -31,6 +31,14 @@ class StocksExecutorPolicy:
         self.symbols: set[str] = set()
         self.prices: Dict[str, Decimal] = {}
         self.trading_date: Optional[str] = None
+        self.live_account = None
+        self.history = None
+
+    def new_risk_ready(self) -> bool:
+        return bool(
+            self.live_account and self.live_account.current and self.history
+            and self.history.ready and not self.history.external_latched
+        )
 
     def update_market(self, symbols: set[str], prices: Dict[str, Decimal], trading_date: Optional[str] = None) -> None:
         self.symbols = symbols
@@ -76,6 +84,9 @@ class StocksExecutorPolicy:
         reserve: bool,
         schedule: Optional[Dict[str, Any]] = None,
         exclude_executor_id: Optional[str] = None,
+        session_request: Optional[Dict[str, Any]] = None,
+        session_principal: Optional[Decimal] = None,
+        session_order: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         config = dict(executor_config)
         executor_id = str(config.get("id", ""))
@@ -96,20 +107,34 @@ class StocksExecutorPolicy:
         if symbol not in self.symbols:
             raise ValueError(f"{symbol} is not present in the current direct-equity exchangeInfo")
         side = trade_side_name(config.get("side"))
+        if self.mode != "PAPER" and self.live_account is not None:
+            if self.live_account.current is None:
+                raise PermissionError("币安资金钱包持仓快照不可用")
+            if side == "BUY" and not self.new_risk_ready():
+                raise PermissionError("币安成交历史尚未完成对账")
         whitelist = await self.ledger.whitelist_entry(symbol)
         if side == "BUY" and (not whitelist or not bool(whitelist.get("enabled"))):
             raise LedgerLimitExceeded(f"{symbol} is not enabled in the operator whitelist")
         amount = Decimal(str(config.get("amount", "0")))
-        if amount <= 0:
+        if amount <= 0 and session_request is None:
             raise ValueError("amount must be positive base shares")
         price = Decimal(str(config.get("price") or config.get("entry_price") or self.prices.get(symbol, 0)))
-        if price <= 0:
-            raise ValueError(f"no fresh executable price is available for {symbol}")
+        market_budget = None
+        if config.get("market_total_budget") is not None:
+            market_budget = Decimal(str(config["market_total_budget"]))
+            if (side != "BUY" or executor_type != "order_executor"
+                    or order_type_name(config.get("execution_strategy")) != "MARKET"
+                    or not market_budget.is_finite() or market_budget <= Decimal(".35")
+                    or market_budget != market_budget.quantize(Decimal(".01"))):
+                raise ValueError("无效的含费市价买入预算")
+        if price <= 0 and session_request is None:
+            if market_budget is None:
+                raise ValueError(f"no fresh executable price is available for {symbol}")
         if executor_type == "order_executor":
             strategy = order_type_name(config.get("execution_strategy"))
             if strategy not in {"LIMIT", "MARKET"}:
                 raise ValueError("OrderExecutor supports LIMIT or MARKET only")
-            if strategy == "LIMIT" and config.get("price") is None:
+            if strategy == "LIMIT" and config.get("price") is None and session_request is None:
                 raise ValueError("LIMIT requires price")
         else:
             if side != "BUY":
@@ -125,7 +150,7 @@ class StocksExecutorPolicy:
                     raise ValueError(f"{field} supports LIMIT or MARKET only")
         limits = await self.ledger.active_limits()
         current_pnl = await self.ledger.managed_pnl(self.prices)
-        if self.trading_date:
+        if self.trading_date and (session_request is None or reserve):
             await self.ledger.set_trading_date(self.trading_date, current_pnl)
         daily_pnl = await self.ledger.daily_pnl(current_pnl)
         if side == "BUY" and daily_pnl <= -limits.daily_loss_limit:
@@ -134,7 +159,9 @@ class StocksExecutorPolicy:
                 requested="BUY", current=str(-daily_pnl), available="0",
                 limit=str(limits.daily_loss_limit),
             )
-        estimated_notional = amount * price
+        estimated_notional = session_principal if session_principal is not None else amount * price
+        if market_budget is not None:
+            estimated_notional = principal_for(market_budget)
         if estimated_notional > limits.max_order_notional:
             raise PolicyViolation(
                 "超过单笔本金限额", "请求本金超过当前单笔运行限额",
@@ -142,7 +169,18 @@ class StocksExecutorPolicy:
                 available=str(limits.max_order_notional), limit=str(limits.max_order_notional),
             )
         fee_reserve = Decimal("0.35") if estimated_notional <= 350 else estimated_notional * Decimal("0.001")
+        if session_request is not None:
+            fee_reserve = equity_fee_reserve(estimated_notional)
+            if config.get("price") is None and side == "BUY":
+                fee_reserve = Decimal(session_request["quote_budget"]) - estimated_notional
+        if market_budget is not None:
+            fee_reserve = market_budget - estimated_notional
         usage = await self.ledger.capital_usage(self.prices, exclude_executor_id=exclude_executor_id)
+        if (session_request is not None or market_budget is not None) and side == "BUY":
+            available = Decimal(usage["quote_available"]) - usage["pending_buy_principal"] - usage["fee_reserve"]
+            if available < estimated_notional + fee_reserve:
+                raise PolicyViolation("资金不足", "可用现金不足以覆盖本金与费用",
+                                      requested=str(estimated_notional + fee_reserve), available=str(max(0, available)))
         exposure = Decimal(usage["principal_and_mtm"])
         if side == "BUY" and exposure + estimated_notional > limits.max_managed_exposure:
             raise PolicyViolation(
@@ -178,6 +216,16 @@ class StocksExecutorPolicy:
         )
         if side == "SELL" and source_owner:
             available = await self.ledger.managed_available(source_owner, symbol)
+            if session_request is not None and exclude_executor_id:
+                reserved = await self.ledger.executor_record(exclude_executor_id)
+                if reserved and reserved["source_owner"] == source_owner and reserved["symbol"] == symbol:
+                    available += reserved["requested_base"]
+            if self.mode != "PAPER" and self.live_account is not None:
+                snapshot = self.live_account.current
+                if snapshot is None:
+                    raise PermissionError("币安资金钱包持仓快照不可用")
+                actual = next((row["available"] for row in snapshot["items"] if row["symbol"] == symbol), 0)
+                available = min(available, actual)
             if available < amount:
                 raise LedgerLimitExceeded(f"managed {symbol} inventory is insufficient for SELL")
         common = {
@@ -202,13 +250,13 @@ class StocksExecutorPolicy:
             return {"allowed": True, "executor_id": executor_id, **common}
         reserve_args = dict(
             executor_id=executor_id,
-            executor_type=executor_type,
+            executor_type="session_limit" if session_request is not None else executor_type,
             symbol=symbol,
             side=side,
             requested_base=amount,
             estimated_notional=estimated_notional,
             fee_reserve=fee_reserve,
-            config=config,
+            config=session_request if session_request is not None else config,
             source_owner=source_owner,
             positions_mtm=Decimal(usage["positions_mtm"]),
             symbol_position_mtm=Decimal(usage["positions_by_symbol"].get(symbol, 0)),
@@ -216,6 +264,23 @@ class StocksExecutorPolicy:
         )
         if schedule is not None:
             reserve_args["schedule"] = schedule
+        if session_order is not None:
+            reserve_args["session_order"] = session_order
         result = await self.ledger.reserve_intent(**reserve_args)
         result.update({"allowed": True, **common})
         return result
+
+    async def check_session_order(self, request, principal, quantity, price=None, *,
+                                  reservation=None, has_reservation=False):
+        """Value a confirmed budget before a share count exists; use the same account limits at send."""
+        owner = request.get("source_owner")
+        if request["side"] == "SELL" and request.get("round_id"):
+            owner = session_round_owner(request["round_id"])
+        config = dict(id=request["id"], type="order_executor", connector_name="binance_stocks",
+                      trading_pair=request["symbol"] + "-USDC", side=request["side"], execution_strategy="LIMIT",
+                      amount=quantity, price=price, managed_source_owner=owner)
+        return await self._validate(
+            config, "stocks_managed", "session-limit", reserve=reservation is not None,
+            exclude_executor_id=request["id"] if has_reservation else None,
+            session_request=request, session_principal=principal, session_order=reservation,
+        )

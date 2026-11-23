@@ -52,29 +52,6 @@ async def migrate_batch(connection, *, limit=50000):
           FROM quote_batch q WHERE EXISTS (SELECT 1 FROM {s}.paper_trades t
             WHERE t.run_id=q.run_id AND t.quote_event_id=q.event_id) ON CONFLICT DO NOTHING
         """)
-        await connection.execute(f"""
-          WITH bucketed AS (SELECT *,
-            CASE WHEN event_time<$1::timestamptz-interval '30 days' THEN 3600 ELSE 60 END AS seconds,
-            CASE WHEN event_time<$1::timestamptz-interval '30 days'
-              THEN date_trunc('hour',event_time) ELSE date_trunc('minute',event_time) END AS bucket
-            FROM quote_batch WHERE event_time >= $1::timestamptz-interval '370 days'),
-          grouped AS (SELECT run_id,symbol,bucket,seconds,min(event_time) AS first_time,max(event_time) AS last_time,
-            (array_agg(bid ORDER BY event_time,event_id))[1] AS first_bid,
-            (array_agg(ask ORDER BY event_time,event_id))[1] AS first_ask,
-            (array_agg(bid ORDER BY event_time DESC,event_id DESC))[1] AS last_bid,
-            (array_agg(ask ORDER BY event_time DESC,event_id DESC))[1] AS last_ask,
-            min(bid) AS min_bid,max(ask) AS max_ask,count(*) AS samples
-            FROM bucketed GROUP BY run_id,symbol,bucket,seconds)
-          INSERT INTO {s}.paper_quote_summaries AS old SELECT * FROM grouped
-          ON CONFLICT(run_id,symbol,bucket,seconds) DO UPDATE SET
-            first_bid=CASE WHEN excluded.first_time<old.first_time THEN excluded.first_bid ELSE old.first_bid END,
-            first_ask=CASE WHEN excluded.first_time<old.first_time THEN excluded.first_ask ELSE old.first_ask END,
-            last_bid=CASE WHEN excluded.last_time>=old.last_time THEN excluded.last_bid ELSE old.last_bid END,
-            last_ask=CASE WHEN excluded.last_time>=old.last_time THEN excluded.last_ask ELSE old.last_ask END,
-            first_time=least(old.first_time,excluded.first_time),last_time=greatest(old.last_time,excluded.last_time),
-            min_bid=least(old.min_bid,excluded.min_bid),max_ask=greatest(old.max_ask,excluded.max_ask),
-            samples=old.samples+excluded.samples
-        """, progress["started_at"])
         await connection.execute(f"UPDATE {s}.paper_quote_migration SET next_block=$1,migrated=migrated+$2 WHERE singleton",
                                  end, count)
         return {"completed": False, "migrated": progress["migrated"]+count}

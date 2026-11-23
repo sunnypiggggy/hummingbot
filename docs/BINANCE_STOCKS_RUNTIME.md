@@ -16,7 +16,11 @@
 `disclaimer_confirmed=true`。Shadow 只返回验证结果；Paper 会执行完整的本地模拟成交，
 但不会产生 Binance 经济订单。
 
-## 2. 归属口径
+## 2. 账户查询与归属口径
+
+`GET /stocks/account-positions` 读取资金钱包的签名余额快照，返回 `EQ_` 标的的可用、
+锁定、冻结、转出中股数和采集时间。快照不可用时返回 `items: null`。
+`GET /stocks/managed-positions` 提供按机器人归属批次记录的股数。
 
 `ManagedLedgerEquityPositionProvider` 不是 Binance 全账户持仓接口。它只证明：
 
@@ -32,9 +36,15 @@ position_source=managed_ledger_non_authoritative
 external_positions_unknown=true
 ```
 
-GOOG、MU、NVDA 等部署前仓位属于外部库存，不导入、不认领、不出售。部署后若发现
-非本前缀的新美股成交，系统锁存新增 BUY、撤销未成交入场风险，但已有仓位的止损、
-止盈和时间退出继续工作。
+账户已有股票默认属于外部库存。用户可用 `POST /stocks/adoptions/preview` 预检，
+再用 `POST /stocks/adoptions` 单笔纳管。确认份额以资金钱包可用量、挂单和已归属库存为上限。
+纳管在账本中登记库存转入，配置的止损、止盈及计时由只退出的仓位执行器接续管理。
+外部成交仍锁存新增 BUY。无法核对的历史记录会暂停新增 BUY，已核实归属的退出继续受
+卖出预留和资金钱包可用量限制。
+
+实盘经济操作使用 `X-Stock-Expected-Mode: LIVE` 绑定预检模式。账户估值由后台采样，
+`GET /stocks/account-performance?window=4h|24h|7d` 返回 Funding USDC 加正股估值及区间权益变动。
+账户资金划转未核对时，权益变动不作为交易收益率。
 
 ## 3. 风险限制
 
@@ -77,8 +87,13 @@ GOOG、MU、NVDA 等部署前仓位属于外部库存，不导入、不认领、
 }
 ```
 
-LIMIT 固定为 `EXTENDED + DAY`。MARKET 仍用基础股数表达；connector 使用 10 秒内的
-ask 换算为 Binance `notional`。MARKET SELL 使用 `quantity`，且 MARKET 仅在 RTH 放行。
+此入口的固定价格 LIMIT 使用 `EXTENDED + DAY`。市价买入用 10 秒内的卖一将股数换算为币安的 `notional`。市价卖出使用 `quantity`。市价单仅在正常盘执行。
+
+### 24 小时首报价限价单与单轮策略
+
+Telegram 私聊和 Mini App 使用相同意向编号。普通单预检使用 `POST /stocks/session-orders/preview`，确认使用 `POST /stocks/session-orders`。买入授权含费预算，卖出授权归属股数。确认后首次合资格卖一或买一决定基准，按百分比偏移计算限价并对齐交易价位。发送前再次查询盘口并核对时段、方向、限价范围及预留。休市或报价失效时继续等待，未提交的普通单在目标交易日结束时到期。到达币安的委托使用 `tradingSession=24H`、`timeInForce=DAY`。查询 `GET /stocks/session-orders/{id}` 可读取锁价、原客户订单号、币安编号与成交进度。
+
+单轮策略使用 `/stocks/session-rounds/preview` 预检，`POST /stocks/session-rounds` 确认，`GET /stocks/session-rounds/{id}` 查看原轮次。首个合资格卖一锁定整轮档位，各档触发时才预留资金。跨日先核对旧子单的最终成交、费用及可用余量，再续用本档剩余预算或本轮剩余股数。回执不确定时，系统按原客户订单号查证。再次运行须建立新的轮次编号。
 
 ### PositionExecutor
 
@@ -217,6 +232,12 @@ Shadow 读取真实行情、Funding USDC、订单及成交，Executor 创建返�
 不得出现本前缀新经济订单。
 
 ### 实盘（另行人工授权）
+
+本次 OCI 专库使用 `BINANCE_STOCKS_DATABASE_NAME=hummingbot_stocks_live`。
+首次创建应单独执行，常驻服务保持 `BINANCE_STOCKS_DATABASE_CREATE_ENABLED=false`。
+先以 `SHADOW` 验证资金、流水及权限。Mini App 由管理 Bot 的回环端口 8091 提供，
+通过 `https://trading-control.sunnypiggy.website:10443/stocks/` 接入专用 Caddy HTTPS 监听。
+站点模板位于 [ops/stocks-live/Caddyfile.example](../ops/stocks-live/Caddyfile.example)。
 
 只有 Shadow 报告通过、外部活动已审计、管理账本为零且 Binance 法律确认已由用户完成后，
 才能在另一次变更中同时设置：

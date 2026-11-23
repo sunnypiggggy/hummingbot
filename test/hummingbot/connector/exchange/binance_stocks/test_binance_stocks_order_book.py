@@ -5,6 +5,17 @@ from hummingbot.core.data_type.order_book import OrderBook
 
 
 class BinanceStocksOrderBookTests(TestCase):
+    def test_official_rest_depth_and_nullable_ws_source_timestamp(self):
+        message = BinanceStocksOrderBook.snapshot_message_from_exchange(
+            {"symbol": "AAPL", "bidPrice": "100", "bidSize": 2, "askPrice": "101", "askSize": 3,
+             "T": None, "E": 1000},
+            timestamp=1,
+            metadata={"trading_pair": "AAPL-USDC"},
+        )
+        self.assertEqual(2, message.bids[0].amount)
+        self.assertEqual(3, message.asks[0].amount)
+        self.assertEqual(1000, message.update_id)
+
     def test_each_quote_is_a_complete_one_level_snapshot(self):
         first = BinanceStocksOrderBook.snapshot_message_from_exchange(
             {"s": "AAPL", "bp": "199.90", "bs": "10", "ap": "200.00", "as": "8", "T": 1000},

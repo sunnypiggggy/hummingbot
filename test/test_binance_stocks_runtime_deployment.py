@@ -15,7 +15,8 @@ class BinanceStocksRuntimeDeploymentTests(TestCase):
         self.assertEqual(["127.0.0.1:8001:8000"], service["ports"])
         self.assertNotIn("/var/run/docker.sock:/var/run/docker.sock", service.get("volumes", []))
         self.assertEqual(["binance_stocks_credentials"], service["secrets"])
-        self.assertEqual("hummingbot_stocks", service["environment"]["BINANCE_STOCKS_DATABASE_NAME"])
+        self.assertEqual("${BINANCE_STOCKS_DATABASE_NAME:-hummingbot_stocks}",
+                         service["environment"]["BINANCE_STOCKS_DATABASE_NAME"])
         self.assertNotIn("BINANCE_STOCKS_LIVE_AUTHORIZED", service["environment"])
         for name in (
             "BINANCE_STOCKS_MAX_ORDER_USDC", "BINANCE_STOCKS_MAX_SYMBOL_USDC",

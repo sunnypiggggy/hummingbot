@@ -1,0 +1,194 @@
+from copy import deepcopy
+from decimal import Decimal
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from stocks_runtime.policy import PolicyViolation
+from stocks_runtime.session_rounds import (
+    RoundTerms,
+    SessionRounds,
+    initial_progress,
+    projection,
+    preview_round,
+    submit_round,
+)
+
+
+class Venue:
+    def __init__(self):
+        self.book = dict(
+            eligible=True,
+            overnight_supported=True,
+            tradability="BUY_SELL",
+            trading_date="2026-11-23",
+            bid="99",
+            ask="100",
+            tick_size=".01",
+            min_notional="1",
+            quote_at_ms=1000,
+        )
+        self.records, self.posts, self.cancels = {}, [], []
+        self.low_cash = False
+        self.state = SimpleNamespace(stocks_policy=SimpleNamespace(history=SimpleNamespace(ready=True)))
+
+    async def snapshot(self, symbol, session="24H"):
+        assert symbol == "MU"
+        return dict(self.book)
+
+    async def get(self, key):
+        return self.records.get(key)
+
+    async def child(self, data, *, round_id, limit_price):
+        if self.low_cash and data["side"] == "BUY":
+            raise PolicyViolation("资金不足", "可用资金不足", available="20")
+        assert data["id"] not in self.records
+        self.posts.append(data)
+        self.records[data["id"]] = dict(
+            state="OPEN",
+            cumulative_quote="0",
+            cumulative_base="0",
+            cumulative_fee="0",
+            accounting_verified=True,
+        )
+
+    async def cancel(self, key):
+        self.cancels.append(key)
+        self.records[key]["state"] = "CANCEL_PENDING"
+
+
+def scenario():
+    venue = Venue()
+    rounds = SessionRounds(SimpleNamespace(SCHEMA="test"), venue)
+    terms = dict(
+        id="round-001",
+        session="24H",
+        symbol="MU",
+        first_drop=2,
+        first_amount=100,
+        spacing=3,
+        adds=2,
+        add_amount=50,
+        take_mode="PERCENT",
+        take_value=5,
+    )
+    progress = dict(initial_progress(), confirmed_at_ms=1000)
+    return rounds, venue, terms, progress
+
+
+@pytest.mark.asyncio
+async def test_confirm_handler_leaves_first_eligible_book_for_persisted_round():
+    _, _, values, _ = scenario()
+    terms = RoundTerms(**values)
+    service = SimpleNamespace(get=AsyncMock(side_effect=KeyError), confirm=AsyncMock(return_value=values))
+    now = time.time_ns() // 1_000_000
+    book = AsyncMock(return_value={"eligible": True, "bid":"102", "ask": "103", "tradability":"BUY_SELL",
+                                   "quote_at_ms":now, "session_close_ms":now+60000, "overnight_supported": True})
+    state = SimpleNamespace(
+        stocks_settings=SimpleNamespace(mode="LIVE"),
+        stocks_economic_authorized=True,
+        stocks_policy=SimpleNamespace(new_risk_ready=lambda: True),
+        stocks_ledger=SimpleNamespace(whitelist_entry=AsyncMock(return_value={"enabled": True})),
+        stocks_session_rounds=service,
+        stocks_session_orders=SimpleNamespace(snapshot=book),
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state), headers={"X-Stock-Expected-Mode": "LIVE"})
+    assert (await preview_round(terms, request))["indicative_ask"] == "103"
+    await submit_round(terms, request)
+    assert book.await_count == 1
+    service.confirm.assert_awaited_once_with(values)
+
+
+@pytest.mark.asyncio
+async def test_gap_waits_for_a_distinct_quote_and_protects_filled_shares_when_cash_is_short():
+    rounds, venue, terms, p = scenario()
+    await rounds.evaluate(terms, p)
+    assert [x["price"] for x in p["levels"]] == ["98.00", "95.00", "92.00"]
+    venue.book.update(quote_at_ms=1001, ask="90", bid="89")
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    assert len(venue.posts) == 1
+    first = venue.records[venue.posts[0]["id"]]
+    first.update(state="FILLED", cumulative_base="1", cumulative_quote="90", cumulative_fee=".35")
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    assert len(p["children"]) == 1 and p["target_price"] == "94.87"
+    venue.book["quote_at_ms"] = 1002
+    venue.low_cash = True
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    assert p["state"] == "PAUSED" and "30.00 USDC" in p["reason"]
+    venue.book.update(quote_at_ms=1003, ask="101", bid="100")
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    assert len(venue.posts) == 2
+    assert venue.posts[1]["side"] == "SELL" and venue.posts[1]["shares"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_take_profit_waits_for_final_cancel_and_fee_before_selling():
+    rounds, venue, terms, p = scenario()
+    await rounds.evaluate(terms, p)
+    venue.book.update(quote_at_ms=1001, ask="98", bid="97")
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    key = venue.posts[0]["id"]
+    venue.records[key].update(
+        state="PARTIALLY_FILLED", cumulative_base=".6", cumulative_quote="58.8", cumulative_fee=".35"
+    )
+    venue.book.update(quote_at_ms=1002, ask="106", bid="105")
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    assert venue.cancels == [key] and len(venue.posts) == 1
+    venue.records[key].update(state="CANCELED", accounting_verified=False)
+    await rounds.evaluate(terms, p)
+    assert p["state"] == "RECONCILING" and len(venue.posts) == 1
+    venue.records[key].update(accounting_verified=True, cumulative_base=".7", cumulative_quote="68.6")
+    recovered = deepcopy(p)
+    for _ in range(3):
+        await rounds.evaluate(terms, recovered)
+    assert venue.posts[1]["shares"] == "0.7"
+    assert recovered["target_price"] == "103.43"
+
+
+def test_projection_uses_actual_buys_prior_sales_and_only_incremental_fee_on_active_exit(monkeypatch):
+    from stocks_runtime import session_rounds
+    monkeypatch.setattr(session_rounds, "time", SimpleNamespace(time_ns=lambda: 1000_000_000))
+    _, venue, terms, p = scenario()
+    terms.update(take_mode="NET",take_value=10)
+    rules = dict(phase="MARKET_OPEN", fractional=True, fractional_extended=True, min_qty=".01",
+                 step_size=".01", session_close_ms=100000, quote_at_ms=1000)
+    book = {**venue.book, **rules}
+    p.update(anchor="100", levels=[dict(price=str(px),budget=b) for px,b in [(98,100),(95,50),(92,50)]])
+    def child(side, state, level, qty, gross, fee, price):
+        return dict(side=side, state=state, level=level, cumulative_base=qty,
+                    cumulative_quote=gross, cumulative_fee=fee, price=price)
+    p["children"] = [child("BUY","EXPIRED",0,".4","38",".35","98"),
+                     child("BUY","FILLED",0,".6","57",".35","98"),
+                     child("BUY","PARTIALLY_FILLED",1,".3","27",".35","95") | {"quantity":".50"}]
+    before = deepcopy(p)
+    chart = projection(terms,p,book)
+    assert p == before
+    assert (chart["bid"],chart["ask"],chart["next"]["index"]) == ("99","100",2)
+    assert [(l["status"],l["basis"]) for l in chart["levels"]] == [
+        ("FILLED","ACTUAL"),("PARTIAL","ACTUAL"),("WAITING","ESTIMATE")]
+    assert chart["levels"][0]["filled_qty"] == "1" and chart["levels"][0]["break_even"] == "96.05"
+    assert Decimal(chart["break_even"]) == Decimal("94.93") and chart["buy_fees"] == "1.05"
+    p["exiting"] = True
+    p["children"].append(child("SELL","PARTIALLY_FILLED",None,".3","42",".35","103"))
+    chart = projection(terms,p,book)
+    assert (chart["next"],chart["qty"],chart["sale_net"],chart["sell_fees"]) == (None,"1","41.65","0.35")
+    assert (chart["break_even"],chart["target"],chart["locked_exit_price"]) == ("81.4","91.4","103")
+    p["children"][-1]["state"] = "EXPIRED"
+    reopened = projection(terms,p,book)
+    assert (reopened["break_even"],reopened["target"],reopened["locked_exit_price"]) == ("81.75","91.75",None)
+    assert projection(terms,p,{**book,"eligible":False})["bid"] is None
+    assert projection(terms,p,{**book,"session_close_ms":999})["ask"] is None
+    assert projection(terms,p,{**book,"tradability":"SELL"})["ask"] is None
+    assert projection(terms,p,{**book,"tradability":"BUY"})["bid"] is None
+    p["state"] = "RECONCILING"
+    pending = projection(terms,p,book)
+    assert [pending[k] for k in ("bid","ask","break_even","target","next")] == [None]*5

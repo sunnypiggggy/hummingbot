@@ -574,7 +574,7 @@ class TelegramFlowTests(TestCase):
             self.assertIn("Binance真实经济请求计数：0", text)
             bot.store.close()
 
-    def test_paused_paper_hides_orders_and_blocks_old_callbacks_without_runtime(self):
+    def test_paused_paper_hides_orders_and_only_probes_runtime_mode(self):
         from dataclasses import replace
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as raw:
@@ -598,7 +598,24 @@ class TelegramFlowTests(TestCase):
             bot._notify_stock_schedules()
             bot.reports = FakeReports()
             self.assertIn("暂无新账本收益", bot._profit())
-            self.assertEqual([], bot.stocks.mock_calls)
+            self.assertTrue(all(call[0] == "health" for call in bot.stocks.mock_calls))
+            bot.store.close()
+
+    def test_paused_paper_preserves_live_and_shadow_desk_navigation(self):
+        from dataclasses import replace
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as raw:
+            bot = self._bot(Path(raw))
+            bot.settings = replace(bot.settings, stocks_paper_paused=True)
+            bot.stocks = Mock()
+            bot.miniapp = Mock()
+            for mode in ("LIVE","SHADOW"):
+                bot.stocks.health.return_value = {"runtime_mode":mode}
+                text,rows=bot._stock_menu()
+                self.assertIn(mode,text)
+                labels=[label for row in rows for label,_ in row]
+                self.assertIn("币安账户持仓",labels)
+                self.assertIn("打开美股交易台",labels)
             bot.store.close()
 
     def _pending_model(self, root):
@@ -1082,7 +1099,7 @@ class TelegramFlowTests(TestCase):
             self.assertIn("当前模型周：第39周", model)
             self.assertIn("BTC：Risk-On（普通BUY放行）", model)
             self.assertIn("ETH：Risk-Off（普通BUY阻止）", model)
-            self.assertIn("当前模型精确360天回测：缺失", model)
+            self.assertIn("最近一根已收盘的5分钟K线", model)
             self.assertNotIn("Release", model)
             self.assertNotIn("Generation", model)
             self.assertNotIn("哈希", model)
@@ -1105,7 +1122,7 @@ class TelegramFlowTests(TestCase):
                 self.assertLessEqual(len(callback.encode()), 64)
             bot.store.close()
 
-    def test_current_model_exact_evidence_buttons_send_directly_without_hash_caption(self):
+    def test_current_model_rolling_buttons_replace_frozen_evidence_callbacks(self):
         with tempfile.TemporaryDirectory() as raw:
             bot = self._bot(Path(raw))
             parameters = FakeParameters()
@@ -1122,12 +1139,10 @@ class TelegramFlowTests(TestCase):
             bot.parameters = parameters
             _, rows = bot._v22_model()
             callbacks = [callback for row in rows for _, callback in row]
-            self.assertIn("p:img:current:grid:BTC", callbacks)
+            self.assertIn("p:roll:current:aaaaaaaaaaaaaaaa:grid:BTC", callbacks)
             text, _ = bot._handle_parameters("p:img:current:grid:BTC", 7)
-            self.assertIn("已发送", text)
-            caption = bot.telegram.sent[-1][1]
-            self.assertNotIn("sha", caption.lower())
-            self.assertNotIn("哈希", caption)
+            self.assertIn("最新模型页", text)
+            self.assertFalse(bot.telegram.sent)
             bot.store.close()
 
     def test_model_approval_pages_do_not_expose_technical_hashes(self):

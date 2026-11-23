@@ -49,6 +49,7 @@ class BinanceStocksAPIOrderBookDataSource(OrderBookTrackerDataSource):
     async def _request_quote(self, trading_pair: str) -> Dict[str, Any]:
         symbol = await self._connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
         assistant = await self._api_factory.get_rest_assistant()
+        requested_at_ms = int(self._time() * 1000)
         response = await assistant.execute_request(
             url=web_utils.public_rest_url(CONSTANTS.QUOTE_PATH_URL, self._domain),
             params={"symbol": symbol},
@@ -59,8 +60,9 @@ class BinanceStocksAPIOrderBookDataSource(OrderBookTrackerDataSource):
         payload = extract_payload(response)
         if isinstance(payload, list):
             payload = payload[0] if payload else {}
-        if not isinstance(payload, dict):
-            raise IOError(f"Unexpected quote response for {trading_pair}: {response}")
+        if not isinstance(payload, dict) or payload.get("symbol", payload.get("s")) != symbol:
+            raise IOError(f"Missing or mismatched quote for {trading_pair}")
+        payload = dict(payload, requestStartedAt=requested_at_ms)
         self._connector.process_quote_event(payload)
         return payload
 

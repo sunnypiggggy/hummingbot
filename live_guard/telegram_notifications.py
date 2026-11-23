@@ -43,6 +43,7 @@ SCHEMA = "ethbtc-telegram-event-v1"
 MARKDOWN_MESSAGE_PREFIX = "__TELEGRAM_MARKDOWN_V1__\n"
 MECHANISMS = (
     "v22_weekly_buy_gate",
+    "btc_v23_owned_exit",
     "fomc_gate",
     "strategy_loss_breaker",
     "strategy_drawdown_breaker",
@@ -463,414 +464,578 @@ def mechanism_enabled(mechanism: str, environ: Mapping[str, str] | None = None) 
     return True
 
 
-def hermes_recovery_prompt(event: Mapping[str, Any]) -> str:
-    return (
-        "请在 Hermes 私聊中发送以下提示词：\n"
-        f"检查恢复事件 {event.get('event_id')}，机器人 {event.get('bot') or '-'}，"
-        f"交易对 {event.get('pair') or '-'}，机制 {event.get('mechanism')}，"
-        f"当前阶段 {event.get('phase_to') or event.get('transition')}。"
-        f"release={event.get('release_sha256') or '-'}，"
-        f"model={event.get('model_sha256') or '-'}。"
-        "先只读核验退出已完成、无活动订单、资金归属一致、合同与过滤器新鲜、"
-        "其他风控门全部健康；通过后生成与本事件哈希绑定的一次性恢复审批。"
-        "不要绕过仍生效的风控门，也不要直接修改交易开关。"
-    )
-
-
-MECHANISM_EXPLANATIONS = {
-    "v22_weekly_buy_gate": "v22 周度模型信号改变了该交易对的 BUY 风险状态",
-    "fomc_gate": "FOMC 宏观租约改变了交易方向权限",
-    "strategy_loss_breaker": "单机器人累计亏损达到策略保护条件",
-    "strategy_drawdown_breaker": "单机器人权益从峰值回撤达到策略保护条件",
-    "portfolio_loss_breaker": "同一策略的 BTC/ETH 组合累计亏损达到组合保护条件",
-    "portfolio_drawdown_breaker": "同一策略的 BTC/ETH 组合权益回撤达到组合保护条件",
-    "position_protection": "机器人归属持仓达到止损或异常持仓保护条件",
-    "capital_budget_gate": "可用 USDT 低于计划资金预算；该机制仅告警，不改变 BUY/SELL 权限",
-    "cumulative_risk_budget": "跨重入、重启和模型切换的累计回撤或亏损达到风险预算",
-    "infrastructure_integrity_breaker": "模型、合同、行情、API 或数据完整性检查失败",
-    "parameter_update": "逐交易对 Grid 参数或订单构建校验失败",
+RISK_NAMES = {
+    "v22_weekly_buy_gate": "v22 周模型",
+    "btc_v23_owned_exit": "BTC v23",
+    "fomc_gate": "美联储议息保护",
+    "strategy_loss_breaker": "单交易对亏损保护",
+    "strategy_drawdown_breaker": "单交易对回撤保护",
+    "portfolio_loss_breaker": "组合亏损保护",
+    "portfolio_drawdown_breaker": "组合回撤保护",
+    "position_protection": "持仓保护",
+    "capital_budget_gate": "资金预算",
+    "cumulative_risk_budget": "累计风险保护",
+    "infrastructure_integrity_breaker": "运行安全检查",
+}
+REENTRY_ACTIONS = {"risk_reentry_complete", "recoverable_reentry_complete", "portfolio_reentry_committed"}
+GRID_MODEL_REFRESH = "xgboost_buy_gate_recovered_immediate_refresh"
+ALERT_ZONE = ZoneInfo("Asia/Taipei")
+STRATEGY_LABELS = {
+    "grid": "Grid", "dca": "DCA", "grid+dca": "Grid / DCA",
+    "account": "账户", "stocks": "Stock", "v22-weekly-risk-gate": "v22 周模型",
+}
+ALERT_REASONS = {
+    "risk_off": "模型进入保护状态。",
+    "probability_armed_and_persistent_bearish_4h": "模型风险达到阈值，跌势也已持续确认。",
+    "long_risk_off_waiting_for_structural_relief": "模型仍在等跌势缓解。",
+    "adaptive_structural_relief_confirmed": "模型已确认跌势缓解。",
+    "v23_activation_unavailable": "BTC v23 的启用资料暂时无法读取。",
+    "v23_activation_invalid": "BTC v23 的启用资料未通过校验。",
+    "v23_signal_unavailable": "BTC v23 暂无可用的新信号。",
+    "ownership_reconciliation_pending": "持仓归属仍在核对。",
+    "runtime_untrusted": "机器人运行状态仍待核实。",
+    "reentry_order_verification_pending": "恢复用的订单仍在核对。",
+    "executor_exit_pending": "仍在等待机器人结束原有订单。",
+    "exit_verification_pending": "清仓成交或剩余持仓仍在核对。",
+    "exit_step_failed": "清仓中的一项操作失败。",
+    "model_gate_still_blocks": "模型仍限制恢复。",
+    "reentry_evidence_in_wrong_phase": "恢复订单的核对结果与当前阶段不一致。",
+    "expected_orders_missing": "交易所缺少原本应有的网格挂单。",
+    "pair_order_set_rebuilt": "已在交易所确认网格挂单恢复。",
+    "limit_maker_would_take": "原挂单价格会立即成交，交易所拒绝了这笔只挂单委托。",
+    "original_grid_price_still_crosses_book": "原挂单价格仍会立即成交。",
+    "maker_layer_unsafe_for_30_seconds": "原挂单价格超过 30 秒仍不适合挂单。",
+    "maker_order_confirmed_active": "已在交易所确认该笔限价单挂出。",
+    "insufficient_budget_or_inventory_for_legal_order": "可用资金或持仓不足以下一笔符合交易所规则的订单。",
+    "connection reset by peer": "连接被远端中断。",
+    "v22 contract refresh healthy; normal signed signal applies": "v22 签名模型信号已恢复更新。",
+    "Guard healthy；existing risk gates unchanged": "风控检查已恢复，原有交易限制仍有效。",
+    "Guard healthy；existing aggregate gates apply normally": "风控检查已恢复，买卖权限继续按各项风控执行。",
+    "contract healthy; aggregate gates again follow all active mechanisms": "风控资料已恢复，买卖权限继续按各项风控执行。",
+    "operator rejected": "审批人已拒绝候选版本。",
 }
 
 
-def explain_event(event: Mapping[str, Any]) -> str:
-    """Return one plain-language sentence covering cause and next impact."""
-    mechanism = str(event.get("mechanism", ""))
-    strategy = str(event.get("strategy", "")).lower()
-    transition = str(event.get("transition", "")).upper()
-    reason = " ".join(str(event.get("reason") or "未提供原始原因").split())
-    cause = MECHANISM_EXPLANATIONS.get(mechanism, "该风控机制的状态发生变化")
-    details = event.get("details", {})
-    details = details if isinstance(details, Mapping) else {}
-
-    if mechanism == "capital_budget_gate":
-        free_quote = details.get("free_quote", event.get("trigger_value", "未知"))
-        required_quote = details.get("required_quote", event.get("threshold", "未知"))
-        state = "已恢复预算水平" if transition == "RECOVERED" else "低于预算水平"
-        return (
-            f"解释：可用 USDT {free_quote}，计划预算 {required_quote}，当前{state}"
-            f"（原始原因：{reason}）；该机制仅发送告警和展示状态，"
-            "不会关闭 BUY/SELL、不会撤单，也不会改变交易机器人正常运行权限。"
-        )
-
-    if mechanism == "v22_weekly_buy_gate" and strategy == "dca":
-        mechanism_buy = details.get("buy_enabled")
-        if mechanism_buy is None:
-            mechanism_buy = transition == "RECOVERED"
-        gate_state = "放行（Risk-On）" if mechanism_buy else "阻止（Risk-Off）"
-        effective_buy = details.get("effective_buy_enabled")
-        effective_sell = details.get("effective_sell_enabled")
-        recovery_phase = str(details.get("recovery_phase") or event.get("phase_to") or "未知")
-        execution_applied = details.get("execution_applied")
-        controller_status = str(details.get("controller_update_status") or "未提供")
-        state = f"当前状态：v22 BUY 门={gate_state}，恢复阶段={recovery_phase}"
-        if effective_buy is None or effective_sell is None or execution_applied is None:
-            impact = (
-                "影响：事件没有携带 DCA 聚合门和控制器落地结果，"
-                "只能确认本机制状态，不能据此判断交易是否正常"
-            )
-        elif not execution_applied:
-            impact = (
-                "影响：控制器更新未确认"
-                f"（状态={controller_status}），按 Fail-Closed 视为交易未正常恢复"
-            )
-        elif bool(effective_buy) and bool(effective_sell) and recovery_phase == "ACTIVE":
-            impact = (
-                "影响：DCA 聚合门 BUY=放行、SELL=放行；"
-                "可正常创建普通 BUY executor并执行SELL，交易正常"
-            )
-        elif not bool(effective_buy):
-            sell_text = "放行" if effective_sell else "阻止"
-            impact = (
-                f"影响：DCA 聚合门 BUY=阻止、SELL={sell_text}；"
-                "不会创建新的普通 BUY executor，交易处于受限状态"
-            )
-        else:
-            impact = (
-                "影响：DCA 聚合门 BUY=放行、SELL=阻止；"
-                "不能视为双侧正常交易"
-            )
-        return f"解释：由于{cause}（原始原因：{reason}）。{state}。{impact}。"
-
-    if transition == "TRIGGERED":
-        if mechanism == "v22_weekly_buy_gate":
-            impact = "后续该交易对停止新增普通 BUY，并在已授权时进入撤单和归属库存退出流程"
-        elif mechanism == "fomc_gate":
-            buy = details.get("buy_enabled")
-            sell = details.get("sell_enabled")
-            if buy is not None or sell is not None:
-                impact = (
-                    "后续仅按当前方向门执行"
-                    f"（BUY={'放行' if buy else '关闭'}、SELL={'放行' if sell else '关闭'}）"
-                )
-            else:
-                impact = "后续受限方向停止创建新交易，直至宏观租约结束或撤销"
-        elif mechanism == "cumulative_risk_budget":
-            impact = "后续停止新增普通订单并核验、退出归属库存；退出完成后保持锁存，须人工复核风险预算"
-        elif mechanism == "infrastructure_integrity_breaker":
-            impact = "后续停止新增风险并退出归属库存，退出完成后保持 LATCHED 等待人工处理"
-        else:
-            impact = "后续停止新增订单、撤销活动订单并退出归属库存，再按该机制的冷却和恢复条件处理"
-    elif transition == "EXITING":
-        impact = "后续保持双侧关闭并持续撤单、复核成交和清理归属库存，直至只剩不可成交 dust"
-    elif transition == "EXIT_COMPLETE":
-        impact = "后续不再承担可成交归属库存的价格风险，并进入冷却、重入或锁存阶段"
-    elif transition == "COOLDOWN":
-        impact = "后续继续禁止新交易，冷却结束且健康条件满足后才进入重入检查"
-    elif transition == "REENTRY":
-        impact = "后续等待其他所有风控门放行和连续健康检查，通过后才重建基础库存并恢复策略"
-    elif transition == "RECOVERED":
-        impact = "后续只解除本机制的限制，最终交易权限仍需其他所有已启用风控门共同放行"
-    elif transition == "LATCHED":
-        impact = "后续保持禁止重入，必须先修复根因并通过 Hermes 或 OCI 的人工复核流程"
-    elif transition == "EXIT_DELAY":
-        impact = "后续继续 Fail-Closed 重试撤单和退出，同时保持严重告警，不能提前恢复交易"
-    elif transition == "ACTION_FAILED":
-        impact = "后续保持 Fail-Closed 并重试或等待人工处理，不会因本次执行失败自动放行"
-    else:
-        action = " ".join(
-            str(event.get("action") or "继续按当前风控阶段处理").split()
-        )
-        impact = f"后续执行“{action}”，最终权限仍由全部已启用风控门共同决定"
-    return f"解释：由于{cause}（原始原因：{reason}）；{impact}。"
+def _alert_details(event: Mapping[str, Any]) -> Mapping[str, Any]:
+    details = event.get("details")
+    return details if isinstance(details, Mapping) else {}
 
 
-def _format_inventory_impact(details: Mapping[str, Any]) -> str:
-    runtime = details.get("runtime", {}) if isinstance(details, Mapping) else {}
-    robots = runtime.get("robots", {}) if isinstance(runtime, Mapping) else {}
-    states = []
-    for name, row in robots.items():
-        if not isinstance(row, Mapping):
-            continue
-        phase = str(row.get("phase") or "UNKNOWN")
-        running = bool(row.get("running"))
-        states.append(f"{name}={phase}/{'运行中' if running else '未运行'}")
-    state_text = "，".join(states) if states else "无可信运行状态"
-    if Decimal(str(details.get("ownership_deficit") or "0")) > 0:
-        effect = "库存归属核验未通过，禁止按此账本执行无归属清仓；ACTIVE仅表示恢复阶段，不代表全部交易门放行，实际权限须核对控制器"
-    elif any(
-        isinstance(row, Mapping) and str(row.get("phase")) == "LATCHED"
-        for row in robots.values()
-    ):
-        effect = "至少一个机器人处于 LATCHED；本库存事件不会解除任何风控门"
-    elif runtime.get("trading_normal") is True:
-        effect = "当前机器人为 ACTIVE，交易正常；本库存事件不改变交易权限"
-    elif robots:
-        effect = "当前交易状态受限；最终权限仍由全部已启用风控门共同决定"
-    else:
-        effect = "无法仅凭本事件判断交易是否正常；本事件不改变其他风控门"
-    orders = runtime.get("active_order_count")
-    order_text = f"，活动订单={orders}" if orders is not None else ""
-    return f"影响：{effect}。运行状态：{state_text}{order_text}。"
-
-
-def _risk_metric_display(event: Mapping[str, Any], value: Any) -> str:
-    if value is None:
-        return "-"
-    mechanism = str(event.get("mechanism") or "")
+def _alert_time(value: Any) -> str:
     try:
-        number = Decimal(str(value))
-    except (InvalidOperation, ValueError):
-        return str(value)
-    if mechanism in {"strategy_drawdown_breaker", "portfolio_drawdown_breaker"}:
-        return f"{number * Decimal('100'):.4f}%"
-    if mechanism in {"strategy_loss_breaker", "portfolio_loss_breaker"}:
-        quote = str(event.get("details", {}).get("quote_asset") or "报价币")
-        return f"{number} {quote}"
-    return str(value)
-
-
-def _beijing_time_from_epoch(value: Any) -> str:
-    try:
-        return datetime.fromtimestamp(float(value), timezone.utc).astimezone(SHANGHAI).strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
+        if isinstance(value, (int, float)):
+            stamp = datetime.fromtimestamp(value, timezone.utc)
+        else:
+            stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if stamp.tzinfo is not None:
+            return stamp.astimezone(ALERT_ZONE).strftime("%Y-%m-%d %H:%M:%S")
     except (TypeError, ValueError, OSError, OverflowError):
-        return "-"
+        pass
+    return ""
+
+
+def _alert_scope(event: Mapping[str, Any]) -> str:
+    strategy = str(event.get("strategy") or "").lower()
+    pair = "、".join(part.strip() for part in str(event.get("pair") or "").split(",") if part.strip())
+    pair = {"Stock LIVE": "实盘", "Stock PAPER": "模拟交易"}.get(pair, pair)
+    return " ".join(part for part in (STRATEGY_LABELS.get(strategy, ""), pair) if part)
+
+
+def _alert_header(event: Mapping[str, Any], title: str) -> str:
+    severity = str(event.get("severity") or "warning").lower()
+    icon = {"critical": "🔴", "warning": "🟠", "info": "🔵"}.get(severity, "🟠")
+    return f"{icon} " + " · ".join(part for part in (_alert_scope(event), title) if part)
+
+
+def _alert_footer(event: Mapping[str, Any]) -> str:
+    stamp = _alert_time(event.get("occurred_at"))
+    reference = str(event.get("event_id") or "")[:20]
+    return " · ".join(part for part in (
+        f"{stamp} 台北时间" if stamp else "",
+        f"编号 {reference}" if reference else "",
+    ) if part)
+
+
+def _alert_decimal(value: Any) -> Decimal | None:
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return result if result.is_finite() else None
+
+
+def _alert_reason(value: Any) -> str:
+    if not value:
+        return ""
+    line = sanitize_runtime_error(str(value), limit=220)
+    if line in ALERT_REASONS:
+        return ALERT_REASONS[line]
+    _, _, error_text = line.partition(": ")
+    if error_text in ALERT_REASONS:
+        return ALERT_REASONS[error_text]
+    if line.startswith("executor_stop_loss"):
+        return "原交易已触发止损。"
+    if "hash mismatch" in line.lower():
+        return "运行文件与核准版本的校验结果不一致。"
+    if re.search(r"recoverable .+ exit remained incomplete", line):
+        return "清仓仍未核验完成。"
+    return line if re.search(r"[\u4e00-\u9fff]", line) else ""
+
+
+def hermes_recovery_prompt(event: Mapping[str, Any]) -> str:
+    return (
+        "可复制到 Hermes 私聊\n"
+        f"检查恢复事件 {event.get('event_id')}。请先核对清仓、挂单、资金归属、"
+        "模型与交易所规则，确认其他风控已放行。通过后生成与此事件绑定的一次性恢复审批。"
+    )
+
+
+def _permission_text(buy: Any, sell: Any) -> str:
+    labels = {True: "已放行", False: "受限", None: "待确认"}
+    return f"普通买入{labels[buy if isinstance(buy, bool) else None]}，普通卖出{labels[sell if isinstance(sell, bool) else None]}。"
+
+
+def explain_event(event: Mapping[str, Any]) -> str:
+    """Describe the effect this event can establish on ordinary trading."""
+    mechanism, transition, action = (event.get(key) for key in ("mechanism", "transition", "action"))
+    details = _alert_details(event)
+    if mechanism == "capital_budget_gate":
+        return "这条资金提醒不影响买卖权限。"
+    if action == GRID_MODEL_REFRESH:
+        if details.get("v23_data_restored") is True and details.get("released_models"):
+            return "BTC v23 信号也已更新。Grid 已安排刷新挂单，交易仍需通过其他风控和恢复检查。"
+        return "Grid 已安排刷新挂单。若仍在清仓、冷却或有其他风控限制，普通交易会继续受限。"
+    if transition == "RECOVERED" and action in REENTRY_ACTIONS:
+        return "清仓后的恢复检查已完成，普通挂单按当时的交易权限恢复。"
+    if mechanism == "fomc_gate":
+        if transition == "RECOVERED":
+            return "议息时段的交易限制已解除，其他风控仍然有效。"
+        if isinstance(details.get("buy_enabled"), bool) or isinstance(details.get("sell_enabled"), bool):
+            direction = _permission_text(details.get("buy_enabled"), details.get("sell_enabled"))
+            return f"议息保护下，{direction}其他风控仍然有效。"
+        return "议息保护已生效，受限方向暂停下单。"
+    model_status = mechanism == "v22_weekly_buy_gate" and transition in {"TRIGGERED", "RECOVERED"}
+    if model_status and str(event.get("strategy")).lower() == "dca" and action not in {
+        "cancel_orders_and_flatten", "cancel_and_market_exit",
+    }:
+        buy = details.get("effective_buy_enabled")
+        sell = details.get("effective_sell_enabled")
+        if details.get("execution_applied") is False:
+            return "机器人尚未确认应用最新风控，当前买卖权限待核实。"
+        if details.get("execution_applied") is not True or not isinstance(buy, bool) or not isinstance(sell, bool):
+            return "目前只确认了模型状态，实际买卖权限还需查看机器人状态。"
+        if details.get("recovery_phase") in {"EXITING", "COOLDOWN", "REENTRY", "LATCHED"}:
+            return "普通交易仍在暂停，等待清仓后的恢复检查。"
+        if buy and sell and details.get("recovery_phase") != "ACTIVE":
+            return "买卖限制已放行，机器人恢复阶段待确认。"
+        return _permission_text(buy, sell)
+    if transition == "TRIGGERED":
+        if action == "ordinary_orders_blocked":
+            return "普通买卖暂停，等待运行数据通过安全检查。"
+        if mechanism == "v22_weekly_buy_gate" and action != "cancel_orders_and_flatten":
+            return "暂停新增买单，并按已获授权的清仓流程处理持仓。"
+        return "系统将暂停普通交易、撤销相关挂单，并卖出该策略可交易的归属持仓。"
+    if transition == "EXITING":
+        return "普通交易已暂停。系统正在撤单、核对成交并处理剩余可卖持仓。"
+    if transition == "EXIT_COMPLETE":
+        if event.get("phase_to") == "LATCHED":
+            return "已确认没有剩余可卖持仓。普通交易继续暂停，等待人工复核。"
+        return "已确认没有剩余可卖持仓。恢复普通交易还需通过后续检查。"
+    if transition == "COOLDOWN":
+        return "普通交易继续暂停，冷却结束后再检查是否可恢复。"
+    if transition == "REENTRY":
+        if action == "recoverable_reentry_leg_filled":
+            return "恢复持仓的买单已有成交，整个组合仍在核对，普通交易继续暂停。"
+        if event.get("requires_manual_action"):
+            return "自动恢复暂未获准，普通交易继续暂停，等待人工核验。"
+        return "正在检查挂单、余额和其他风控，满足恢复条件后才恢复普通交易。"
+    if transition == "RECOVERED":
+        return "这项限制已解除。普通交易仍需通过其他风控和恢复检查。"
+    if transition == "LATCHED":
+        return "普通交易继续暂停。需要人工复核并批准恢复。"
+    if transition == "EXIT_DELAY":
+        return "清仓仍未完成，普通交易继续暂停，系统会再核对并重试。"
+    if transition == "ACTION_FAILED":
+        if event.get("requires_manual_action"):
+            return "普通交易继续暂停，请人工核对清仓进度。"
+        return "普通交易继续暂停，系统会按原流程核对并重试。"
+    return "实际买卖权限请查看机器人状态。"
+
+
+def _risk_title(event: Mapping[str, Any]) -> str:
+    mechanism, transition, action = (event.get(key) for key in ("mechanism", "transition", "action"))
+    details = _alert_details(event)
+    name = RISK_NAMES.get(mechanism, "交易风控")
+    if action == GRID_MODEL_REFRESH:
+        released = details.get("released_models")
+        released = released if isinstance(released, (list, tuple)) else ()
+        labels = [label for key, label in (("v22", "v22"), ("btc_v23", "BTC v23")) if key in released]
+        if not labels and details.get("v23_data_restored") is True:
+            return "BTC v23 本小时信号已就绪"
+        return f"{' 和 '.join(labels)} 买入限制已解除" if labels else "模型买入限制已解除"
+    if mechanism == "capital_budget_gate":
+        if event.get("reason") == "no_buy_capital_required":
+            return "当前无需预留买入资金"
+        return "可用资金已回到预算水平" if transition == "RECOVERED" else "可用资金低于计划预算"
+    if mechanism == "v22_weekly_buy_gate" and transition == "RECOVERED" and action not in REENTRY_ACTIONS:
+        return "v22 已解除新增买入限制"
+    if mechanism == "btc_v23_owned_exit" and transition == "TRIGGERED":
+        return "BTC v23 触发清仓"
+    label = {
+        "TRIGGERED": "已触发", "EXITING": "清仓中", "EXIT_COMPLETE": "清仓核验完成",
+        "COOLDOWN": "冷却中", "REENTRY": "恢复检查中", "RECOVERED": "限制已解除",
+        "LATCHED": "交易暂停，待人工复核", "EXIT_DELAY": "清仓进度延迟",
+        "ACTION_FAILED": "风控操作失败",
+    }.get(transition, "状态更新")
+    if transition == "RECOVERED" and action in REENTRY_ACTIONS:
+        label = "恢复检查已完成"
+    elif mechanism == "fomc_gate" and transition == "RECOVERED":
+        label = "时段限制已解除"
+    elif transition == "ACTION_FAILED" and action == "recoverable_exit_manual_intervention":
+        label = "清仓未完成，需人工核对"
+    return f"{name} · {label}"
+
+
+def _risk_measurements(event: Mapping[str, Any]) -> str:
+    details = _alert_details(event)
+    pair = str(event.get("pair") or "")
+    quotes = {item.rsplit("-", 1)[-1] for item in pair.split(",") if "-" in item}
+    quote = details.get("quote_asset") or (next(iter(quotes)) if len(quotes) == 1 else "")
+    trigger = _alert_decimal(event.get("trigger_value"))
+    threshold = _alert_decimal(event.get("threshold"))
+    mechanism = str(event.get("mechanism") or "")
+    if mechanism == "capital_budget_gate":
+        free = _alert_decimal(details.get("free_quote", trigger))
+        required = _alert_decimal(details.get("required_quote", threshold))
+        return "，".join(part for part in (
+            f"可用 {free:f} USDT" if free is not None else "",
+            f"计划预算 {required:f} USDT" if required is not None else "",
+        ) if part)
+    if mechanism == "btc_v23_owned_exit":
+        if trigger is None or not 1_000_000_000 <= trigger <= 4_102_444_800:
+            return ""
+        at = _alert_time(int(trigger))
+        return f"信号收盘 {at} 台北时间" if at else ""
+    if mechanism.endswith("_drawdown_breaker") or mechanism == "v22_weekly_buy_gate":
+        name = "触发时回撤" if mechanism.endswith("_drawdown_breaker") else "模型风险概率"
+        if trigger is None and mechanism.endswith("_drawdown_breaker"):
+            match = re.search(r"\bdrawdown\s*=?\s*(\d+(?:\.\d+)?)%", str(event.get("reason") or ""))
+            if match:
+                trigger = Decimal(match.group(1)) / 100
+        return "，".join(part for part in (
+            f"{name} {trigger:.2%}" if trigger is not None else "",
+            f"阈值 {threshold:.2%}" if threshold is not None else "",
+        ) if part)
+    if mechanism.endswith("_loss_breaker"):
+        return "，".join(part for part in (
+            f"触发时净损益 {trigger:.4f} {quote}".rstrip() if trigger is not None else "",
+            f"亏损限额 {abs(threshold):.4f} {quote}".rstrip() if threshold is not None else "",
+        ) if part)
+    return ""
+
+
+def _risk_message(event: Mapping[str, Any]) -> list[str]:
+    details = _alert_details(event)
+    transition = event.get("transition")
+    mechanism = event.get("mechanism")
+    lines = [_alert_header(event, _risk_title(event)), explain_event(event)]
+    measurement = _risk_measurements(event)
+    if measurement:
+        lines.append(measurement)
+    if transition in {"TRIGGERED", "EXIT_DELAY", "ACTION_FAILED", "LATCHED", "REENTRY"}:
+        reason = _alert_reason(event.get("reason"))
+        if reason:
+            lines.append(reason)
+    progress = details.get("exit_progress")
+    elapsed = _alert_decimal(progress.get("no_progress_seconds")) if isinstance(progress, Mapping) else None
+    if elapsed is not None and transition in {"EXIT_DELAY", "ACTION_FAILED"}:
+        lines.append(f"已 {elapsed:.0f} 秒未见清仓进展。")
+    if transition in {"COOLDOWN", "EXIT_COMPLETE"}:
+        manually_held = event.get("phase_to") == "LATCHED" or mechanism == "cumulative_risk_budget"
+        cooldown = _alert_time(details.get("cooldown_until"))
+        if cooldown and not manually_held:
+            lines.append(f"最早 {cooldown} 台北时间可检查恢复条件。")
+        remaining = details.get("remaining_base")
+        amounts = dict(remaining) if isinstance(remaining, Mapping) else {}
+        if details.get("remaining_dust_base") is not None:
+            amounts[str(event.get("pair") or "")] = details["remaining_dust_base"]
+        dust = [f"{qty:f} {str(pair).split('-', 1)[0]}" for pair, value in amounts.items()
+                if (qty := _alert_decimal(value)) is not None and qty > 0]
+        if dust:
+            value = _alert_decimal(details.get("remaining_dust_quote"))
+            amount = f"，估值约 {value:.4f} {details['quote_asset']}" if value is not None and details.get("quote_asset") else ""
+            lines.append(f"剩余低于交易所下单门槛的小额持仓 {'、'.join(dust)}{amount}")
+        if details.get("auto_reentry_enabled") is True and not manually_held:
+            cycles = details.get("healthy_cycles_required")
+            checks = f"通过连续 {cycles} 次检查" if isinstance(cycles, int) and cycles > 0 else "通过系统检查"
+            lines.append(f"确认无残留挂单、各项风控放行并{checks}后，才会自动重建持仓。")
+        elif details.get("auto_reentry_enabled") is False and not manually_held:
+            lines.append("自动恢复未开启，需要人工复核。")
+    if mechanism == "cumulative_risk_budget" and transition == "TRIGGERED":
+        lines.append("累计风险预算需要人工复核。")
+    if event.get("requires_manual_action") and event.get("event_id"):
+        lines.extend(("", hermes_recovery_prompt(event)))
+    return lines
+
+
+INVENTORY_ALERTS = {
+    "INVENTORY_UNATTRIBUTED_DETECTED": ("发现未归属余额", "交易所余额高于各机器人账本合计，正在核对差额。"),
+    "INVENTORY_DUST_CLASSIFIED": ("小额余额已登记", "余额低于交易所下单门槛，未提交卖单。"),
+    "INVENTORY_STATUS_CORRECTED": ("库存状态已更正", "已更正此前通知中的运行状态。"),
+    "INVENTORY_LIQUIDATION_STARTED": ("开始处理可卖余额", "正在卖出已核验的这部分余额。"),
+    "INVENTORY_LIQUIDATION_COMPLETED": ("余额处理完成", "系统已核对成交与剩余余额。"),
+    "INVENTORY_LIQUIDATION_FAILED": ("余额处理失败", "需要继续核对余额与成交，确认后再处理。"),
+    "INVENTORY_OWNERSHIP_DEFICIT": ("账本与交易所余额不符", "机器人账本中的持仓高于交易所余额。归属未核清前，暂停这项余额卖出。"),
+    "INVENTORY_RECONCILIATION_RECOVERED": ("持仓对账已恢复", "机器人账本已通过余额核对。"),
+    "INVENTORY_LIQUIDATION_FEE_RECONCILED": ("清仓手续费已核对", "清仓手续费与交易所成交记录已核对。"),
+}
+
+
+def _inventory_message(event: Mapping[str, Any]) -> list[str]:
+    details = _alert_details(event)
+    transition = str(event.get("transition"))
+    title, outcome = INVENTORY_ALERTS.get(transition, ("库存状态更新", "请查看账户库存状态。"))
+    if transition == "INVENTORY_LIQUIDATION_COMPLETED" and event.get("action") == "record_dust_no_order":
+        title, outcome = INVENTORY_ALERTS["INVENTORY_DUST_CLASSIFIED"]
+    scope = str(details.get("ownership_scope") or "")
+    if scope.startswith("grid:"):
+        title = f"Grid 归属库存 · {title}"
+    lines = [_alert_header(event, title), outcome]
+    asset, _, quote = str(event.get("pair") or "").partition("-")
+    if transition == "INVENTORY_OWNERSHIP_DEFICIT":
+        quantity = details.get("deficit_quantity", details.get("ownership_deficit"))
+        estimate = details.get("deficit_estimated_notional")
+        if quantity is not None:
+            line = f"差额 {quantity} {asset}".rstrip()
+            if estimate is not None:
+                line += f"，估值约 {estimate} {quote or 'USDT'}"
+            lines.append(line)
+        confirmation = details.get("deficit_confirmation")
+    else:
+        if details.get("quantity") is not None:
+            lines.append(f"数量 {details['quantity']} {asset}".rstrip())
+        estimate, minimum = details.get("estimated_notional"), details.get("minimum_notional")
+        if estimate is not None and minimum is not None:
+            lines.append(f"估值约 {estimate} {quote or 'USDT'}，交易所最低单笔 {minimum} {quote or 'USDT'}")
+        if details.get("quote_quantity") is not None:
+            lines.append(f"到账 {details['quote_quantity']} {quote or 'USDT'}")
+        if details.get("fee_quote") is not None:
+            lines.append(f"手续费 {details['fee_quote']} {quote or 'USDT'}")
+        fees = details.get("fee_details") or []
+        if fees:
+            lines.append("手续费明细 " + "、".join(
+                f"{fee.get('commission')} {fee.get('asset')}" for fee in fees if isinstance(fee, Mapping)
+            ))
+        if details.get("order_id") is not None:
+            lines.append(f"交易所订单号 {details['order_id']}")
+        confirmation = details.get("confirmation")
+    if isinstance(confirmation, Mapping) and confirmation.get("cycles") is not None:
+        status = "已确认" if confirmation.get("confirmed") is True else "继续核对中"
+        lines.append(f"连续核对 {confirmation['cycles']}/3 次，{status}。")
+    runtime = details.get("runtime")
+    if isinstance(runtime, Mapping):
+        robots = runtime.get("robots") or {}
+        manual = isinstance(robots, Mapping) and any(
+            isinstance(row, Mapping) and row.get("phase") == "LATCHED" for row in robots.values()
+        )
+        if manual:
+            lines.append("有机器人仍在等待人工复核。")
+        elif runtime.get("trading_normal") is True:
+            lines.append("事件发生时，机器人交易正常。")
+        if runtime.get("active_order_count") is not None:
+            lines.append(f"当时有 {runtime['active_order_count']} 笔活动挂单。")
+    return lines
+
+
+RUNTIME_COMPONENTS = {
+    "grid_order_execution": "网格挂单",
+    "container_log": "机器人运行",
+    "guard_cycle": "风控检查",
+    "report_data_sources": "收益报告数据",
+    "runtime_log_monitor": "运行日志采集",
+    "exit_reconciliation": "清仓成交对账",
+    "telegram_delivery": "Telegram 消息发送",
+    "report_cycle": "收益报告生成",
+    "stock_database_capacity": "数据库容量",
+    "guard_read": "风控资料读取",
+    "trade_sync": "成交同步",
+    "economic_fill_export": "成交报告资料",
+    "profit_report_png": "收益图表生成",
+    "v22_contract": "v22 模型资料",
+    "macro_contract": "议息保护资料",
+}
+RUNTIME_NEXT_STEPS = {
+    "automatic_retry": "系统将自动重试。",
+    "retry_log_collection_next_cycle": "下次检查会重新读取日志。",
+    "retry_then_fail_closed_on_threshold": "系统将重试。若持续失败，风控会暂停相关交易。",
+    "persistent_outbox_retry": "未发出的通知会留在队列中重发。",
+    "reconcile_orders_then_rebuild_pair": "系统会先核对交易所实际挂单，再补齐缺少的订单。",
+    "retry_trade_sync_and_verify_terminal_state": "系统会重试同步成交，并核对订单是否已经结束。",
+    "escalate_trade_sync_verification": "系统会继续核对订单是否已成交或撤销。",
+    "continue_degraded_report_and_retry_sources": "系统会继续发送有可信数据的报告，并重试缺失来源。",
+    "retry_current_profit_slot_without_blocking_outbox": "系统会重试这期报告，其他通知照常排队发送。",
+}
+
+
+def _runtime_message(event: Mapping[str, Any]) -> list[str]:
+    details = _alert_details(event)
+    action = event.get("action")
+    component = str(details.get("component") or "").split(":", 1)[0]
+    label = RUNTIME_COMPONENTS.get(component, "运行")
+    recovered = event.get("transition") == "ERROR_RECOVERED"
+    state = "已恢复" if recovered else "异常"
+    if component == "stock_database_capacity" and not recovered:
+        state = "达到维护阈值"
+    if action in {"grid_maker_layer_deferred", "grid_maker_layer_retry_delayed", "grid_maker_topology_refreshed"}:
+        state = "部分限价挂单调整中"
+    lines = [_alert_header(event, f"{label} · {state}")]
+    if recovered:
+        status = details.get("trading_status")
+        meaning = _alert_reason(status)
+        if meaning:
+            lines.append(meaning)
+        duration = _alert_decimal(details.get("duration_seconds"))
+        occurrences = details.get("occurrences")
+        if duration is not None:
+            count = f"，共记录 {occurrences} 次" if occurrences is not None else ""
+            lines.append(f"持续 {duration:.1f} 秒{count}。")
+    else:
+        impact = details.get("trading_impact")
+        meaning = _alert_reason(impact)
+        if meaning:
+            lines.append(meaning)
+        elif action not in RUNTIME_NEXT_STEPS:
+            lines.append("实际买卖权限请查看机器人状态。")
+        if action in RUNTIME_NEXT_STEPS:
+            lines.append(RUNTIME_NEXT_STEPS[action])
+    raw_reason = details.get("error_summary") or (None if recovered else event.get("reason"))
+    reason = _alert_reason(raw_reason)
+    if raw_reason:
+        lines.append(reason or f"排查详情 {sanitize_runtime_error(str(raw_reason), limit=170)}")
+    if str(details.get("runtime_event") or "").startswith("grid_maker_"):
+        side = {"BUY": "买单", "SELL": "卖单"}.get(str(details.get("side")), "挂单")
+        if details.get("original_price") is not None:
+            lines.append(f"原{side}价格 {details['original_price']}，已重试 {details.get('retry_count', 0)} 次")
+        if details.get("best_bid") is not None and details.get("best_ask") is not None:
+            lines.append(f"当时最高买价 {details['best_bid']}，最低卖价 {details['best_ask']}")
+    if component == "grid_order_execution" and not recovered:
+        duration = _alert_decimal(details.get("failure_duration_seconds"))
+        if duration is not None:
+            lines.append(f"挂单异常已持续 {duration:.0f} 秒。")
+        orders = details.get("residual_orders") or []
+        if orders:
+            lines.append(f"交易所仍有 {len(orders)} 笔相关挂单。")
+            for order in orders[:6]:
+                if not isinstance(order, Mapping):
+                    continue
+                side = {"BUY": "买单", "SELL": "卖单"}.get(order.get("side"), "挂单")
+                quantity = _alert_decimal(order.get("origQty"))
+                executed = _alert_decimal(order.get("executedQty"))
+                if quantity is not None and executed is not None:
+                    lines.append(f"{side}价格 {order.get('price')}，剩余 {quantity - executed:f}")
+    return lines
+
+
+PARAMETER_ALERTS = {
+    "PARAMETER_CANDIDATE": ("参数候选已生成", "候选等待核验，当前参数继续使用。"),
+    "PARAMETER_APPROVAL_PENDING": ("参数候选待审批", "请复核候选证据，当前参数继续使用。"),
+    "PARAMETER_ACTIVATED": ("新参数已启用", "机器人开始使用本次发布的参数。"),
+    "PARAMETER_RETAINED": ("继续使用现有参数", "本次保留当前参数。"),
+    "MODEL_APPROVAL_PENDING": ("新周模型待审批", "审批期间继续使用当前模型。"),
+    "MODEL_DEFAULT_APPROVED": ("新周模型已按规则批准", "已通过默认审批，按计划切换。"),
+    "MODEL_APPROVAL_REJECTED": ("候选模型已拒绝", "本次候选不会启用。"),
+    "MODEL_UPDATE_BLOCKED": ("模型更新未通过检查", "候选暂不能启用。"),
+    "MODEL_CUTOVER_PREWARMED": ("候选模型已通过切换前检查", "候选已在独立环境试运行，等待切换。"),
+    "MODEL_CUTOVER_STABLE": ("发布切换已确认稳定", "当前周信号已核对，新的一周按计划接续。"),
+    "MODEL_CUTOVER_PRECHECK_FAILED": ("模型切换检查失败", "候选切换暂缓。"),
+    "MODEL_FOLD_ACTIVATED": ("新一周模型已启用", "模型开始使用这一周的签名参数。"),
+    "MODEL_FOLD_HANDOVER_STABLE": ("新一周信号已确认", "周模型已接续输出信号。"),
+    "MODEL_RETENTION_PRUNED": ("历史模型整理完成", "正在使用的模型已保留。"),
+    "MODEL_RETENTION_FAILED": ("历史模型整理未完成", "本次整理失败不影响已启用的模型。"),
+    "REPORT_EVIDENCE_MISSING": ("回测证据不完整", "部分图表未生成或缺少验证资料，请核对这次发布的证据。"),
+    "ACTION_FAILED": ("新参数挂单失败", "受影响交易对暂停新挂单，系统会核对后继续处理。"),
+    "RECOVERED": ("参数挂单已恢复", "已确认该交易对重新挂单。"),
+}
+
+
+def _parameter_message(event: Mapping[str, Any]) -> list[str]:
+    transition = event.get("transition")
+    action = event.get("action")
+    details = _alert_details(event)
+    title, outcome = PARAMETER_ALERTS.get(transition, ("参数或模型更新", "请查看更新记录。"))
+    weekly_approval = (
+        transition == "PARAMETER_ACTIVATED"
+        and action == "wait_without_touching_current_trade_then_activate_at_boundary"
+    )
+    if weekly_approval:
+        title, outcome = "新周模型已批准", "当前模型继续运行，按计划切换。"
+    elif action == "wait_for_telegram_evidence_delivery":
+        title, outcome = "新网格参数等待回测图送达", "回测图送达前，机器人继续使用现有参数。"
+    elif action in {"instances_reload_after_order_cancellation", "publish_pair_parameter_selection"}:
+        title, outcome = "新网格参数已发布", "应用新参数时，机器人会先核对并撤掉相关旧单，再重建挂单。"
+    elif action == "publish_legacy_selection_during_consumer_upgrade":
+        title, outcome = "继续使用现有网格参数", "机器人仍在准备读取新版参数，当前交易继续使用旧版参数。"
+    if event.get("source") == "v22-weekly-release-manager":
+        title = f"v22 · {title}"
+    if action == "signed_week_unavailable_fail_closed":
+        outcome = "当前周缺少通过验证的签名模型，普通交易保持受限。"
+    lines = [_alert_header(event, title), outcome]
+    if transition in {
+        "MODEL_APPROVAL_REJECTED", "MODEL_UPDATE_BLOCKED", "MODEL_CUTOVER_PRECHECK_FAILED",
+        "MODEL_RETENTION_FAILED", "REPORT_EVIDENCE_MISSING", "ACTION_FAILED",
+    } and action != "signed_week_unavailable_fail_closed":
+        reason = _alert_reason(event.get("reason"))
+        if reason:
+            lines.append(reason)
+        elif event.get("reason"):
+            lines.append(f"排查详情 {sanitize_runtime_error(str(event['reason']), limit=170)}")
+    for label, key in (("复核截止", "review_deadline"), ("计划启用", "activate_at"), ("周模型接续时间", "fold_boundary")):
+        stamp = _alert_time(details.get(key))
+        if stamp:
+            lines.append(f"{label} {stamp} 台北时间")
+    if transition == "MODEL_APPROVAL_PENDING":
+        lines.append("截止前无人拒绝且各项检查持续通过时，系统会按默认规则批准。")
+        if details.get("prompt"):
+            lines.extend(("", "可复制到 Hermes 私聊", str(details["prompt"])))
+    release = str(event.get("release_sha256") or "")
+    if release:
+        lines.append(f"发布编号 {release[:12]}")
+    elif event.get("parameter_sha256"):
+        lines.append(f"参数编号 {str(event['parameter_sha256'])[:12]}")
+    return lines
 
 
 def format_event(event: Mapping[str, Any]) -> str:
-    if event.get("mechanism") == "runtime_error":
-        details = event.get("details", {})
-        recovered = event.get("transition") == "ERROR_RECOVERED"
-        icon = "🟢" if recovered else ("🔴" if event.get("severity") == "critical" else "🟠")
-        lines = [
-            f"{icon} 运行错误{'已恢复' if recovered else '告警'}",
-            f"组件：{details.get('component') or event.get('source') or '-'}",
-            f"机器人：{event.get('bot') or '-'}",
-            f"交易对：{event.get('pair') or '-'}",
-        ]
-        if recovered:
-            lines.extend((
-                f"原错误：{details.get('error_summary') or '-'}",
-                f"持续时间：{float(details.get('duration_seconds', 0)):.1f} 秒",
-                f"失败次数：{details.get('occurrences', 1)}",
-                f"当前状态：{details.get('trading_status') or '已恢复正常监控'}",
-            ))
-        else:
-            lines.extend((
-                f"错误：{details.get('error_summary') or event.get('reason') or '-'}",
-                f"影响：{details.get('trading_impact') or '正在自动重试，交易权限由现有风控门决定'}",
-                f"动作：{event.get('action') or 'automatic_retry'}",
-                "说明：同类错误持续期间不会重复刷屏；恢复后会另发一条通知。",
-            ))
-        if str(details.get("runtime_event") or "").startswith("grid_maker_"):
-            lines.append(
-                f"Maker层：{details.get('side') or '-'} @ "
-                f"{details.get('original_price') or '-'}；"
-                f"重试={details.get('retry_count', 0)}"
-            )
-            if details.get("best_bid") is not None or details.get("best_ask") is not None:
-                lines.append(
-                    f"盘口：BestBid={details.get('best_bid', '-')} / "
-                    f"BestAsk={details.get('best_ask', '-')}"
-                )
-        if not recovered and str(details.get("component") or "").startswith("grid_order_execution:"):
-            if details.get("reason"):
-                lines.append(f"核对详情：{details['reason']}")
-            if details.get("failure_duration_seconds") is not None:
-                lines.append(f"持续时间：{float(details['failure_duration_seconds']):.0f} 秒")
-            orders = details.get("residual_orders") or []
-            lines.append(f"交易所残留挂单：{len(orders)} 笔")
-            for order in orders[:6]:
-                remaining = Decimal(str(order.get("origQty") or "0")) - Decimal(str(order.get("executedQty") or "0"))
-                lines.append(f"{'买' if order.get('side') == 'BUY' else '卖'} @ {order.get('price')} · 剩余 {remaining}")
-        lines.extend((
-            f"时间：{event.get('occurred_at')}",
-            f"事件ID：{str(event.get('event_id', ''))[:20]}",
-        ))
-        return "\n".join(lines)[:4096]
-    if event.get("mechanism") == "account_inventory":
-        details = event.get("details", {})
-        transition = str(event.get("transition", ""))
-        names = {
-            "INVENTORY_UNATTRIBUTED_DETECTED": "发现无归属库存",
-            "INVENTORY_DUST_CLASSIFIED": "无归属库存已归类为 Dust",
-            "INVENTORY_STATUS_CORRECTED": "库存状态更正",
-            "INVENTORY_LIQUIDATION_STARTED": "无归属库存开始清仓",
-            "INVENTORY_LIQUIDATION_COMPLETED": "无归属库存清仓完成",
-            "INVENTORY_LIQUIDATION_FAILED": "无归属库存清仓失败",
-            "INVENTORY_OWNERSHIP_DEFICIT": "库存归属缺口",
-            "INVENTORY_RECONCILIATION_RECOVERED": "库存归属恢复健康",
-            "INVENTORY_LIQUIDATION_FEE_RECONCILED": "清仓手续费复核完成",
-        }
-        ownership_scope = str(details.get("ownership_scope") or "")
-        if ownership_scope.startswith("grid:"):
-            names.update({
-                "INVENTORY_LIQUIDATION_STARTED": "Grid归属库存开始清仓",
-                "INVENTORY_LIQUIDATION_COMPLETED": "Grid归属库存清仓完成",
-                "INVENTORY_LIQUIDATION_FAILED": "Grid归属库存清仓失败",
-            })
-        lines = [
-            "🔐 统一库存风控事件",
-            f"状态：{names.get(transition, transition)}",
-            f"资产/交易对：{event.get('pair') or '-'}",
-            f"原因：{event.get('reason') or '-'}",
-            f"动作：{event.get('action') or '-'}",
-        ]
-        for label, key in (
-            ("数量", "quantity"), ("USDT到账", "quote_quantity"),
-            ("手续费", "fee_quote"), ("订单ID", "order_id"),
-        ):
-            if details.get(key) not in (None, ""):
-                lines.append(f"{label}：{details.get(key)}")
-        if details.get("fee_details"):
-            fees = ", ".join(
-                f"{row.get('commission')} {row.get('asset')}"
-                for row in details.get("fee_details", [])
-            )
-            lines.append(f"手续费资产明细：{fees}")
-        is_deficit = transition == "INVENTORY_OWNERSHIP_DEFICIT"
-        if details.get("inventory_phase") and not is_deficit:
-            lines.append(f"库存阶段：{details.get('inventory_phase')}")
-        if is_deficit:
-            lines.append(
-                "缺口数量/预估金额："
-                f"{details.get('deficit_quantity', details.get('ownership_deficit', '-'))} / "
-                f"{details.get('deficit_estimated_notional', '-')} USDT"
-            )
-        elif details.get("tradable_quantity") is not None:
-            lines.append(
-                "可成交数量/预估金额/最小金额："
-                f"{details.get('tradable_quantity')} / "
-                f"{details.get('estimated_notional', '-')} / "
-                f"{details.get('minimum_notional', '-')}"
-            )
-        if details.get("dust_reason") and not is_deficit:
-            lines.append(f"Dust 原因：{details.get('dust_reason')}")
-        confirmation_key = "deficit_confirmation" if is_deficit else "confirmation"
-        if details.get(confirmation_key):
-            confirmation = details[confirmation_key]
-            lines.append(
-                f"确认：{confirmation.get('cycles', 0)}/3，"
-                f"已确认={confirmation.get('confirmed', False)}"
-            )
-        lines.extend((
-            "影响：交易机器人保持停止和 LATCHED；本事件不会启动交易或解除其他风控。",
-            f"时间：{event.get('occurred_at')}",
-            f"事件ID：{str(event.get('event_id', ''))[:20]}",
-        ))
-        lines[-3] = _format_inventory_impact(details)
-        return "\n".join(lines)[:4096]
-    if event.get("mechanism") == "profit_report":
-        lines = [
-            "📊 *Grid / DCA 每4小时策略归属 MTM*",
-            "",
-            "🕒 *北京时间时段*",
-            f"`{event.get('details', {}).get('slot', '-')}`",
-        ]
-        for item in event.get("details", {}).get("robots", []):
+    mechanism = event.get("mechanism")
+    if mechanism == "profit_report":
+        details = _alert_details(event)
+        slot = _alert_time(details.get("slot"))
+        lines = ["📊 *Grid / DCA 策略收益（含持仓浮动盈亏）*"]
+        if slot:
+            lines.append(f"`{slot} 台北时间`")
+        for item in details.get("robots", []):
             profit = item.get("profit", {})
             quote = item.get("quote_asset", "")
-            lines.extend((
-                "",
-                f"*{str(item.get('strategy', '')).upper()} · {item.get('pair')}*",
-                f"- 4h：`{_number(profit.get('four_hour_mtm_quote'))}`",
-                f"- 24h：`{_number(profit.get('twenty_four_hour_mtm_quote'))}`",
-                f"- 7d：`{_number(profit.get('seven_day_mtm_quote'))}`",
-                f"- 累计：`{_number(profit.get('all_time_mtm_quote'))} {quote}`",
-            ))
-        lines.extend(("", "_不同报价币种不折算、不合并；详见四张单机器人 PNG。_"))
+            strategy = STRATEGY_LABELS.get(item.get("strategy"), "策略")
+            lines.extend(("", f"*{strategy} · {item.get('pair')}*"))
+            for label, key in (
+                ("4 小时", "four_hour_mtm_quote"), ("24 小时", "twenty_four_hour_mtm_quote"),
+                ("7 天", "seven_day_mtm_quote"), ("累计", "all_time_mtm_quote"),
+            ):
+                value = profit.get(key)
+                display = f"{_number(value)} {quote}".rstrip() if value is not None else "暂无数据"
+                lines.append(f"- {label} `{display}`")
+        lines.extend(("", "_各机器人按自己的计价币统计。_"))
         return MARKDOWN_MESSAGE_PREFIX + "\n".join(lines)[:4096]
-    if event.get("mechanism") == "parameter_update":
-        lines = [
-            "🧪 参数/模型更新报告",
-            f"阶段：{event.get('transition')}",
-            f"策略/交易对：{event.get('strategy')} / {event.get('pair')}",
-            f"原因：{event.get('reason')}",
-            f"Release：{event.get('release_sha256') or '-'}",
-            f"模型：{event.get('model_sha256') or '-'}",
-            f"参数：{event.get('parameter_sha256') or '-'}",
-            f"事件ID：{str(event.get('event_id', ''))[:20]}",
-        ]
-        details = event.get("details", {})
-        if event.get("transition") == "MODEL_APPROVAL_PENDING":
-            deadline = details.get("review_deadline")
-            if deadline:
-                shown = datetime.fromtimestamp(int(deadline), timezone.utc).astimezone().isoformat()
-                lines.append(f"默认审批截止：{shown}")
-            lines.extend((
-                "默认行为：截止前无人拒绝且全部硬门槛持续通过，则自动批准；任一校验失败不会自动放行。",
-                "审批等待不影响当前模型交易；候选会在边界前隔离预热并原子切换 runtime generation，周边界只切换内部 fold。",
-                "",
-                "请在 Hermes 私聊中发送以下提示词：",
-                str(details.get("prompt") or "请检查该 v22 周模型候选并选择批准或拒绝。"),
-            ))
-        return "\n".join(lines)[:4096]
-    severity = {"critical": "🔴", "warning": "🟠", "info": "🔵"}.get(
-        str(event.get("severity", "warning")).lower(), "🟠"
-    )
-    lines = [
-        f"{severity} {event.get('strategy', '').upper()} 风控事件",
-        f"机器人：{event.get('bot') or '-'}",
-        f"交易对：{event.get('pair') or '-'}",
-        f"机制：{event.get('mechanism')}",
-        f"转换：{event.get('phase_from') or '-'} → {event.get('phase_to') or event.get('transition')}",
-        f"原因：{event.get('reason')}",
-        explain_event(event),
-        f"动作：{event.get('action') or '-'}",
-        f"时间：{event.get('occurred_at')}",
-        f"事件ID：{str(event.get('event_id', ''))[:20]}",
-    ]
-    if event.get("trigger_value") is not None or event.get("threshold") is not None:
-        lines.extend((
-            f"触发值：{_risk_metric_display(event, event.get('trigger_value'))}",
-            f"保护阈值：{_risk_metric_display(event, event.get('threshold'))}",
-        ))
-    details = event.get("details", {})
-    details = details if isinstance(details, Mapping) else {}
-    if details.get("cooldown_until") is not None:
-        lines.append(
-            f"冷却结束：{_beijing_time_from_epoch(details.get('cooldown_until'))}（北京时间）"
-        )
-    if details.get("remaining_dust_base") is not None:
-        pair = str(event.get("pair") or "")
-        base_asset = pair.split("-", 1)[0] if "-" in pair else "基础币"
-        quote_asset = str(details.get("quote_asset") or "报价币")
-        lines.append(
-            f"剩余 Dust：{details.get('remaining_dust_base')} {base_asset} / "
-            f"约 {details.get('remaining_dust_quote', '-')} {quote_asset}"
-        )
-    if event.get("mechanism") == "cumulative_risk_budget":
-        lines.append("恢复条件：完成归属库存退出并人工复核累计风险预算；没有自动恢复倒计时。")
-    elif details.get("auto_reentry_enabled") is not None:
-        if details.get("auto_reentry_enabled"):
-            cycles = int(details.get("healthy_cycles_required") or 3)
-            lines.append(
-                "自动恢复：已开启；冷却结束后还需确认退出完成且无活动订单、"
-                "行情与交易所过滤器新鲜、v22/FOMC及其他风控门全部放行、"
-                f"连续{cycles}个健康周期，并成功重建基础库存。"
-            )
-        else:
-            lines.append("自动恢复：未开启；冷却结束后仍需人工复核，系统不会自行重建库存。")
-    if event.get("mechanism") == "fomc_gate":
-        details = event.get("details", {})
-        if details.get("buy_enabled") is not None or details.get("sell_enabled") is not None:
-            lines.append(
-                f"限制方向：BUY={'放行' if details.get('buy_enabled') else '关闭'} / "
-                f"SELL={'放行' if details.get('sell_enabled') else '关闭'}"
-            )
-    if event.get("requires_manual_action"):
-        lines.extend(("", hermes_recovery_prompt(event)))
+    formatter = {
+        "runtime_error": _runtime_message,
+        "account_inventory": _inventory_message,
+        "parameter_update": _parameter_message,
+    }.get(mechanism, _risk_message)
+    footer = _alert_footer(event)
+    lines = formatter(event)
+    if footer:
+        lines.extend(("", footer))
     return "\n".join(lines)[:4096]
 
 

@@ -1,0 +1,744 @@
+"""A single confirmed stock round, backed by durable DAY child orders."""
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+from datetime import date
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from stocks_runtime.auth import auth_user
+from stocks_runtime.executor_config import equity_fee_reserve
+from stocks_runtime.ledger import LedgerConflict, LedgerLimitExceeded, LedgerUnavailable
+from hummingbot.connector.exchange.binance_stocks.binance_stocks_constants import QUOTE_STALE_SECONDS
+from stocks_runtime.session_orders import amount_text, common_increment, order_quantity
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/stocks/session-rounds", dependencies=[Depends(auth_user)])
+ZERO = Decimal(0)
+CENT = Decimal(".01")
+TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
+
+
+class RoundTerms(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
+    symbol: str = Field(pattern=r"^[A-Z0-9][A-Z0-9.\-]{0,14}$")
+    session: Literal["RTH", "24H"] = "24H"
+    first_drop: Literal[1, 2, 3, 5]
+    first_amount: Literal[50, 100, 200, 300]
+    spacing: Literal[1, 2, 3, 5]
+    adds: Literal[0, 1, 2, 3]
+    add_amount: Literal[50, 100, 200, 300]
+    take_mode: Literal["NET", "PERCENT"]
+    take_value: int
+
+    @model_validator(mode="after")
+    def valid_target(self):
+        values = (5, 10, 20, 50) if self.take_mode == "NET" else (1, 2, 3, 5)
+        if self.take_value not in values:
+            raise ValueError("无效的单轮止盈目标")
+        return self
+
+
+def initial_progress():
+    return {
+        "state": "WAITING_ANCHOR",
+        "reason": "已确认，等待可交易盘口",
+        "anchor": None,
+        "confirmed_at_ms": time.time_ns() // 1_000_000,
+        "levels": [],
+        "children": [],
+        "stop_buys": False,
+        "buy_paused": False,
+        "exiting": False,
+        "qty": "0",
+        "buy_cost": "0",
+        "sale_net": "0",
+        "target_price": None,
+    }
+
+
+def decimal(value):
+    value = Decimal(str(value))
+    if not value.is_finite() or value < 0:
+        raise ValueError("Invalid stock round evidence")
+    return value
+
+
+def aligned(price, tick, rounding):
+    return (price / tick).to_integral_value(rounding=rounding) * tick
+
+
+def additional_fee(gross, prior_gross=ZERO, paid=ZERO):
+    """Estimate the fee for the unfilled shares on this particular DAY order."""
+    return max(ZERO, equity_fee_reserve(prior_gross + gross) - paid) if gross else ZERO
+
+
+def price_target(terms, bought, spent, qty, proceeds, tick, active_sell=None):
+    if qty <= 0:
+        return None
+    if terms["take_mode"] == "PERCENT":
+        return aligned(spent / bought * (1 + Decimal(terms["take_value"]) / 100), tick, ROUND_CEILING)
+    required = spent - proceeds + terms["take_value"]
+    prior_gross = decimal(active_sell["cumulative_quote"]) if active_sell else ZERO
+    prior_fee = decimal(active_sell["cumulative_fee"]) if active_sell else ZERO
+    low, high = 1, max(1, int((required + CENT) / (qty * tick)) + 1)
+
+    def enough(n):
+        gross = qty * n * tick
+        return gross - additional_fee(gross, prior_gross, prior_fee) >= required
+
+    while not enough(high):
+        high *= 2
+    while low < high:
+        middle = (low + high) // 2
+        if enough(middle):
+            high = middle
+        else:
+            low = middle + 1
+    return tick * low
+
+
+def indicative_levels(terms, anchor, tick):
+    levels = []
+    for index in range(terms["adds"] + 1):
+        rate = Decimal(100 - terms["first_drop"] - index * terms["spacing"]) / 100
+        price = aligned(anchor * rate, tick, ROUND_DOWN)
+        amount = terms["add_amount"] if index else terms["first_amount"]
+        levels.append({"price": format(price, ".2f"), "budget": str(amount)})
+    return levels
+
+
+def projected_purchase(order, remaining_budget, rules, price):
+    if order and order.get("quantity"):
+        quantity = max(ZERO, decimal(order["quantity"]) - decimal(order["cumulative_base"]))
+        gross = quantity * price
+        fee = additional_fee(gross, decimal(order["cumulative_quote"]), decimal(order["cumulative_fee"]))
+    else:
+        if order and decimal(order["cumulative_base"]):
+            raise ValueError("Original partial order quantity is not yet verified")
+        quantity = order_quantity({"side": "BUY", "quote_budget": str(remaining_budget)}, rules, price)
+        gross = quantity * price
+        fee = additional_fee(gross)
+    return quantity, gross + fee
+
+
+def projection(terms, progress, book=None, *, preview=False):
+    """Display actual broker fills and hypothetical future fills without touching the ledger."""
+    book = book or {}
+    reconciling = progress.get("state") == "RECONCILING"
+    finished = progress.get("state") == "COMPLETED"
+    stamp = book.get("quote_at_ms")
+    now = time.time_ns() // 1_000_000
+    usable = bool(not finished and not reconciling and book.get("eligible")
+                  and book.get("bid") is not None and book.get("ask") is not None
+                  and decimal(book["ask"]) >= decimal(book["bid"]) > 0 and stamp is not None
+                  and 0 <= now - stamp <= QUOTE_STALE_SECONDS * 1000 and now < (book.get("session_close_ms") or 0))
+    rules = {**progress.get("projection_rules", {}), **{k: v for k, v in book.items() if v is not None}}
+    tick = common_increment(decimal(rules["tick_size"]), CENT) if rules.get("tick_size") else None
+    children = progress.get("children", [])
+    sells = [c for c in children if c["side"] == "SELL"]
+    live_sell = next((c for c in reversed(sells) if c["state"] not in TERMINAL), None)
+    sold = sum((decimal(c["cumulative_base"]) for c in sells), ZERO)
+    sell_fees = sum((decimal(c["cumulative_fee"]) for c in sells), ZERO)
+    net = sum((decimal(c["cumulative_quote"]) for c in sells), ZERO) - sell_fees
+    buying = not (finished or reconciling or progress.get("exiting") or progress.get("stop_buys"))
+    has_anchor = progress.get("anchor") is not None
+    buy_permission = book.get("tradability") in {"BUY", "BUY_SELL", "BOTH", "ALL"}
+    sell_permission = book.get("tradability") in {"SELL", "BUY_SELL", "BOTH", "ALL"}
+    levels = progress.get("levels", [])
+    if preview and usable and buy_permission and tick and book.get("ask"):
+        levels = indicative_levels(terms, decimal(book["ask"]), tick)
+    if not levels:
+        levels = [{"price": None, "budget": terms["add_amount"] if i else terms["first_amount"]}
+                  for i in range(terms["adds"] + 1)]
+    rows, next_buy = [], None
+    bought = spent = buy_fees = scenario_qty = scenario_cost = ZERO
+    can_estimate = bool(tick and rules.get("step_size") and rules.get("min_qty") is not None
+                        and rules.get("min_notional") is not None)
+    break_terms = dict(terms, take_mode="NET", take_value=0)
+    def exits(qty, cost, remaining, proceeds=ZERO, active=None):
+        if not qty or remaining <= 0 or tick is None or reconciling:
+            return None, None
+        return tuple(amount_text(price_target(t, qty, cost, remaining, proceeds, tick, active))
+                     for t in (break_terms, terms))
+
+    for index, level in enumerate(levels):
+        attempts = [c for c in children if c["side"] == "BUY" and c.get("level") == index]
+        filled = sum((decimal(c["cumulative_base"]) for c in attempts), ZERO)
+        fees = sum((decimal(c["cumulative_fee"]) for c in attempts), ZERO)
+        cost = sum((decimal(c["cumulative_quote"]) for c in attempts), fees)
+        bought += filled
+        spent += cost
+        buy_fees += fees
+        scenario_qty += filled
+        scenario_cost += cost
+        active = next((c for c in reversed(attempts) if c["state"] not in TERMINAL), None)
+        budget = decimal(level["budget"])
+        left = max(ZERO, budget-cost).quantize(CENT, rounding=ROUND_DOWN)
+        complete = any(c["state"] == "FILLED" for c in attempts)
+        minimum = rules.get("min_notional")
+        exhausted = filled and minimum is not None and left - equity_fee_reserve(left) < decimal(minimum)
+        pending = buying and not complete and not exhausted
+        status = ("FILLED" if complete else "PARTIAL" if filled else "OPEN" if active else
+                  "SKIPPED" if not buying and not reconciling else "WAITING")
+        price = level["price"]
+        if not preview and has_anchor and pending and not active and next_buy is None:
+            next_buy = {"index": index, "price": price, "budget": amount_text(left)}
+        basis = "ACTUAL" if filled else "NONE"
+        break_even, target = exits(bought, spent, bought) if filled else (None, None)
+        if pending and price is not None and can_estimate:
+            try:
+                projected_qty, projected_cost = projected_purchase(active, left, rules, decimal(price))
+                scenario_qty += projected_qty
+                scenario_cost += projected_cost
+                if not filled:
+                    basis = "ESTIMATE"
+                    break_even, target = exits(scenario_qty, scenario_cost, scenario_qty)
+            except ValueError:
+                can_estimate = False
+        rows.append(dict(index=index, buy_price=price, budget=amount_text(budget), status=status, basis=basis,
+                         filled_qty=amount_text(filled), break_even=break_even, target=target))
+    qty = bought-sold
+    break_even, target = exits(bought, spent, qty, net, live_sell)
+    return dict(levels=rows, anchor=progress.get("anchor"), next=next_buy, eligible=usable,
+                bid=amount_text(decimal(book["bid"])) if usable and sell_permission else None,
+                ask=amount_text(decimal(book["ask"])) if usable and buy_permission else None,
+                quote_at_ms=stamp if usable else None, quote_source=book.get("quote_source") if usable else None,
+                phase=book.get("phase"), reason=progress.get("reason") or book.get("reason"),
+                accounting_verified=not reconciling and qty >= 0,
+                qty=amount_text(qty) if qty >= 0 else None, buy_cost=amount_text(spent), buy_fees=amount_text(buy_fees),
+                sale_net=amount_text(net), sell_fees=amount_text(sell_fees), break_even=break_even, target=target,
+                locked_exit_price=live_sell["price"] if live_sell else None)
+
+
+class SessionRounds:
+    def __init__(self, ledger, orders):
+        self.ledger = ledger
+        self.orders = orders
+        self.table = f"{ledger.SCHEMA}.session_rounds"
+        self.books = {}
+        # The existing ledger lease allows one active Runtime for this database.
+        # Serialize local operators with the worker without holding a SQL connection over I/O.
+        self.lock = asyncio.Lock()
+
+    async def initialize(self):
+        await self.ledger._pool.execute(
+            f"""CREATE TABLE IF NOT EXISTS {self.table} (
+            id TEXT PRIMARY KEY, terms JSONB NOT NULL, progress JSONB NOT NULL,
+            completed BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )"""
+        )
+
+    @staticmethod
+    def _decode(row):
+        return tuple(
+            json.loads(value) if isinstance(value, str) else value
+            for value in (row["terms"], row["progress"])
+        )
+
+    async def _load(self, key):
+        row = await self.ledger._pool.fetchrow(f"SELECT terms,progress FROM {self.table} WHERE id=$1", key)
+        if row is None:
+            raise KeyError(key)
+        return self._decode(row)
+
+    async def get(self, key):
+        terms, progress = await self._load(key)
+        return self._response(terms, progress)
+
+    def _response(self, terms, progress):
+        book = self.books.get((terms["symbol"], terms["session"]))
+        return {**terms, **progress, "projection": projection(terms, progress, book)}
+
+    async def list(self, state, cursor, limit):
+        if cursor and not await self.ledger._pool.fetchval(f"SELECT 1 FROM {self.table} WHERE id=$1", cursor):
+            raise KeyError(cursor)
+        rows = await self.ledger._pool.fetch(
+            f"""SELECT id,terms,progress FROM {self.table}
+            WHERE ($1::boolean IS NULL OR completed=$1)
+            AND ($2::text IS NULL OR (created_at,id) < (SELECT created_at,id FROM {self.table} WHERE id=$2))
+            ORDER BY created_at DESC,id DESC LIMIT $3""",
+            {"active": False, "completed": True, "all": None}[state], cursor, limit+1,
+        )
+        return {"rows": [self._response(*self._decode(row)) for row in rows[:limit]],
+                "next_cursor": rows[limit-1]["id"] if len(rows)>limit else None}
+
+    async def _save(self, key, progress):
+        progress["revision"] = progress.get("revision", 0) + 1
+        await self.ledger._pool.execute(
+            f"UPDATE {self.table} SET progress=$2::jsonb,completed=$3 WHERE id=$1",
+            key,
+            json.dumps(progress),
+            progress["state"] == "COMPLETED",
+        )
+
+    async def confirm(self, terms):
+        async with self.lock:
+            inserted = await self.ledger._pool.fetchval(
+                f"""INSERT INTO {self.table} (id,terms,progress)
+                VALUES($1,$2::jsonb,$3::jsonb) ON CONFLICT(id) DO NOTHING RETURNING id""",
+                terms["id"],
+                json.dumps(terms),
+                json.dumps(initial_progress()),
+            )
+            existing, _ = await self._load(terms["id"])
+            if existing != terms:
+                raise LedgerConflict("同一编号已确认其他策略参数")
+            if inserted:
+                await self._step(terms["id"])
+        return await self.get(terms["id"])
+
+    async def stop(self, key, operation_id):
+        async with self.lock:
+            _, progress = await self._load(key)
+            if operation_id not in progress.setdefault("operations", {}) and progress["state"] != "COMPLETED":
+                progress["operations"][operation_id] = "stop"
+                progress.update(stop_buys=True, next_buy_price=None, next_budget=None)
+                progress["reason"] = "停止后续买单，核实在途委托，已成交股数继续止盈"
+                await self._save(key, progress)
+                await self._step(key)
+        return await self.get(key)
+
+    async def resume(self, key, operation_id):
+        async with self.lock:
+            _, progress = await self._load(key)
+            if (
+                operation_id not in progress.setdefault("operations", {})
+                and progress["buy_paused"]
+                and not progress["stop_buys"]
+                and not progress["exiting"]
+            ):
+                progress["operations"][operation_id] = "resume"
+                progress["buy_paused"] = False
+                progress["state"], progress["reason"] = "WAITING", "已恢复，等待新盘口"
+                await self._save(key, progress)
+        return await self.get(key)
+
+    async def run(self, stop):
+        while not stop.is_set():
+            try:
+                rows = await self.ledger._pool.fetch(
+                    f"SELECT id FROM {self.table} WHERE NOT completed ORDER BY created_at"
+                )
+                for row in rows:
+                    try:
+                        async with self.lock:
+                            await self._step(row["id"])
+                    except Exception as exc:
+                        log.warning(
+                            "Stock round %s waiting for reconciliation (%s)", row["id"], type(exc).__name__
+                        )
+            except Exception as exc:
+                log.warning("Stock round scan unavailable (%s)", type(exc).__name__)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _step(self, key):
+        terms, progress = await self._load(key)
+        if progress["state"] == "COMPLETED":
+            return
+        before = json.dumps(progress, sort_keys=True)
+        await self.evaluate(terms, progress)
+        if before != json.dumps(progress, sort_keys=True):
+            await self._save(key, progress)
+
+    async def child_record(self, key):
+        try:
+            return await self.orders.get(key)
+        except KeyError:
+            return None
+
+    async def evaluate(self, terms, progress):
+        """Only a recorded child may be dispatched. All subsequent effects reuse that child's ID."""
+        symbol = terms["symbol"]
+        last = progress["children"][-1] if progress["children"] else None
+        active = None
+        buy_just_finished = False
+        bought = sold = spent = proceeds = ZERO
+        cache_key = (symbol, terms["session"])
+        try:
+            snapshot = await self.orders.snapshot(*cache_key)
+        except Exception:
+            self.books.pop(cache_key, None)
+            raise
+        self.books[cache_key] = snapshot
+        market = snapshot if snapshot.get("eligible") else None
+        day = date.fromisoformat(str(market["trading_date"])).isoformat() if market else None
+        rollover = bool(day and progress.get("verified_day") and day != progress["verified_day"])
+        if rollover and progress["children"]:
+            history = self.orders.state.stocks_policy.history
+            if not history or not history.ready:
+                progress.update(state="RECONCILING", reason="等待新交易日核实上一日委托与成交")
+                return
+        for child in progress["children"]:
+            previous_state = child["state"]
+            if previous_state not in TERMINAL or (rollover and child.get("registered")):
+                if not await self._sync_child(progress, child):
+                    return
+                buy_just_finished |= (
+                    previous_state not in TERMINAL and child["state"] in TERMINAL and child["side"] == "BUY"
+                )
+            if child["state"] not in TERMINAL:
+                active = child
+            base, gross, paid = (
+                decimal(child[f]) for f in ("cumulative_base", "cumulative_quote", "cumulative_fee")
+            )
+            if child["side"] == "BUY":
+                bought += base
+                spent += gross + paid
+            else:
+                sold += base
+                proceeds += gross - paid
+        qty = bought - sold
+        if qty < 0:
+            progress.update(state="RECONCILING", reason="策略成交股数等待核实")
+            return
+        progress.update(qty=str(qty), buy_cost=str(spent), sale_net=str(proceeds))
+        if day:
+            progress["verified_day"] = day
+        if (progress["exiting"] or progress["stop_buys"]) and not active and not qty:
+            progress.update(
+                state="COMPLETED",
+                reason="本轮已结束",
+                net_profit=str(proceeds - spent),
+                next_buy_price=None,
+                next_budget=None,
+                target_price=None,
+            )
+            return
+        if progress["stop_buys"] and active and active["side"] == "BUY":
+            await self._cancel_buy(progress, active)
+            return
+        if not market:
+            progress["reason"] = snapshot.get("reason") or "等待合资格时段与新鲜盘口"
+            return
+        ask, bid = decimal(market["ask"]), decimal(market["bid"])
+        tick = common_increment(decimal(market["tick_size"]), CENT)
+        observed = int(market["quote_at_ms"])
+        if not (ask >= bid > 0 and tick > 0 and observed > 0):
+            return
+        # Persist sizing filters only when they change. Quotes remain in memory.
+        keys = ("tick_size", "step_size", "min_qty", "max_qty", "min_notional", "max_notional",
+                "fractional", "fractional_extended")
+        progress["projection_rules"] = {k: str(v) if isinstance(v, Decimal) else v
+                                        for k in keys if (v := market.get(k)) is not None}
+        buy_allowed = market.get("tradability") in {"BUY", "BUY_SELL", "BOTH", "ALL"}
+        sell_allowed = market.get("tradability") in {"SELL", "BUY_SELL", "BOTH", "ALL"}
+        if buy_just_finished:
+            progress["last_buy_quote_ms"] = max(
+                market.get("received_at_ms") or observed, progress.get("last_buy_quote_ms", 0)
+            )
+        if progress["anchor"] is None:
+            if not buy_allowed or observed < max(
+                progress["confirmed_at_ms"], market.get("session_open_ms") or 0
+            ):
+                progress["reason"] = "等待确认后允许买入的首个可用卖一"
+                return
+            progress.update(
+                anchor=str(ask),
+                anchor_at_ms=observed,
+                anchor_trading_date=day,
+                state="WAITING",
+                reason="已锁定首个可用卖一，等待首档",
+            )
+            progress["levels"] = indicative_levels(terms, ask, tick)
+            progress.update(
+                next_buy_price=progress["levels"][0]["price"], next_budget=progress["levels"][0]["budget"]
+            )
+            return
+        target = price_target(terms, bought, spent, qty, proceeds, tick)
+        progress["target_price"] = (
+            active["price"]
+            if active and active["side"] == "SELL"
+            else str(target) if target is not None else None
+        )
+        if qty and sell_allowed and bid >= target and not progress["exiting"]:
+            progress["exiting"] = True
+            progress.update(next_buy_price=None, next_budget=None)
+            progress["state"], progress["reason"] = "EXITING", "已触及止盈，核实买入余量"
+            return
+        if active:
+            if active["side"] == "BUY" and progress["exiting"]:
+                await self._cancel_buy(progress, active)
+            elif active["state"] == "PREPARED":
+                await self._dispatch_prepared(terms, progress, active, day)
+            else:
+                progress["state"] = "BUYING" if active["side"] == "BUY" else "EXITING"
+                progress["reason"] = "等待原委托完成对账" if active["day"] != day else "等待本档委托成交"
+            return
+        if progress["exiting"]:
+            progress["state"] = "EXITING"
+            if qty and sell_allowed and bid >= target:
+                if (
+                    last
+                    and last["side"] == "SELL"
+                    and last["state"] in {"CANCELED", "REJECTED", "EXPIRED"}
+                    and day <= last["day"]
+                ):
+                    progress["reason"] = "本日止盈委托已终结，下一交易日重新核查"
+                    return
+                self._prepare(terms, progress, day, "SELL", None, qty, target, observed)
+            return
+        if progress["buy_paused"]:
+            progress["state"] = "PAUSED"
+        if progress["stop_buys"] or progress["buy_paused"]:
+            return
+        self._choose_next_buy(
+            terms, progress, day, ask, observed, buy_allowed, decimal(market["min_notional"])
+        )
+
+    def _choose_next_buy(self, terms, progress, day, ask, observed, buy_allowed, min_notional):
+        for n, level in enumerate(progress["levels"]):
+            attempts = [c for c in progress["children"] if c.get("level") == n]
+            if any(c["state"] == "FILLED" for c in attempts):
+                continue
+            paid = sum(
+                (decimal(c["cumulative_quote"]) + decimal(c["cumulative_fee"]) for c in attempts), ZERO
+            )
+            remaining = decimal(level["budget"]) - paid
+            # Each order accepts a whole-cent budget. Residual sub-cents stay with the account.
+            remaining = remaining.quantize(CENT, rounding=ROUND_DOWN)
+            if remaining - equity_fee_reserve(remaining) < min_notional:
+                if paid > 0:
+                    continue
+                progress.update(state="WAITING", reason="本档预算低于当前最小委托金额",
+                                next_buy_price=level["price"], next_budget=str(remaining))
+                return
+            progress.update(next_buy_price=level["price"], next_budget=str(remaining))
+            if attempts and attempts[-1]["state"] == "EXPIRED" and day <= attempts[-1]["day"]:
+                progress["reason"] = "等待下一交易日核查剩余预算"
+                return
+            if (
+                buy_allowed
+                and ask <= decimal(level["price"])
+                and observed > progress.get("last_buy_quote_ms", progress["anchor_at_ms"])
+            ):
+                self._prepare(terms, progress, day, "BUY", n, remaining, decimal(level["price"]), observed)
+            else:
+                progress["state"], progress["reason"] = "WAITING", "等待新的可用卖一触及下一档"
+            return
+        progress.update(
+            state="WAITING", reason="所有可执行买档已完成，等待止盈", next_buy_price=None, next_budget=None
+        )
+
+    async def _dispatch_prepared(self, terms, progress, active, day):
+        key, symbol = terms["id"], terms["symbol"]
+        if active["day"] != day:
+            active["state"] = "EXPIRED"  # never registered; previous DAY cannot be dispatched
+            return
+        payload = {
+            "id": active["id"],
+            "symbol": symbol,
+            "session": terms["session"],
+            "side": active["side"],
+            "target_trading_date": day,
+        }
+        payload["quote_budget" if active["side"] == "BUY" else "shares"] = active["size"]
+        try:
+            await self.orders.child(payload, round_id=key, limit_price=decimal(active["price"]))
+        except (LedgerLimitExceeded, PermissionError, ValueError) as exc:
+            # A registration preceding an ambiguous response is always reconciled by its original ID.
+            if await self.child_record(active["id"]) is None:
+                active["state"] = "REJECTED"
+                progress.update(state="PAUSED", buy_paused=True, reason=str(exc)[:200])
+                info = getattr(exc, "context", {})
+                if getattr(exc, "code", "") == "资金不足" and "available" in info:
+                    shortage = max(ZERO, decimal(active["size"]) - decimal(info["available"]))
+                    progress["reason"] += f"，本档还缺 {shortage:.2f} USDC"
+
+    async def _sync_child(self, progress, child):
+        order = await self.child_record(child["id"])
+        if order is None:
+            if child["state"] == "PREPARED":
+                return True
+            progress.update(state="RECONCILING", reason="等待原子单回执")
+            return False
+
+        child["registered"] = True
+        if order.get("exchange_order_id"):
+            child["exchange_order_id"] = order["exchange_order_id"]
+        if order.get("quantity") is not None:
+            child["quantity"] = str(order["quantity"])
+        state = str(order["state"]).upper()
+        fields = ("cumulative_base", "cumulative_quote", "cumulative_fee")
+        totals = [order.get(field) for field in fields]
+        local = not order.get("registered_id") and state in {"LOCKED", "WAITING_QUOTE"}
+        if local and all(value is None for value in totals):
+            totals = [ZERO] * len(fields)
+        if (
+            state in {"UNKNOWN", "RECONCILING", "SUBMITTING"}
+            or any(v is None for v in totals)
+            or state in TERMINAL
+            and not order.get("accounting_verified")
+        ):
+            progress.update(state="RECONCILING", reason="按原委托编号核实成交和费用")
+            return False
+
+        # Binance can report an automatic DAY close as a cancellation.
+        if state == "CANCELED" and order.get("cancel_sent") and not order.get("cancel_requested"):
+            state = "EXPIRED"
+        if child["state"] in TERMINAL and state not in TERMINAL:
+            progress.update(state="RECONCILING", reason="前日已终结子单状态变更，等待原编号核实")
+            return False
+        if any(decimal(value) < decimal(child[field]) for field, value in zip(fields, totals)):
+            progress.update(state="RECONCILING", reason="累计成交或费用回退，等待核实")
+            return False
+        if (
+            child["state"] not in TERMINAL
+            and state in {"REJECTED", "CANCELED"}
+            and not progress["exiting"]
+            and not progress["stop_buys"]
+        ):
+            progress.update(
+                state="PAUSED", buy_paused=True, reason=order.get("reason") or "子单未完成，买入已暂停"
+            )
+        child.update(state=state, **{field: str(decimal(value)) for field, value in zip(fields, totals)})
+        return True
+
+    async def _cancel_buy(self, progress, child):
+        if child["state"] == "PREPARED":
+            child["state"] = "CANCELED"
+        elif child["state"] != "CANCEL_PENDING":
+            await self.orders.cancel(child["id"])
+        progress["reason"] = "核实买单最终成交及费用后处理剩余股份"
+
+    @staticmethod
+    def _prepare(terms, progress, day, side, level, size, price, observed):
+        seq = len(progress["children"])
+        child_id = "rnd-" + hashlib.sha256(f"{terms['id']}|{seq}".encode()).hexdigest()[:32]
+        progress["children"].append(
+            {
+                "id": child_id,
+                "side": side,
+                "level": level,
+                "day": day,
+                "size": str(size),
+                "price": str(price),
+                "state": "PREPARED",
+                "cumulative_base": "0",
+                "cumulative_quote": "0",
+                "cumulative_fee": "0",
+            }
+        )
+        progress["state"] = "BUYING" if side == "BUY" else "EXITING"
+        progress["reason"] = "已确定子单，发单前复查盘口"
+        if side == "BUY":
+            progress["last_buy_quote_ms"] = observed
+
+
+def round_service(request):
+    service = getattr(request.app.state, "stocks_session_rounds", None)
+    if service is None:
+        raise HTTPException(503, "单轮策略服务未就绪")
+    return service
+
+
+def require_live(request):
+    state = request.app.state
+    if (
+        state.stocks_settings.mode != "LIVE"
+        or request.headers.get("X-Stock-Expected-Mode") != "LIVE"
+        or not state.stocks_economic_authorized
+    ):
+        raise HTTPException(409, "单轮策略需要与本次确认一致的 LIVE 授权")
+
+
+async def check_round_access(state, symbol):
+    approved = await state.stocks_ledger.whitelist_entry(symbol)
+    if not approved or not approved["enabled"]:
+        raise HTTPException(422, "股票未获准新增买入")
+    if state.stocks_settings.mode not in {"LIVE", "SHADOW"}:
+        raise HTTPException(409, "此规则适用于实盘及只读预检")
+    if state.stocks_settings.mode == "LIVE" and not state.stocks_policy.new_risk_ready():
+        raise HTTPException(409, "等待账户与成交对账完成")
+
+
+@router.post("/preview")
+async def preview_round(terms: RoundTerms, request: Request):
+    state = request.app.state
+    await check_round_access(state, terms.symbol)
+    try:
+        market = await state.stocks_session_orders.snapshot(terms.symbol, terms.session)
+    except (LedgerUnavailable, OSError, TimeoutError) as exc:
+        raise HTTPException(503, "无法核实股票交易资格") from exc
+    if terms.session == "24H" and market.get("overnight_supported") is False:
+        raise HTTPException(422, "该标的不支持 24 小时交易")
+    chart = projection(terms.model_dump(), {"state":"PREVIEW"}, market, preview=True)
+    return {
+        "allowed": True,
+        "runtime_mode": state.stocks_settings.mode,
+        "target_session": terms.session,
+        "projection": chart,
+        "total_budget": terms.first_amount + terms.adds * terms.add_amount,
+        "indicative_ask": chart["ask"],
+        "quote_at_ms": chart["quote_at_ms"],
+        "anchor": None,
+        "reason": "确认后锁定首个可用卖一；各档触发时使用资金",
+    }
+
+
+@router.post("")
+async def submit_round(terms: RoundTerms, request: Request):
+    require_live(request)
+    service = round_service(request)
+    try:
+        existing = await service.get(terms.id)
+    except KeyError:
+        existing = None
+    if existing is None:
+        # Confirmation persists the terms before its first book read. A preflight
+        # here would consume and discard the first eligible post-confirmation ask.
+        await check_round_access(request.app.state, terms.symbol)
+    try:
+        return await service.confirm(terms.model_dump())
+    except LedgerConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("")
+async def list_rounds(request: Request, state: Literal["active","completed","all"]="active",
+                      cursor: str | None=Query(None, pattern=r"^[A-Za-z0-9_-]{8,64}$"),
+                      limit: int=Query(50, ge=1, le=100)):
+    try:
+        return await round_service(request).list(state, cursor, limit)
+    except KeyError as exc:
+        raise HTTPException(422, "轮次分页游标无效") from exc
+
+
+@router.get("/{key}")
+async def round_status(key: str, request: Request):
+    try:
+        return await round_service(request).get(key)
+    except KeyError as exc:
+        raise HTTPException(404, "单轮策略不存在") from exc
+
+
+class RoundOperation(BaseModel):
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
+
+
+@router.post("/{key}/stop")
+async def stop_round(key: str, operation: RoundOperation, request: Request):
+    require_live(request)
+    try:
+        return await round_service(request).stop(key, operation.id)
+    except KeyError as exc:
+        raise HTTPException(404, "单轮策略不存在") from exc
+
+
+@router.post("/{key}/resume")
+async def resume_round(key: str, operation: RoundOperation, request: Request):
+    require_live(request)
+    try:
+        return await round_service(request).resume(key, operation.id)
+    except KeyError as exc:
+        raise HTTPException(404, "单轮策略不存在") from exc

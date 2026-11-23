@@ -336,9 +336,10 @@ def test_candidate_notification_contains_default_pass_prompt():
         correlation_id=HASH, details={"review_deadline": 2_000_000_000, "prompt": prompt},
     )
     text = format_event(event)
-    assert "默认行为" in text
-    assert "审批等待不影响当前模型交易" in text
-    assert "Hermes" in text and HASH in text
+    assert "截止前无人拒绝且各项检查持续通过时" in text
+    assert "审批期间继续使用当前模型" in text
+    assert "复核截止 2033-05-18 11:33:20 台北时间" in text
+    assert "Hermes" in text and prompt in text
 
 
 def _write_release(value: WeeklyReleaseManager, release_sha: str, effective_end: int) -> Path:

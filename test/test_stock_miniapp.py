@@ -1,0 +1,435 @@
+import hashlib
+import hmac
+import io
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import pytest
+
+from management_bot.clients import ServiceError
+from management_bot.stock_chat import intent_page
+from management_bot.stock_desk import StockDesk, order_input
+from management_bot.stock_miniapp import MiniApp
+
+
+class FakeRuntime:
+    mode = "LIVE"
+    timeout = False
+    phase = "ACTIVE"
+
+    def __init__(self):
+        self.executed = []
+        self.sent_mode = None
+
+    def health(self):
+        live = self.mode == "LIVE"
+        return dict(runtime_mode=self.mode, economic_requests_enabled=live, live_authorized=live)
+
+    @contextmanager
+    def expect_mode(self, mode):
+        assert self.mode == mode
+        self.sent_mode = mode
+        yield
+
+    def quote(self, symbol):
+        return {"symbol": symbol, "bidPrice": "9.9", "askPrice": "10", "eventTime": int(time.time() * 1000)}
+
+    def market_status(self, symbol):
+        return {"symbol": symbol, "market_phase": "MARKET_OPEN"}
+
+    def preview_order(self, p):
+        return {"allowed": True, "execution_scope": self.mode.lower()}
+
+    def create_order(self, p):
+        self.executed.append(p)
+        if self.timeout:
+            raise ServiceError("response lost")
+        return {"disposition": "CREATED", "executor": {"status": "RUNNING"}}
+
+    def executor(self, key):
+        return {"ledger": {"executor_id": key, "symbol": "AAPL", "orders": [{"status": "PARTIALLY_FILLED"}]}}
+
+    def scheduled_detail(self, key):
+        raise ServiceError("missing", 404)
+
+    def account_positions(self):
+        return {"status": "unavailable", "items": None}
+
+    def preview_adopt(self, p):
+        return {"status": "PREVIEW", "runtime_mode": "LIVE", "available": "3"}
+
+    def adopt(self, p):
+        self.executed.append(p)
+        return {"status": "PENDING", "executor_id": p["id"]}
+
+
+def test_mobile_market_preset_binds_runtime_budget_to_one_confirmation(system):
+    cfg, client, _, app = system
+    token = login(cfg, app)
+    requested = []
+
+    def ticket(route, **terms):
+        requested.append((route, terms))
+        return {"options": [
+            {"key": "50%", "enabled": True, "amount": "100.00", "market_principal": "99.65", "shares": "9.965"},
+        ]}
+
+    client.desk_read = ticket
+    form = dict(action="desk_order", mode="LIVE", symbol="AAPL", side="BUY", session="RTH", kind="MARKET",
+                preset="50%", offset=0, amount="999", shares="999")
+    code, preview = http(app, "api/preview", form, token)
+    assert code == 200
+    assert requested == [("ticket", dict(symbol="AAPL", session="RTH", kind="MARKET", side="BUY", offset=0))]
+    assert preview["preview"]["desk"]["option"]["amount"] == "100.00"
+    assert not client.executed
+    for _ in range(2):
+        assert http(app, "api/confirm", {"id": preview["id"]}, token)[0] == 200
+    assert len(client.executed) == 1
+    assert client.executed[0]["quote_budget"] == "99.65"
+    assert client.executed[0]["market_total_budget"] == "100.00"
+    assert client.executed[0]["amount"] == "9.965"
+
+
+@pytest.mark.parametrize("kind", ["session_order", "session_round"])
+def test_24h_rule_uses_same_confirmation_and_get_after_lost_reply(system, kind):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    stored = {}
+    reads, posts = [], []
+
+    def endpoint(action, operation, value, **kwargs):
+        assert action == kind
+        if operation == "preview":
+            return {"allowed": True, "locked_price": None}
+        if operation == "confirm":
+            posts.append(dict(value))
+            stored.update(value, state="WAITING_QUOTE" if action == "session_order" else "WAITING_ANCHOR")
+            raise ServiceError("simulated missing reply")
+        if operation == "get":
+            reads.append(value)
+            assert value == stored["id"]
+            return dict(stored)
+        raise AssertionError(operation)
+
+    client.session_rule = endpoint
+    form = (dict(amount="100", offset_pct=-2, side="BUY") if kind == "session_order" else
+            dict(first_drop=2, first_amount=100, spacing=3, adds=2, add_amount=50, take_mode="NET", take_value=10))
+    code, ticket = http(app, "api/preview", dict(action=kind, symbol="MU", mode="LIVE", **form), token)
+    assert code == 200 and ticket["id"] == ticket["payload"]["id"] and not posts
+    key = ticket["id"]
+    assert "确认后" in intent_page(ticket)[0]
+    assert desk.confirm(client, cfg, 7, key)["state"] == "UNKNOWN"
+    assert http(app, "api/confirm", {"id":key}, token)[1]["state"] == "QUEUED"
+    stored.update(state="OPEN" if kind=="session_order" else "BUYING", anchor=100)
+    assert http(app, "api/intents/"+key, token=token)[1]["state"] == "ACCEPTED"
+    stored.update(state="UNKNOWN" if kind=="session_order" else "RECONCILING")
+    assert desk.reconcile(client, 7, key)["state"] == "UNKNOWN"
+    assert len(posts) == 1 and set(reads) == {key}
+
+
+@pytest.fixture
+def system(tmp_path):
+    cfg = SimpleNamespace(
+        stocks_miniapp_public_url="https://example.test/stocks",
+        admin_user_id=7,
+        stocks_paper_paused=False,
+        stocks_paper_trading_enabled=True,
+        stocks_live_trading_enabled=True,
+        read_token=lambda: "11:fake-test-token",
+    )
+    client = FakeRuntime()
+    desk = StockDesk(tmp_path / "state.db")
+    return cfg, client, desk, MiniApp(cfg, desk, lambda: client)
+
+
+def signed(cfg, user=7, stamp=None):
+    fields = dict(user=json.dumps({"id": user}), auth_date=str(int(time.time()) if stamp is None else stamp))
+    key = hmac.digest(b"WebAppData", cfg.read_token().encode(), "sha256")
+    fields["hash"] = hmac.new(
+        key, "\n".join(f"{k}={v}" for k, v in sorted(fields.items())).encode(), hashlib.sha256
+    ).hexdigest()
+    return urlencode(fields)
+
+
+def http(app, route, body=None, token="", origin="https://example.test"):
+    raw = json.dumps(body).encode() if body is not None else b""
+    out = []
+    environ = dict(
+        REQUEST_METHOD="POST" if raw else "GET",
+        PATH_INFO="/stocks/" + route,
+        CONTENT_LENGTH=str(len(raw)),
+        CONTENT_TYPE="application/json",
+        HTTP_ORIGIN=origin,
+        HTTP_AUTHORIZATION="Bearer " + token if token else "",
+        QUERY_STRING="",
+    )
+    environ["wsgi.input"] = io.BytesIO(raw)
+    result = b"".join(app(environ, lambda status, headers: out.append(status)))
+    return int(out[0][:3]), (json.loads(result) if route.startswith("api/") else result)
+
+
+def login(cfg, app):
+    launch = parse_qs(urlsplit(app.launch(7)).query)["launch"][0]
+    body = {"initData": signed(cfg), "launch": launch}
+    code, data = http(app, "api/login", body)
+    assert code == 200
+    assert http(app, "api/login", body)[0] == 403
+    return data["session"]
+
+
+def test_mobile_assets_and_invalid_identity_are_read_only(system):
+    cfg, client, desk, app = system
+    for asset in ("", "desk.css", "desk.js"):
+        assert http(app, asset)[0] == 200
+    assert http(app, "api/positions")[0] == 403
+    for data in (signed(cfg, 8), signed(cfg, 7, 0), signed(cfg) + "X", signed(cfg) + "&auth_date=1"):
+        launch = parse_qs(urlsplit(app.launch(7)).query)["launch"][0]
+        assert http(app, "api/login", {"initData": data, "launch": launch})[0] == 403
+    token = login(cfg, app)
+    assert http(app, "api/positions", token=token) == (200, {"status": "unavailable", "items": None})
+    assert not client.executed
+
+
+def test_cross_surface_confirmation_replay_and_mode_binding(system):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    ticket = {
+        "action": "order",
+        "side": "BUY",
+        "mode": "LIVE",
+        "symbol": "AAPL",
+        "order_type": "LIMIT",
+        "price": "10",
+        "amount": "100",
+        "basis": "USDC",
+    }
+    status, intent = http(app, "api/preview", ticket, token)
+    assert status == 200 and intent["payload"]["amount"] == "10.000000"
+    assert intent["id"] in intent_page(desk.get(7, intent["id"]))[0]
+    assert http(app, "api/confirm", {"id": intent["id"], "amount": "900"}, token)[0] == 404
+    assert http(app, "api/confirm", {"id": intent["id"]}, token, "https://other.test")[0] == 403
+    client.mode = "PAPER"
+    assert http(app, "api/confirm", {"id": intent["id"]}, token)[0] == 403
+    client.mode = "LIVE"
+    # The private bot calls the same authority while the Mini App submits the original id.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        barrier = threading.Barrier(2)
+
+        def send(channel):
+            barrier.wait()
+            if channel == "chat":
+                return desk.confirm(client, cfg, 7, intent["id"])["state"]
+            return http(app, "api/confirm", {"id": intent["id"]}, token)[1]["state"]
+
+        states = list(pool.map(send, ["chat", "web"]))
+    assert len(client.executed) == 1 and client.sent_mode == "LIVE"
+    assert set(states) <= {"UNKNOWN", "ACCEPTED", "PARTIAL"}
+    assert http(app, "api/intents/" + intent["id"], token=token)[1]["state"] == "PARTIAL"
+
+
+def test_timeout_and_restart_query_original_order_without_resubmission(system):
+    cfg, client, desk, _ = system
+    client.timeout = True
+    p = {
+        "id": "tg-fixed-id",
+        "symbol": "AAPL",
+        "amount": "1",
+        "order_type": "LIMIT",
+        "side": "BUY",
+        "price": "10",
+        "activation_policy": "QUEUE_IF_CLOSED",
+    }
+    row = desk.prepare(client, 7, "order", p)
+    assert desk.confirm(client, cfg, 7, row["id"])["state"] == "UNKNOWN"
+    restarted = StockDesk(desk.path)
+    assert restarted.confirm(client, cfg, 7, row["id"])["state"] == "PARTIAL"
+    assert len(client.executed) == 1
+    with pytest.raises(ValueError):
+        restarted.confirm(client, cfg, 9, row["id"])
+
+
+def test_runtime_adoption_contract_and_expired_or_disabled_confirmation(system):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    ticket = dict(
+        action="adopt",
+        symbol="MSFT",
+        mode="LIVE",
+        amount="0.5",
+        cost_basis="120",
+        stop_loss="2",
+        take_profit="5",
+        days="3",
+        trailing_activation="3",
+        trailing_delta="1",
+    )
+    code, row = http(app, "api/preview", ticket, token)
+    assert code == 200 and row["payload"]["stop_loss"] == "0.02"
+    cfg.stocks_live_trading_enabled = False
+    assert http(app, "api/confirm", {"id": row["id"]}, token)[0] == 403
+    cfg.stocks_live_trading_enabled = True
+    with desk.connect() as db:
+        db.execute("UPDATE stock_intents SET expires=0 WHERE id=?", (row["id"],))
+    assert http(app, "api/confirm", {"id": row["id"]}, token)[0] == 400
+    row = http(app, "api/preview", ticket, token)[1]
+    assert http(app, "api/confirm", {"id": row["id"]}, token)[1]["state"] == "ACCEPTED"
+    assert len(client.executed) == 1 and client.executed[0]["time_limit"] == 259200
+    with pytest.raises(ValueError):
+        order_input(client, "adopt", {**ticket, "stop_loss": "NaN"})
+
+
+def test_exit_actions_use_the_selected_managed_batch_and_runtime_receipts(system):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    client.executor = lambda target: {
+        "ledger": {"executor_id": target, "symbol": "AAPL", "executor_type": "position_executor"}
+    }
+    client.positions = lambda: {
+        "items": [
+            {"owner_id": "batch-one", "available_base": "1", "total_base": "2"},
+            {"owner_id": "batch-two", "available_base": "20", "total_base": "20"},
+        ]
+    }
+    client.reduce = lambda target, amount, key: client.executed.append((target, amount, key)) or {
+        "executor": {"status": "RUNNING"}
+    }
+    client.close = lambda target: client.executed.append(target) or {
+        "executor_id": target,
+        "status": "EXIT_REQUESTED",
+    }
+    client.pause = lambda target: client.executed.append(target) or {
+        "executor_id": target,
+        "status": "ENTRY_CANCEL_REQUESTED",
+    }
+    oversized = dict(action="reduce", mode="LIVE", target="batch-one", amount="2")
+    assert http(app, "api/preview", oversized, token)[0] == 400
+    for action in ("reduce", "pause", "close"):
+        code, row = http(app, "api/preview", dict(oversized, action=action, amount="0.5"), token)
+        assert code == 200
+        if action in {"reduce", "close"}:
+            assert row["preview"]["managed_available"] == "1"
+        assert desk.confirm(client, cfg, 7, row["id"])["state"] == "ACCEPTED"
+    assert len(client.executed) == 3 and client.executed[0][:2] == ("batch-one", "0.5")
+
+
+def test_paper_pause_isolated_from_readonly_shadow_and_live_permission(system):
+    cfg, client, desk, app = system
+    cfg.stocks_paper_paused = True
+    token = login(cfg, app)
+    for mode in ("SHADOW", "LIVE", "PAPER"):
+        client.mode = mode
+        assert http(app, "api/status", token=token)[1]["paused"] == (mode == "PAPER")
+    p = dict(symbol="AAPL", side="BUY", order_type="LIMIT", price="10", amount="1")
+    paper = desk.prepare(client, 7, "order", p)
+    with pytest.raises(PermissionError, match="暂停"):
+        desk.confirm(client, cfg, 7, paper["id"])
+    client.mode = "LIVE"
+    live = desk.prepare(client, 7, "order", p)
+    cfg.stocks_live_trading_enabled = False
+    with pytest.raises(PermissionError, match="未开启"):
+        desk.confirm(client, cfg, 7, live["id"])
+    cfg.stocks_live_trading_enabled = True
+    assert desk.confirm(client, cfg, 7, live["id"])["state"] == "ACCEPTED"
+
+
+def test_cancel_preview_keeps_original_limit_even_if_quote_is_unavailable(system):
+    _, client, desk, _ = system
+    client.scheduled_detail = lambda _: dict(
+        status="WAITING_SESSION",
+        target_session="EXTENDED",
+        request_payload={
+            "symbol": "AAPL",
+            "order_type": "LIMIT",
+            "side": "SELL",
+            "price": "35.00",
+            "amount": "2",
+        },
+    )
+
+    def unavailable(symbol):
+        raise ServiceError("quote unavailable", 503)
+
+    client.quote = unavailable
+    row = desk.prepare(client, 7, "cancel_schedule", {"target": "one"})
+    text, _ = intent_page(row)
+    assert "SELL · LIMIT · 2 股" in text and "35.00 USD/股" in text
+    assert "当前时段 MARKET_OPEN" in text and "预检买一 / 卖一 — / —" in text
+
+
+@pytest.mark.parametrize("action", ["order", "adopt"])
+def test_shadow_preview_remains_read_only_after_switch_to_live(system, action):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    client.mode = "SHADOW"
+    client.preview_adopt = lambda p: {"runtime_mode": "SHADOW", "status": "PREVIEW", "available": "2"}
+    ticket = dict(
+        action=action,
+        mode="SHADOW",
+        symbol="AAPL",
+        amount="1",
+        side="BUY",
+        price="10",
+        order_type="LIMIT",
+        stop_loss="2",
+        days="1",
+        cost_basis="9",
+    )
+    code, row = http(app, "api/preview", ticket, token)
+    assert code == 200 and row["state"] == "PREVIEW_ONLY" and row["can_confirm"] is False
+    msg, buttons = intent_page(row)
+    assert "只读预检" in msg and not any(cb.startswith("d:confirm:") for line in buttons for _, cb in line)
+    assert http(app, "api/confirm", {"id": row["id"]}, token)[0] == 403
+    client.mode = "LIVE"
+    assert http(app, "api/confirm", {"id": row["id"]}, token)[0] == 403
+    assert desk.reconcile(client, 7, row["id"])["state"] == "PREVIEW_ONLY" and client.executed == []
+
+
+def test_manage_uncertain_writes_reconcile_without_sending_again(system):
+    cfg, client, desk, _ = system
+    record = {
+        "executor_id": "batch-one",
+        "executor_type": "position_executor",
+        "symbol": "AAPL",
+        "status": "ACTIVE",
+        "orders": [{"side": "BUY", "client_order_id": "buy-1", "status": "PARTIALLY_FILLED"}],
+    }
+    client.positions = lambda: {
+        "items": [{"owner_id": "batch-one", "total_base": "2", "available_base": "2"}]
+    }
+    client.executor = lambda _target: {"ledger": record}
+
+    def uncertain(*_):
+        raise ServiceError("runtime response unresolved", 409)
+
+    client.pause = client.reduce = client.close = uncertain
+    for action in ("pause", "close", "reduce"):
+        row = desk.prepare(client, 7, action, {"target": "batch-one", "amount": "0.5"})
+        assert desk.confirm(client, cfg, 7, row["id"])["state"] == "UNKNOWN"
+        if action == "pause":
+            record["orders"][0]["status"] = "CANCELED"
+            assert desk.reconcile(client, 7, row["id"])["state"] == "CANCELED"
+        elif action == "close":
+            record["status"] = "EARLY_STOP"
+            assert desk.reconcile(client, 7, row["id"])["state"] == "FILLED"
+        else:
+            client.executor = lambda eid: {
+                "ledger": {
+                    "executor_id": eid,
+                    "orders": [
+                        {
+                            "side": "SELL",
+                            "status": "FILLED",
+                            "cumulative_base": ".5",
+                            "cumulative_quote": "5",
+                            "cumulative_fee": ".01",
+                        }
+                    ],
+                }
+            }
+            checked = desk.reconcile(client, 7, row["id"])
+            assert checked["state"] == "FILLED" and checked["fills"][0]["quantity"] == ".5"

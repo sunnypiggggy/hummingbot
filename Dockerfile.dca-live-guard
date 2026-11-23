@@ -10,6 +10,7 @@ COPY scripts/dca_live_common.py /app/dca_live_common.py
 COPY scripts/risk_recovery.py /app/risk_recovery.py
 COPY scripts/continuous_risk_budget.py /app/continuous_risk_budget.py
 COPY scripts/grid_xgboost_risk_gate.py /app/grid_xgboost_risk_gate.py
+COPY scripts/btc_v23_buy_guard.py /app/btc_v23_buy_guard.py
 COPY scripts/get_only_read_client.py /app/get_only_read_client.py
 COPY scripts/ethbtc_forced_exit_contract.py /app/ethbtc_forced_exit_contract.py
 COPY scripts/deploy_dca_live.py /app/deploy_dca_live.py

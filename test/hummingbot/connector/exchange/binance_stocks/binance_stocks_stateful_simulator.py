@@ -18,7 +18,11 @@ class BinanceStocksStatefulSimulator:
         self.api_key = api_key
         self.secret = secret
         self.orders: Dict[str, Dict[str, Any]] = {}
+        self.symbol_rule_overrides = {}
+        self.quote_overrides = {}
         self.place_requests = 0
+        self.cancel_requests = 0
+        self.detail_requests = 0
         self.runner = None
         self.site = None
         self.base_url = ""
@@ -64,6 +68,7 @@ class BinanceStocksStatefulSimulator:
                             "quantityIncrement": "0.0001",
                             "minQuantity": "0.0001",
                             "minOrderValue": "5",
+                            **self.symbol_rule_overrides,
                         }
                     ]
                 }
@@ -83,6 +88,7 @@ class BinanceStocksStatefulSimulator:
                     "ap": "200.00",
                     "as": "10",
                     "T": int(time.time() * 1000),
+                    **self.quote_overrides,
                 }
             }
         )
@@ -120,12 +126,14 @@ class BinanceStocksStatefulSimulator:
 
     async def cancel_order(self, request):
         params = await self._signed_params(request)
+        self.cancel_requests += 1
         order = next(value for value in self.orders.values() if value["orderId"] == str(params["orderId"]))
         order["orderStatus"] = "CANCELED"
         return web.json_response({"status": "S", "data": {"orderId": order["orderId"]}})
 
     async def order_detail(self, request):
         params = await self._signed_params(request)
+        self.detail_requests += 1
         if "clientOrderId" in params:
             order = self.orders.get(params["clientOrderId"])
         else:

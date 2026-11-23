@@ -244,6 +244,15 @@ def risk_parameters(catalog: Mapping[str, Any], strategy: str, asset: str) -> tu
     return "\n".join(lines)[:4000], rows
 
 
+def rolling_rows(subject: Mapping[str, Any], scope: str) -> list:
+    token = str(subject.get("release_sha256") or "")[:16]
+    if len(token) != 16 or not subject.get("model_sha256"):
+        return []
+    prefix = f"p:roll:{scope}:{token}"
+    return [[(f"Grid {asset} 滚动360天", f"{prefix}:grid:{asset}") for asset in ("BTC", "ETH")],
+            [(f"DCA {asset} 滚动360天", f"{prefix}:dca:{asset}") for asset in ("BTC", "ETH")]]
+
+
 def current_model(catalog: Mapping[str, Any]) -> tuple[str, list]:
     active = catalog.get("models", {}).get("active", {})
     healthy = bool(active.get("system_healthy"))
@@ -271,15 +280,9 @@ def current_model(catalog: Mapping[str, Any]) -> tuple[str, list]:
                   robot_line(active, "grid", "ETH-FDUSD"),
                   robot_line(active, "dca", "BTC-USDT"),
                   robot_line(active, "dca", "ETH-USDT"), ""])
-    rows: list[list[tuple[str, str]]] = []
-    if int(active.get("exact_evidence_count") or 0) >= 4:
-        rows.extend([
-            [("Grid BTC 360天", "p:img:current:grid:BTC"), ("Grid ETH 360天", "p:img:current:grid:ETH")],
-            [("DCA BTC 360天", "p:img:current:dca:BTC"), ("DCA ETH 360天", "p:img:current:dca:ETH")],
-        ])
-    else:
-        lines.append("当前模型精确360天回测：缺失")
-        lines.append("不会使用历史图片替代，也不会自动补生成。")
+    rows = rolling_rows(active, "current")
+    lines.append("滚动360天回测以点击时最近一根已收盘的5分钟K线为截止，完成后发至本私聊。"
+                 if rows else "模型身份不完整，滚动360天回测暂不可用。")
     rows.extend([[("📈 近一周概率与阈值", "p:probability")],
                  [("🆕 候选模型", "p:candidate"), ("🕒 历史模型", "p:model_history")],
                  [("⬅️ 模型与参数", "m:models"), ("🏠 主菜单", "m:home")]])
@@ -311,7 +314,7 @@ def candidate_model(catalog: Mapping[str, Any], *, now: float) -> tuple[str, lis
         "本页只读；批准或拒绝请进入模型审批。",
     ]
     candidate_id = str(item.get("release_sha256") or "")[:16]
-    rows = [[("前往模型审批", f"a:{candidate_id}:view")],
+    rows = [*rolling_rows(item, "candidate"), [("前往模型审批", f"a:{candidate_id}:view")],
             [("⬅️ 模型与参数", "m:models"), ("🏠 主菜单", "m:home")]]
     return "\n".join(lines), rows
 

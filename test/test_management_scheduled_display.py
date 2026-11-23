@@ -1,9 +1,11 @@
 import time
 from unittest.mock import Mock
+from types import SimpleNamespace
 
 from management_bot.app import TradingManagementBot
 from management_bot.clients import ServiceError
 from management_bot.scheduled_display import detail, fmt
+from management_bot.stock_desk import StockDesk
 
 
 def order(i=1, **extra):
@@ -78,14 +80,17 @@ def test_same_stock_pagination_binds_full_ids():
     assert len(set(labels)) == len(set(callbacks)) == 13
 
 
-def test_cancel_preview_no_write_and_activation_race_no_false_success():
+def test_cancel_preview_no_write_and_activation_race_no_false_success(tmp_path):
     b = bot()
+    b.settings = SimpleNamespace(admin_user_id=7,stocks_paper_trading_enabled=True,stocks_paper_paused=False)
+    b.stock_desk = StockDesk(tmp_path / "desk.db")
+    b.stocks.expect_mode = None
     sid = order()["schedule_id"]
     preview, rows = b._stock_scheduled_cancel(sid)
     assert "AAPL" in preview and "确认撤销" in preview
     b.stocks.cancel_scheduled.assert_not_called()
     b.stocks.cancel_scheduled.return_value = {"schedule": {**order(), "status": "ACTIVE"}, "executor_active": True}
-    text, _ = b._stock_scheduled_cancel(sid, confirmed=True)
+    text, _ = b._confirm_stock_intent(7, rows[0][0][1].split(":")[-1])
     assert "本次未撤销" in text and "已释放" not in text
     b.stocks.cancel_scheduled.assert_called_once_with(sid)
 
@@ -99,11 +104,15 @@ def test_terminal_old_button_does_not_cancel_again():
     assert not any("cancel" in cb for row in rows for _, cb in row)
 
 
-def test_real_http_409_queries_active_executor():
+def test_real_http_409_queries_active_executor(tmp_path):
     b = bot()
+    b.settings = SimpleNamespace(admin_user_id=7,stocks_paper_trading_enabled=True,stocks_paper_paused=False)
+    b.stock_desk = StockDesk(tmp_path / "desk.db")
+    b.stocks.expect_mode = None
     active = {**order(), "status": "ACTIVE"}
-    b.stocks.scheduled_detail.side_effect = [order(), active, active]
+    b.stocks.scheduled_detail.side_effect = [order(), order(), active]
     b.stocks.cancel_scheduled.side_effect = ServiceError("already active", 409)
-    text, rows = b._stock_scheduled_cancel(order()["schedule_id"], confirmed=True)
+    _, buttons = b._stock_scheduled_cancel(order()["schedule_id"])
+    text, rows = b._confirm_stock_intent(7, buttons[0][0][1].split(":")[-1])
     assert "本次未撤销" in text and "已释放" not in text
     assert any(cb == "s:positions" for row in rows for _, cb in row)

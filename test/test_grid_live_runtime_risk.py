@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime
 from unittest.mock import patch
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
@@ -31,6 +32,8 @@ from walk_forward_portfolio_grid_live import (  # noqa: E402
     SUPPORTED_RUNTIME_STATE_SCHEMA_VERSIONS,
 )
 from risk_recovery import ACTIVE, EXITING, REENTRY, active_state, normalize_state, trigger_state  # noqa: E402
+from live_guard.telegram_notifications import format_event  # noqa: E402
+from scripts.btc_v23_buy_guard import DELAY, HOUR, SCHEMA, read_v23_buy_gate  # noqa: E402
 
 
 class Order:
@@ -1727,6 +1730,64 @@ class GridLiveRuntimeRiskTest(unittest.TestCase):
             "technical_contract_transport_grace_started",
             strategy.runtime_events[-1]["event"],
         )
+
+    def test_delayed_btc_v23_hourly_signal_is_reported_as_data_ready(self):
+        strategy = self.strategy()
+        boundary = int(datetime.fromisoformat("2026-11-23T01:00:00+00:00").timestamp())
+        release = "a" * 64
+        native = {"buy_enabled": True, "reason": "long_risk_gate_clear"}
+        v22 = {"runtime_gate_healthy": True, "execution_authorized": True,
+               "pairs": {pair: native for pair in strategy.config.trading_pairs}}
+        strategy.config.technical_buy_gate_enabled = True
+        strategy.config.technical_buy_gate_poll_seconds = 5
+        strategy.config.technical_buy_gate_max_age_seconds = 150
+        strategy.config.technical_buy_fail_closed = True
+        strategy.config.technical_model_sha256 = ""
+        strategy.config.technical_feature_sha256 = ""
+        strategy._append_notification_event = LivePortfolioGrid._append_notification_event.__get__(strategy)
+        strategy.get_active_orders = lambda exchange: []
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            strategy.config.technical_buy_gate_file = str(root / "xgboost_risk_gate.json")
+            strategy.config.runtime_state_file = str(root / "runtime.json")
+            controls = root / "btc_v23"
+            controls.mkdir()
+            (controls / "activation.json").write_text(json.dumps({
+                "schema": SCHEMA, "enabled": True, "release_sha256": release, "action": "liquidate_owned",
+            }), encoding="utf-8")
+            signal = controls / "signal.json"
+            packet = {
+                "schema": SCHEMA, "release_sha256": release, "source_pair": "BTC-FDUSD", "healthy": True,
+                "signal_ts": boundary - HOUR, "effective_ts": boundary - HOUR + DELAY,
+                "generated_at": boundary + DELAY - 1,
+                "risk_off": {"grid": False, "dca": False}, "episode_start": {"grid": None, "dca": None},
+            }
+            signal.write_text(json.dumps(packet), encoding="utf-8")
+
+            def current_v23(*args):
+                return read_v23_buy_gate(*args, now=strategy.current_timestamp)
+
+            with (patch("walk_forward_portfolio_grid_live.load_runtime_xgboost_gate", return_value=v22),
+                  patch("walk_forward_portfolio_grid_live.read_v23_buy_gate", side_effect=current_v23)):
+                strategy._set_current_timestamp(boundary + DELAY)
+                strategy._poll_technical_buy_gate()
+                self.assertFalse(strategy.technical_buy_enabled_by_pair["BTC-FDUSD"])
+                self.assertEqual([], list(strategy.pending_flatten))
+                self.assertEqual("v23_signal_unavailable", strategy.technical_reason_by_pair["BTC-FDUSD"])
+
+                packet.update(signal_ts=boundary, effective_ts=boundary + DELAY, generated_at=boundary + DELAY + 7)
+                signal.write_text(json.dumps(packet), encoding="utf-8")
+                strategy._set_current_timestamp(boundary + DELAY + 7)
+                strategy._poll_technical_buy_gate()
+
+            record = json.loads((root / "telegram_events.jsonl").read_text(encoding="utf-8"))
+        self.assertTrue(strategy.technical_buy_enabled_by_pair["BTC-FDUSD"])
+        self.assertEqual(ACTIVE, strategy.pair_recovery["BTC-FDUSD"]["phase"])
+        self.assertEqual("v22_weekly_buy_gate", record["mechanism"])
+        self.assertTrue(record["details"]["v23_data_restored"])
+        self.assertEqual([], record["details"]["released_models"])
+        self.assertIn("BTC v23 本小时信号已就绪", format_event(record))
 
     def test_deterministic_technical_failure_still_latches_immediately(self):
         strategy = self.strategy()

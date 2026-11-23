@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 from hummingbot.connector.exchange.binance_stocks.binance_stocks_position_provider import EquityPosition
+from stocks_runtime.executor_config import session_round_owner
 
 
 # POSITION_HOLD is an Executor terminal outcome. Its filled shares live in
@@ -103,6 +104,7 @@ class PostgresManagedLedger:
         self._quote_total = Decimal("0")
         self._quote_available = Decimal("0")
         self._quote_updated_at = 0.0
+        self.funding_snapshot = None
 
     async def initialize(self) -> None:
         import asyncpg
@@ -291,6 +293,9 @@ class PostgresManagedLedger:
                 f"CREATE INDEX IF NOT EXISTS scheduled_executors_due_idx "
                 f"ON {self.SCHEMA}.scheduled_executors(status,next_attempt_at)"
             )
+            if self.SCHEMA == "binance_stocks":
+                from stocks_runtime.adoption import initialize_adoptions
+                await initialize_adoptions(connection, self.SCHEMA)
 
     async def close(self) -> None:
         if self._leader_connection is not None:
@@ -540,6 +545,7 @@ class PostgresManagedLedger:
         positions_mtm: Decimal = Decimal("0"),
         symbol_position_mtm: Decimal = Decimal("0"),
         max_symbol_limit: Optional[Decimal] = None,
+        session_order: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         side = side.upper()
         estimated_notional = Decimal(estimated_notional)
@@ -610,6 +616,9 @@ class PostgresManagedLedger:
                         symbol, list(ACTIVE_INTENT_STATES),
                     ) or 0
                 )
+                if session_order is not None and side == "BUY":
+                    if pending_principal + pending_fees + estimated_notional + fee_reserve > self._quote_available:
+                        raise LedgerLimitExceeded("可用 USDC 不足以冻结本笔预算及费用")
                 if side == "BUY" and Decimal(positions_mtm) + pending_principal + estimated_notional > limits.max_managed_exposure:
                     raise LedgerLimitExceeded(
                         f"managed exposure would exceed {limits.max_managed_exposure} USDC"
@@ -629,6 +638,10 @@ class PostgresManagedLedger:
                     raise LedgerLimitExceeded("paper equity is insufficient for principal and fee reserves")
                 if side == "SELL":
                     owner = source_owner or "unassigned"
+                    if owner.startswith(":round:") and (
+                        not session_order or not config.get("round_id") or owner != session_round_owner(config["round_id"])
+                    ):
+                        raise LedgerConflict("策略专属库存只能由原轮退出")
                     available = await connection.fetchval(
                         f"SELECT available_base FROM {self.SCHEMA}.inventory_lots WHERE owner_id=$1 AND symbol=$2",
                         owner,
@@ -664,6 +677,14 @@ class PostgresManagedLedger:
                     source_owner,
                     canonical,
                 )
+                if session_order is not None:
+                    await connection.execute(
+                        f"""INSERT INTO {self.SCHEMA}.session_orders
+                        (id,request,client_order_id,target_date,confirmed_at_ms,day_close_ms)
+                        VALUES($1,$2::jsonb,$3,$4,$5,$6)""",
+                        executor_id, canonical, session_order["client_order_id"],
+                        session_order["target_date"], session_order["confirmed_at_ms"], session_order["day_close_ms"],
+                    )
                 if schedule is not None:
                     schedule_id = str(schedule["schedule_id"])
                     request_payload = json.dumps(
@@ -875,28 +896,106 @@ class PostgresManagedLedger:
                 )
                 if intent is None or intent["status"] not in ACTIVE_INTENT_STATES:
                     return
-                if intent["side"] == "SELL":
-                    filled = Decimal(
-                        await connection.fetchval(
-                            f"SELECT COALESCE(SUM(cumulative_base), 0) FROM {self.SCHEMA}.managed_orders "
-                            "WHERE executor_id=$1 AND side='SELL'",
-                            executor_id,
-                        ) or 0
-                    )
-                    unfilled = max(Decimal("0"), Decimal(intent["requested_base"]) - filled)
-                    if unfilled > 0:
-                        await connection.execute(
-                            f"UPDATE {self.SCHEMA}.inventory_lots SET available_base=available_base+$3, "
-                            "updated_at=now() WHERE owner_id=$1 AND symbol=$2",
-                            intent["source_owner"] or "unassigned",
-                            intent["symbol"],
-                            unfilled,
-                        )
+                if self.SCHEMA == "binance_stocks":
+                    pending = await connection.fetchval(f"""SELECT EXISTS(SELECT 1 FROM {self.SCHEMA}.managed_orders
+                      WHERE executor_id=$1 AND status<>ALL($2::text[]))""", executor_id, list(TERMINAL_ORDER_STATES))
+                    if pending:
+                        await connection.execute(f"""UPDATE {self.SCHEMA}.executor_intents
+                          SET release_requested=$2,status='CLOSING',updated_at=now() WHERE executor_id=$1""",
+                          executor_id, status)
+                        return
+                await self._finish_intent(connection, intent, status)
+
+    async def finish_session_order(self, key, status, reason=None):
+        """Release the remainder and publish the terminal DAY state in the same transaction."""
+        async with self._pool.acquire() as db, db.transaction():
+            await db.execute("SELECT pg_advisory_xact_lock($1)", self.TX_LOCK_ID)
+            row = await db.fetchrow(f"""SELECT s.client_order_id,s.state,o.status AS venue_status,
+                o.exchange_order_id FROM {self.SCHEMA}.session_orders s
+                LEFT JOIN {self.SCHEMA}.managed_orders o USING(client_order_id) WHERE s.id=$1 FOR UPDATE OF s""", key)
+            if row is None or row["state"] in TERMINAL_ORDER_STATES:
+                return
+            if row["venue_status"] is not None and (
+                row["venue_status"] != status or not row["exchange_order_id"]
+            ):
+                raise LedgerConflict("订单已登记，必须先核实交易所终态")
+            if status not in {"CANCELED", "REJECTED", "FILLED", "EXPIRED"}:
+                raise LedgerConflict("未知终态")
+            if row["venue_status"] is None and status == "FILLED":
+                raise LedgerConflict("没有可核对的成交")
+            intent = await db.fetchrow(f"SELECT * FROM {self.SCHEMA}.executor_intents WHERE executor_id=$1 FOR UPDATE", key)
+            if not intent or intent["executor_type"] != "session_limit":
+                raise LedgerConflict("缺少原订单预留")
+            if intent["status"] in ACTIVE_INTENT_STATES:
+                await self._finish_intent(db, intent, status)
+            await db.execute(f"UPDATE {self.SCHEMA}.session_orders SET state=$2,reason=$3,updated_at=now() WHERE id=$1",
+                             key, status, reason)
+
+    async def restore_unsent_session_order(self, key, cid, proof):
+        """Undo only the provisional registration of a managed DAY order proven never dispatched."""
+        from hummingbot.connector.exchange.binance_stocks.binance_stocks_order_context import SessionPreDispatchBlocked
+
+        if self.SCHEMA != "binance_stocks" or not isinstance(proof, SessionPreDispatchBlocked) or proof.client_order_id != cid:
+            return False
+        s = self.SCHEMA
+        async with self._pool.acquire() as db, db.transaction():
+            await db.execute("SELECT pg_advisory_xact_lock($1)", self.TX_LOCK_ID)
+            row = await db.fetchrow(f"""SELECT i.source_owner, s.request FROM {s}.session_orders s
+                JOIN {s}.executor_intents i ON i.executor_id=s.id
+                JOIN {s}.managed_orders o ON o.executor_id=i.executor_id AND o.client_order_id=s.client_order_id
+                WHERE s.id=$1 AND s.client_order_id=$2 AND s.state='SUBMITTING'
+                AND NOT s.cancel_requested AND NOT s.cancel_sent AND s.locked_price>0 AND s.quantity>0
+                AND i.executor_type='session_limit' AND i.status='RUNNING' AND i.release_requested IS NULL
+                AND i.config=s.request AND s.request->>'id'=s.id
+                AND i.symbol=s.request->>'symbol' AND i.side=s.request->>'side'
+                AND o.symbol=i.symbol AND o.side=i.side AND o.order_type='LIMIT'
+                AND o.requested_base=i.requested_base AND o.requested_base=s.quantity
+                AND o.status='PENDING' AND o.exchange_order_id IS NULL
+                AND o.cumulative_base=0 AND o.cumulative_quote=0 AND o.cumulative_fee=0
+                AND o.first_fill_at IS NULL AND o.position_role IS NULL AND NOT o.sell_lot_reserved
+                AND NOT EXISTS (SELECT 1 FROM {s}.managed_orders other WHERE other.executor_id=i.executor_id
+                                AND other.client_order_id<>o.client_order_id)
+                FOR UPDATE OF s,i,o""", key, cid)
+            if not row:
+                return False
+            req = _decode_jsonb_fields(row, "request")["request"]
+            expected_owner = None
+            if req["side"] == "SELL":
+                expected_owner = session_round_owner(req["round_id"]) if req.get("round_id") else req["source_owner"]
+            if row["source_owner"] != expected_owner:
+                return False
+            # A session SELL reserved its lot on confirmation. Registration only
+            # verified that allocation; the reservation remains held for this CID.
+            await db.execute(f"DELETE FROM {s}.managed_orders WHERE client_order_id=$1 AND executor_id=$2", cid, key)
+            await db.execute(f"UPDATE {s}.executor_intents SET status='RESERVED',updated_at=now() WHERE executor_id=$1", key)
+            await db.execute(f"UPDATE {s}.session_orders SET state='LOCKED',reason=$2,updated_at=now() WHERE id=$1",
+                             key, str(proof))
+            await db.execute(f"""INSERT INTO {s}.audit_events AS a(event_id,event_type,severity,payload)
+                VALUES($1,'SESSION_DISPATCH_BLOCKED','INFO',
+                    jsonb_build_object('executor_id',$2::text,'client_order_id',$3::text,'reason',$4::text,'count',1))
+                ON CONFLICT(event_id) DO UPDATE SET payload=EXCLUDED.payload ||
+                    jsonb_build_object('count',(a.payload->>'count')::bigint+1)""",
+                "session-dispatch-blocked:" + cid, key, cid, str(proof))
+            return True
+
+    async def _finish_intent(self, connection, intent, status):
+        executor_id = intent["executor_id"]
+        if intent["side"] == "SELL":
+            filled = await connection.fetchval(
+                f"SELECT COALESCE(SUM(cumulative_base), 0) FROM {self.SCHEMA}.managed_orders "
+                "WHERE executor_id=$1 AND side='SELL'", executor_id)
+            unfilled = max(Decimal("0"), intent["requested_base"] - (filled or 0))
+            if unfilled:
                 await connection.execute(
-                    f"UPDATE {self.SCHEMA}.executor_intents SET status=$2, updated_at=now() WHERE executor_id=$1",
-                    executor_id,
-                    status,
-                )
+                    f"UPDATE {self.SCHEMA}.inventory_lots SET available_base=available_base+$3, "
+                    "updated_at=now() WHERE owner_id=$1 AND symbol=$2",
+                    intent["source_owner"] or "unassigned", intent["symbol"], unfilled)
+        await connection.execute(
+            f"UPDATE {self.SCHEMA}.executor_intents SET status=$2, updated_at=now() WHERE executor_id=$1",
+            executor_id, status)
+        if self.SCHEMA == "binance_stocks" and intent["executor_type"] == "position_executor":
+            from stocks_runtime.adoption import mark_finished
+            await mark_finished(connection, self.SCHEMA, executor_id, status)
 
     async def scheduled_record(self, schedule_id: str) -> Optional[Dict[str, Any]]:
         async with self._pool.acquire() as connection:
@@ -1082,6 +1181,17 @@ class PostgresManagedLedger:
             )
         return [dict(row) for row in rows]
 
+    async def market_buy_principal_cap(self, executor_id: str) -> Optional[Decimal]:
+        intent = await self.executor_record(executor_id)
+        if not intent:
+            return None
+        config = intent["config"]
+        if isinstance(config, str):
+            config = json.loads(config)
+        if not config.get("market_total_budget"):
+            return None
+        return Decimal(intent["estimated_notional"])
+
     async def register_order(
         self,
         *,
@@ -1091,12 +1201,47 @@ class PostgresManagedLedger:
         side: str,
         requested_base: Decimal,
         order_type: str,
+        quote_notional: Optional[Decimal] = None,
     ) -> None:
         if not client_order_id.startswith(self.order_prefix):
             raise LedgerConflict("connector generated an order outside the dedicated Stocks namespace")
         if not executor_id:
             raise LedgerConflict("Stocks order has no ExecutorService ownership context")
-        async with self._pool.acquire() as connection:
+        side = side.upper()
+        async with self._pool.acquire() as connection, connection.transaction():
+            await connection.execute("SELECT pg_advisory_xact_lock($1)", self.TX_LOCK_ID)
+            existing = await connection.fetchrow(
+                f"SELECT * FROM {self.SCHEMA}.managed_orders WHERE client_order_id=$1", client_order_id)
+            if existing and self.SCHEMA == "binance_stocks":
+                # Never send an order a second time after local registration:
+                # ambiguous submissions are resolved by signed order detail.
+                raise LedgerConflict("Stock client order ID already registered; reconcile its exchange status")
+            if self.SCHEMA == "binance_stocks":
+                intent = await connection.fetchrow(
+                    f"SELECT * FROM {self.SCHEMA}.executor_intents WHERE executor_id=$1", executor_id)
+                if (not intent or intent["symbol"] != symbol or intent["status"] not in ACTIVE_INTENT_STATES
+                        or intent["release_requested"] is not None):
+                    raise LedgerConflict("Stock order has no active matching intent")
+                if intent["executor_type"] == "session_limit" and intent["status"] != "RESERVED":
+                    raise LedgerConflict("24H 订单的原始预留状态不符")
+                if side == "BUY" and intent["side"] != "BUY":
+                    raise LedgerConflict("This executor does not own a BUY intent")
+                if side == "BUY" and order_type == "MARKET":
+                    config = intent["config"]
+                    if isinstance(config, str):
+                        config = json.loads(config)
+                    if config.get("market_total_budget"):
+                        snapshot = self.funding_snapshot
+                        if (not snapshot or time.time() * 1000 - snapshot["observed_at_ms"] > self.freshness_seconds * 1000
+                                or snapshot["usdc_available"] is None
+                                or Decimal(snapshot["usdc_available"]) < Decimal(config["market_total_budget"])):
+                            raise LedgerLimitExceeded("最新资金钱包无法覆盖原市价预算")
+                        if quote_notional is None or not 0 < quote_notional <= intent["estimated_notional"]:
+                            raise LedgerLimitExceeded("市价买单超过已确认的本金预算")
+                if side == "SELL":
+                    if intent["side"] == "BUY" and intent["executor_type"] != "position_executor":
+                        raise LedgerConflict("A BUY-only order executor may not submit a SELL")
+                    await self._reserve_live_sell(connection, intent, symbol, Decimal(requested_base))
             await connection.execute(
                 f"""
                 INSERT INTO {self.SCHEMA}.managed_orders
@@ -1111,22 +1256,91 @@ class PostgresManagedLedger:
                 order_type,
                 Decimal(requested_base),
             )
+            if self.SCHEMA == "binance_stocks" and side == "SELL" and not intent["source_owner"]:
+                await connection.execute(
+                    f"UPDATE {self.SCHEMA}.managed_orders SET sell_lot_reserved=TRUE WHERE client_order_id=$1",
+                    client_order_id)
+            if self.SCHEMA == "binance_stocks" and intent["executor_type"] == "position_executor":
+                from hummingbot.connector.exchange.binance_stocks.binance_stocks_order_context import position_order_context
+                origin = position_order_context.get()
+                if not origin or origin[0] != executor_id:
+                    raise LedgerConflict("Position order has no matching recoverable executor context")
+                _, role, state = origin
+                await connection.execute(
+                    f"UPDATE {self.SCHEMA}.managed_orders SET position_role=$2 WHERE client_order_id=$1",
+                    client_order_id, role)
+                await connection.execute(f"""INSERT INTO {self.SCHEMA}.live_position_checkpoints(executor_id,state,phase)
+                  VALUES($1,$2::jsonb,'ACTIVE') ON CONFLICT(executor_id) DO UPDATE
+                  SET state=excluded.state,phase='ACTIVE',updated_at=now()""",
+                  executor_id, json.dumps({**state, role: client_order_id}, default=str))
             await connection.execute(
                 f"UPDATE {self.SCHEMA}.executor_intents SET status='RUNNING', updated_at=now() WHERE executor_id=$1",
                 executor_id,
             )
 
+    async def _reserve_live_sell(self, connection, intent, symbol, quantity):
+        from stocks_runtime.adoption import wallet_evidence
+
+        free, total, observed = wallet_evidence(self.funding_snapshot, symbol, self.freshness_seconds)
+        s = self.SCHEMA
+        if not quantity.is_finite() or quantity <= 0 or free < quantity:
+            raise LedgerLimitExceeded("Funding Wallet currently available shares are insufficient for SELL")
+        assigned = await connection.fetchval(
+            f"SELECT COALESCE(SUM(total_base),0) FROM {s}.inventory_lots WHERE symbol=$1", symbol)
+        if total < assigned:
+            raise LedgerConflict("Observed shares are below managed stock ownership; reconcile this symbol")
+        if await connection.fetchval(f"""SELECT EXISTS(SELECT 1 FROM {s}.managed_orders
+                WHERE symbol=$1 AND side='SELL' AND
+                  (status='PENDING' OR updated_at>=to_timestamp($2::double precision/1000)))""", symbol, observed):
+            raise LedgerConflict("Previous stock order has not been reconciled with a newer wallet balance")
+        owner = intent["source_owner"] or intent["executor_id"]
+        lot = await connection.fetchrow(
+            f"SELECT available_base,total_base FROM {s}.inventory_lots WHERE owner_id=$1 AND symbol=$2 FOR UPDATE",
+            owner, symbol)
+        if not lot or quantity > lot["total_base"]:
+            raise LedgerLimitExceeded("SELL exceeds the assigned stock lot")
+        if intent["source_owner"]:
+            used = await connection.fetchval(f"""SELECT COALESCE(SUM(CASE WHEN status=ANY($2::text[])
+              THEN cumulative_base ELSE requested_base END),0) FROM {s}.managed_orders
+              WHERE executor_id=$1 AND side='SELL'""", intent["executor_id"], list(TERMINAL_ORDER_STATES))
+            if used + quantity > intent["requested_base"]:
+                raise LedgerLimitExceeded("SELL exceeds this order's reserved stock allocation")
+        else:
+            if quantity > lot["available_base"]:
+                raise LedgerLimitExceeded("Stock lot is already reserved for another exit")
+            await connection.execute(f"""UPDATE {s}.inventory_lots SET available_base=available_base-$3,
+              updated_at=now() WHERE owner_id=$1 AND symbol=$2""", owner, symbol, quantity)
+
+    async def live_exit_capacity(self, owner, symbol):
+        """Prevent asynchronous protection from repeatedly submitting a known blocked exit."""
+        from stocks_runtime.adoption import wallet_evidence
+
+        try:
+            free, total, observed = wallet_evidence(self.funding_snapshot, symbol, self.freshness_seconds)
+        except ValueError:
+            return Decimal(0)
+        async with self._pool.acquire() as connection:
+            s = self.SCHEMA
+            row = await connection.fetchrow(f"""SELECT COALESCE(SUM(total_base),0) AS assigned,
+              COALESCE(SUM(available_base) FILTER(WHERE owner_id=$1),0) AS owned_available,
+              EXISTS(SELECT 1 FROM {s}.managed_orders WHERE symbol=$2 AND side='SELL' AND
+                (status='PENDING' OR updated_at>=to_timestamp($3::double precision/1000))) AS pending
+              FROM {s}.inventory_lots WHERE symbol=$2""", owner, symbol, observed)
+            return min(free, row["owned_available"]) if total >= row["assigned"] and not row["pending"] else Decimal(0)
+
     async def bind_exchange_order(self, client_order_id: str, exchange_order_id: str) -> None:
         async with self._pool.acquire() as connection:
-            await connection.execute(
+            updated = await connection.execute(
                 f"""
                 UPDATE {self.SCHEMA}.managed_orders
                 SET exchange_order_id=$2, updated_at=now()
-                WHERE client_order_id=$1
+                WHERE client_order_id=$1 AND (exchange_order_id IS NULL OR exchange_order_id=$2)
                 """,
                 client_order_id,
                 exchange_order_id,
             )
+            if updated != "UPDATE 1":
+                raise LedgerConflict("Exchange acknowledgement conflicts with the registered stock order")
 
     async def record_cumulative_fill(
         self,
@@ -1147,18 +1361,45 @@ class PostgresManagedLedger:
                 )
                 if order is None:
                     raise LedgerConflict(f"fill for unmanaged Stocks order {client_order_id}")
+                if order["exchange_order_id"] and str(order["exchange_order_id"]) != str(exchange_order_id):
+                    raise LedgerConflict("Exchange order ID does not match registered stock order")
+                status = str(status).upper()
+                if status == "CANCELLED":
+                    status = "CANCELED"
                 delta_base = Decimal(cumulative_base) - Decimal(order["cumulative_base"])
                 delta_quote = Decimal(cumulative_quote) - Decimal(order["cumulative_quote"])
                 delta_fee = Decimal(cumulative_fee) - Decimal(order["cumulative_fee"])
+                if (any(not value.is_finite() for value in (delta_base, delta_quote, delta_fee))
+                        or Decimal(cumulative_base) > order["requested_base"] and order["side"] == "SELL"):
+                    raise LedgerConflict("Invalid stock order cumulative quantities")
+                if order["status"] in TERMINAL_ORDER_STATES and status not in TERMINAL_ORDER_STATES:
+                    if delta_base <= 0 and delta_quote <= 0 and delta_fee <= 0:
+                        return
+                    raise LedgerConflict("A nonterminal stock update conflicts with a terminal fill")
                 if delta_base < 0 or delta_quote < 0 or delta_fee < 0:
+                    if delta_base <= 0 and delta_quote <= 0 and delta_fee <= 0:
+                        return
                     raise LedgerConflict(f"non-monotonic cumulative fill for {client_order_id}")
+                if order["status"] in TERMINAL_ORDER_STATES and (
+                        status != order["status"] or delta_base or delta_quote):
+                    raise LedgerConflict("Conflicting final stock order quantities or status")
+                if status == order["status"] and not (delta_base or delta_quote or delta_fee) and order["exchange_order_id"]:
+                    return
+                if not delta_base and delta_quote:
+                    raise LedgerConflict("Cumulative quote changed without a change in filled shares")
                 intent = await connection.fetchrow(
                     f"SELECT * FROM {self.SCHEMA}.executor_intents WHERE executor_id=$1",
                     order["executor_id"],
                 )
+                if intent["executor_type"] == "session_limit" and (
+                    Decimal(cumulative_base) > order["requested_base"]
+                    or (status == "FILLED" and Decimal(cumulative_base) != order["requested_base"])
+                    or (Decimal(cumulative_base) > 0 and Decimal(cumulative_quote) <= 0)
+                ):
+                    raise LedgerConflict("24H 固定股数委托的成交金额或终态数量无法核对")
                 if delta_base > 0:
                     if order["side"] == "BUY":
-                        owner = "unassigned" if intent["executor_type"] == "order_executor" else intent["executor_id"]
+                        owner = self._buy_lot_owner(intent)
                         await connection.execute(
                             f"""
                             INSERT INTO {self.SCHEMA}.inventory_lots
@@ -1211,7 +1452,7 @@ class PostgresManagedLedger:
                         # Direct SELL intents reserve available_base before the order
                         # is submitted. PositionExecutor exits are internal orders and
                         # therefore consume availability only when their fill confirms.
-                        if intent["source_owner"] is None:
+                        if intent["source_owner"] is None and not order.get("sell_lot_reserved", False):
                             await connection.execute(
                                 f"UPDATE {self.SCHEMA}.inventory_lots SET "
                                 "available_base=GREATEST(0, available_base-$3), updated_at=now() "
@@ -1220,6 +1461,19 @@ class PostgresManagedLedger:
                                 order["symbol"],
                                 delta_base,
                             )
+                elif delta_fee:
+                    owner = (self._buy_lot_owner(intent)
+                             if order["side"] == "BUY" else intent["source_owner"] or intent["executor_id"])
+                    updated = await connection.execute(f"""UPDATE {self.SCHEMA}.inventory_lots
+                      SET fees_quote=fees_quote+$3,updated_at=now() WHERE owner_id=$1 AND symbol=$2""",
+                      owner, order["symbol"], delta_fee)
+                    if updated != "UPDATE 1":
+                        raise LedgerConflict("Fee adjustment has no attributable stock lot")
+                if (order.get("sell_lot_reserved", False) and order["status"] not in TERMINAL_ORDER_STATES
+                        and status in TERMINAL_ORDER_STATES):
+                    await connection.execute(f"""UPDATE {self.SCHEMA}.inventory_lots
+                      SET available_base=available_base+$3,updated_at=now() WHERE owner_id=$1 AND symbol=$2""",
+                      intent["executor_id"], order["symbol"], order["requested_base"] - Decimal(cumulative_base))
                 await connection.execute(
                     f"""
                     UPDATE {self.SCHEMA}.managed_orders SET
@@ -1234,6 +1488,22 @@ class PostgresManagedLedger:
                     Decimal(cumulative_fee),
                     status,
                 )
+                if (intent.get("release_requested") and intent["status"] in ACTIVE_INTENT_STATES
+                        and status in TERMINAL_ORDER_STATES):
+                    pending = await connection.fetchval(f"""SELECT EXISTS(SELECT 1 FROM {self.SCHEMA}.managed_orders
+                      WHERE executor_id=$1 AND status<>ALL($2::text[]))""", intent["executor_id"], list(TERMINAL_ORDER_STATES))
+                    if not pending:
+                        await self._finish_intent(connection, intent, intent["release_requested"])
+                if self.SCHEMA == "binance_stocks" and delta_base > 0:
+                    await connection.execute(f"""UPDATE {self.SCHEMA}.managed_orders SET first_fill_at=now()
+                      WHERE client_order_id=$1 AND first_fill_at IS NULL""", client_order_id)
+
+    @staticmethod
+    def _buy_lot_owner(intent):
+        if intent["executor_type"] == "session_limit":
+            config = _decode_jsonb_fields(intent, "config")["config"]
+            return session_round_owner(config["round_id"]) if config.get("round_id") else "unassigned"
+        return "unassigned" if intent["executor_type"] == "order_executor" else intent["executor_id"]
 
     async def mark_external_activity(self, payload: Dict[str, Any]) -> None:
         event_id = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()

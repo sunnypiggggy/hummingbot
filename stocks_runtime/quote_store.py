@@ -1,8 +1,10 @@
-"""Bounded PAPER quote storage; summaries are never execution inputs."""
+"""PAPER matching watermarks and quote evidence referenced by fills."""
 from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+
+from stocks_runtime.database_capacity import capacity
 
 
 class CompactQuoteStore:
@@ -18,11 +20,6 @@ class CompactQuoteStore:
             run_id TEXT,symbol TEXT,event_time TIMESTAMPTZ,event_ids JSONB NOT NULL,
             event_id TEXT,bid NUMERIC,ask NUMERIC,bid_size NUMERIC,ask_size NUMERIC,
             PRIMARY KEY(run_id,symbol));
-          CREATE TABLE IF NOT EXISTS {s}.paper_quote_summaries (
-            run_id TEXT,symbol TEXT,bucket TIMESTAMPTZ,seconds INTEGER,
-            first_time TIMESTAMPTZ,last_time TIMESTAMPTZ,first_bid NUMERIC,first_ask NUMERIC,
-            last_bid NUMERIC,last_ask NUMERIC,min_bid NUMERIC,max_ask NUMERIC,samples BIGINT,
-            PRIMARY KEY(run_id,symbol,bucket,seconds));
           CREATE TABLE IF NOT EXISTS {s}.paper_fill_quote_evidence (
             run_id TEXT,event_id TEXT,symbol TEXT,event_time TIMESTAMPTZ,
             bid NUMERIC,ask NUMERIC,bid_size NUMERIC,ask_size NUMERIC,
@@ -83,24 +80,7 @@ class CompactQuoteStore:
                                  "WHERE run_id=$1 AND symbol=$2", run_id, quote.symbol, stamp,
                                  json.dumps(ids), quote.event_id, quote.bid, quote.ask,
                                  quote.bid_size, quote.ask_size)
-        await self.record_summary(connection, run_id, quote, seconds=60)
         return True
-
-    async def record_summary(self, connection, run_id, quote, *, seconds):
-        stamp = datetime.fromtimestamp(quote.event_time, tz=timezone.utc)
-        bucket = datetime.fromtimestamp(int(quote.event_time)//seconds*seconds, tz=timezone.utc)
-        await connection.execute(f"""
-          INSERT INTO {self.schema}.paper_quote_summaries AS old
-            VALUES($1,$2,$3,$4,$5,$5,$6,$7,$6,$7,$6,$7,1)
-          ON CONFLICT(run_id,symbol,bucket,seconds) DO UPDATE SET
-            first_bid=CASE WHEN excluded.first_time<old.first_time THEN excluded.first_bid ELSE old.first_bid END,
-            first_ask=CASE WHEN excluded.first_time<old.first_time THEN excluded.first_ask ELSE old.first_ask END,
-            last_bid=CASE WHEN excluded.last_time>=old.last_time THEN excluded.last_bid ELSE old.last_bid END,
-            last_ask=CASE WHEN excluded.last_time>=old.last_time THEN excluded.last_ask ELSE old.last_ask END,
-            first_time=least(old.first_time,excluded.first_time),last_time=greatest(old.last_time,excluded.last_time),
-            min_bid=least(old.min_bid,excluded.min_bid),max_ask=greatest(old.max_ask,excluded.max_ask),
-            samples=old.samples+excluded.samples
-        """, run_id, quote.symbol, bucket, seconds, stamp, quote.bid, quote.ask)
 
     async def protect_fill(self, connection, run_id, quote):
         await connection.execute(f"INSERT INTO {self.schema}.paper_fill_quote_evidence VALUES($1,$2,$3,$4,$5,$6,$7,$8) "
@@ -111,34 +91,6 @@ class CompactQuoteStore:
     async def maintenance(self, connection):
         s = self.schema
         # Fold old minute summaries transactionally; do not lose sample counts.
-        await connection.execute(f"""
-          WITH removed AS (DELETE FROM {s}.paper_quote_summaries
-            WHERE (run_id,symbol,bucket,seconds) IN
-              (SELECT run_id,symbol,bucket,seconds FROM {s}.paper_quote_summaries
-               WHERE seconds=60 AND bucket<now()-interval '30 days' LIMIT 10000)
-            RETURNING *), folded AS (
-            SELECT run_id,symbol,date_trunc('hour',bucket) AS bucket,3600 AS seconds,
-              min(first_time) AS first_time,max(last_time) AS last_time,
-              (array_agg(first_bid ORDER BY first_time))[1] AS first_bid,
-              (array_agg(first_ask ORDER BY first_time))[1] AS first_ask,
-              (array_agg(last_bid ORDER BY last_time DESC))[1] AS last_bid,
-              (array_agg(last_ask ORDER BY last_time DESC))[1] AS last_ask,
-              min(min_bid) AS min_bid,max(max_ask) AS max_ask,sum(samples)::bigint AS samples
-            FROM removed GROUP BY run_id,symbol,date_trunc('hour',bucket))
-          INSERT INTO {s}.paper_quote_summaries AS old SELECT * FROM folded
-          ON CONFLICT(run_id,symbol,bucket,seconds) DO UPDATE SET
-            first_bid=CASE WHEN excluded.first_time<old.first_time THEN excluded.first_bid ELSE old.first_bid END,
-            first_ask=CASE WHEN excluded.first_time<old.first_time THEN excluded.first_ask ELSE old.first_ask END,
-            last_bid=CASE WHEN excluded.last_time>=old.last_time THEN excluded.last_bid ELSE old.last_bid END,
-            last_ask=CASE WHEN excluded.last_time>=old.last_time THEN excluded.last_ask ELSE old.last_ask END,
-            first_time=least(old.first_time,excluded.first_time),last_time=greatest(old.last_time,excluded.last_time),
-            min_bid=least(old.min_bid,excluded.min_bid),max_ask=greatest(old.max_ask,excluded.max_ask),
-            samples=old.samples+excluded.samples
-        """)
-        await connection.execute(f"DELETE FROM {s}.paper_quote_summaries WHERE bucket<now()-interval '370 days'")
         await connection.execute(f"DELETE FROM {s}.paper_equity_snapshots WHERE snapshot_at<now()-interval '370 days'")
         size = await connection.fetchval("SELECT pg_database_size(current_database())")
-        mib = size / (1024*1024)
-        return {"database_bytes": size, "target_mib": 500,
-                "level": "critical" if mib >= 500 else "warning" if mib >= 450 else "maintenance" if mib >= 400 else "healthy",
-                "writes_blocked": False}
+        return capacity(size)
