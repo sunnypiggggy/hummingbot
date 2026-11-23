@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 from decimal import Decimal
 
-from stocks_runtime.position_cost import verify_position_cost
+from stocks_runtime.position_cost import ConfirmedBuy, verify_position_cost
 
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,9 @@ class WalletPositionCosts:
     refresh_ms = 300_000
     max_age_ms = 600_000
     retry_ms = 30_000
+    tail_poll_ms = 10_000
+    tail_max_age_ms = 30_000
+    tail_overlap_ms = 60_000
 
     def __init__(self, account, history, listings):
         self.account = account
@@ -38,6 +41,7 @@ class WalletPositionCosts:
         }
         self.verified = {}
         self.last_attempt = {}
+        self.signed_through = {}
 
     async def _latest_trades(self, symbols):
         if not symbols or not self.verified:
@@ -51,6 +55,24 @@ class WalletPositionCosts:
                 floor, sorted(set(symbols) | {account_quote_symbol(s) for s in symbols}))
         return {row["symbol"]: row["observed_at"] for row in rows}
 
+    async def _confirmed_buys(self, symbol):
+        ledger = self.account.ledger
+        schema = ledger.SCHEMA
+        async with ledger._pool.acquire() as db:
+            rows = await db.fetch(f"""SELECT o.exchange_order_id, min(o.client_order_id) AS client_order_id,
+                    min(o.requested_base) AS quantity
+                FROM {schema}.managed_orders o
+                JOIN {schema}.session_orders s
+                  ON s.client_order_id=o.client_order_id AND s.id=o.executor_id
+                WHERE o.symbol=$1 AND o.side='BUY' AND o.order_type='LIMIT'
+                  AND s.request->>'symbol'=$1 AND s.request->>'side'='BUY'
+                  AND s.quantity=o.requested_base AND s.quantity>0
+                  AND o.exchange_order_id IS NOT NULL AND o.exchange_order_id<>''
+                  AND o.client_order_id<>''
+                GROUP BY o.exchange_order_id HAVING count(*)=1""", symbol)
+        return {row["exchange_order_id"]: ConfirmedBuy(row["client_order_id"], row["quantity"])
+                for row in rows}
+
     @staticmethod
     def _matches(wallet, basis, trades, age, now):
         symbol = wallet["symbol"]
@@ -61,7 +83,7 @@ class WalletPositionCosts:
         )
 
     async def current(self, snapshot):
-        if not snapshot or not self.history.ready:
+        if not snapshot:
             return {}
         wallets = [wallet for wallet in snapshot["items"] if wallet["symbol"] in self.verified]
         trades = await self._latest_trades([wallet["symbol"] for wallet in wallets])
@@ -71,6 +93,8 @@ class WalletPositionCosts:
             for wallet in wallets
             if self._matches(wallet, self.verified.get(wallet["symbol"]), trades, self.max_age_ms, now)
             and self.verified[wallet["symbol"]].observed_through_ms <= snapshot["observed_at_ms"]
+            and (self.history.ready or
+                 0 <= now - self.signed_through.get(wallet["symbol"], 0) <= self.tail_max_age_ms)
         }
 
     async def refresh(self, snapshot):
@@ -78,37 +102,68 @@ class WalletPositionCosts:
         symbols = {wallet["symbol"] for wallet in wallets}
         self.verified = {symbol: cost for symbol, cost in self.verified.items() if symbol in symbols}
         self.last_attempt = {symbol: stamp for symbol, stamp in self.last_attempt.items() if symbol in symbols}
+        self.signed_through = {symbol: ms for symbol, ms in self.signed_through.items() if symbol in symbols}
         trades = await self._latest_trades(symbols)
         now = time.time_ns() // 1_000_000
         end_ms = snapshot["observed_at_ms"]
         for wallet in wallets:
             symbol, shares = wallet["symbol"], wallet["total"]
-            if self._matches(wallet, self.verified.get(symbol), trades, self.refresh_ms, now):
-                continue
+            query_symbol = account_quote_symbol(symbol)
+            previous = self.verified.get(symbol)
+            if self._matches(wallet, previous, trades, self.refresh_ms, now):
+                if self.history.ready or end_ms - self.signed_through.get(symbol, 0) < self.tail_poll_ms:
+                    continue
+                try:
+                    # With a stale trading cursor, negative signed evidence keeps the
+                    # display basis current. Rebuild on any new or late-reported fill.
+                    changed = await self.account.client.history_window(
+                        "trade", max(0, previous.observed_through_ms - self.tail_overlap_ms), end_ms,
+                        query_symbol, limit=1,
+                    )
+                except (ValueError, OSError, TimeoutError, ArithmeticError) as exc:
+                    self.signed_through.pop(symbol, None)
+                    logger.warning("Wallet stock cost check unavailable for %s (%s)", symbol, type(exc).__name__)
+                    continue
+                if not changed:
+                    self.signed_through[symbol] = end_ms
+                    continue
+                self.verified.pop(symbol, None)
+                self.signed_through.pop(symbol, None)
+                self.last_attempt.pop(symbol, None)
             completed_ms, attempted_shares = self.last_attempt.get(symbol, (0, None))
             if shares == attempted_shares and now - completed_ms < self.retry_ms:
                 continue
             self.last_attempt[symbol] = (now, shares)
-            query_symbol = account_quote_symbol(symbol)
             listing = self.listed_at.get(query_symbol)
             start_ms = listing if listing and 0 < listing < end_ms else max(0, end_ms - 365 * DAY_MS)
+            splits = SPLITS.get(query_symbol, ())
             try:
                 result = await verify_position_cost(
                     self.account.client, query_symbol, shares, start_ms, end_ms,
-                    splits=SPLITS.get(query_symbol, ()))
+                    splits=splits,
+                )
+                if result is None:
+                    submitted = await self._confirmed_buys(query_symbol)
+                    if submitted:
+                        result = await verify_position_cost(
+                            self.account.client, query_symbol, shares, start_ms, end_ms,
+                            splits=splits, confirmed_buys=submitted,
+                        )
             except (ValueError, OSError, TimeoutError, ArithmeticError) as exc:
                 logger.warning("Wallet stock cost unavailable for %s (%s)", symbol, type(exc).__name__)
                 continue
             if result is None:
                 self.verified.pop(symbol, None)
+                self.signed_through.pop(symbol, None)
             else:
                 self.verified[symbol] = result
+                self.signed_through[symbol] = result.observed_through_ms
 
     async def run(self, stop):
         while not stop.is_set():
             try:
                 snapshot = self.account.current
-                if snapshot and self.history.ready:
+                if snapshot:
                     await self.refresh(snapshot)
             except Exception as exc:
                 logger.warning("Wallet stock cost refresh failed (%s)", type(exc).__name__)

@@ -189,7 +189,8 @@ class MiniApp:
             (
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self' https://telegram.org; "
-                "connect-src 'self'; style-src 'self'; img-src 'self' data:; frame-src 'self'; "
+                "connect-src 'self'; style-src 'self'; img-src 'self' data:; "
+                "frame-src https://www.tradingview-widget.com/embed-widget/technical-analysis/; "
                 "object-src 'none'; base-uri 'none'; form-action 'none'",
             ),
         ]
@@ -202,21 +203,17 @@ class MiniApp:
             if self.prefix and path != self.prefix and not path.startswith(self.prefix + "/"):
                 raise LookupError()
             path = path[len(self.prefix) :].lstrip("/")
-            if method == "GET" and path in {"", "index.html", "desk.js", "desk.css", "technical.html", "technical.js"}:
+            if method == "GET" and path in {
+                "", "index.html", "desk.js", "desk.css", "stock-desk-icon.png",
+            }:
                 name = path or "index.html"
-                if name == "technical.html":
-                    headers = [(key, value) for key, value in headers if key != "Content-Security-Policy"]
-                    headers.append((
-                        "Content-Security-Policy", "default-src 'none'; script-src 'self' https://s3.tradingview.com; "
-                        "frame-src https://www.tradingview-widget.com https://s.tradingview.com; "
-                        "style-src 'self' 'sha256-JyHF32z4Ou/Ujas95CX3WgBqlTt7Dxzo/fQG5/5oBo8='; "
-                        "base-uri 'none'; form-action 'none'; sandbox allow-scripts",
-                    ))
                 body = (Path(__file__).with_name("stock_web") / name).read_bytes()
-                content_type = {"html": "text/html", "js": "application/javascript", "css": "text/css"}[
+                content_type = {"html": "text/html", "js": "application/javascript", "css": "text/css", "png": "image/png"}[
                     name.rsplit(".", 1)[1]
                 ]
-                respond(status, headers + [("Content-Type", content_type + "; charset=utf-8")])
+                if name != "stock-desk-icon.png":
+                    content_type += "; charset=utf-8"
+                respond(status, headers + [("Content-Type", content_type)])
                 return [body]
             if not path.startswith("api/"):
                 raise LookupError()

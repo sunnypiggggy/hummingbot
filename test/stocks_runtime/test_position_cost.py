@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from stocks_runtime.position_cost import PositionCost, verify_position_cost
+from stocks_runtime.position_cost import ConfirmedBuy, PositionCost, verify_position_cost
 
 
 def fill(order_id, execution_id, at, quantity, price, side="BUY"):
@@ -80,3 +80,32 @@ async def test_tied_opposing_executions_cannot_bootstrap_a_moving_average():
     rows = [fill("b1", "e1", 100, "4", "5"), fill("s1", "e2", 100, "2", "8", "SELL")]
     client, _, _ = venue(rows, [("b1", "4", "20", ".35", "BUY"), ("s1", "2", "16", ".35", "SELL")])
     assert await verify_position_cost(client, "SNDK", 2, 0, 900) is None
+
+
+@pytest.mark.asyncio
+async def test_single_filled_buy_accepts_wallet_extra_digit_only_with_matching_registered_order():
+    rows = [fill("b1", "e1", 100, "0.55580432", "89.1785")]
+    client, details, orders = venue(rows, [("b1", "0.55580432", "49.57", ".17", "BUY")])
+    details["b1"]["qty"] = orders[0]["qty"] = "0.55580432"
+    details["b1"]["clientOrderId"] = orders[0]["clientOrderId"] = "confirmed-limit-buy"
+    shares = Decimal("0.555804321")
+    confirmed = ConfirmedBuy("confirmed-limit-buy", shares)
+
+    assert await verify_position_cost(client, "SNDK", shares, 0, 900) is None
+    assert await verify_position_cost(
+        client, "SNDK", shares, 0, 900, confirmed_buys={"different-order": confirmed},
+    ) is None
+    assert await verify_position_cost(
+        client, "SNDK", shares, 0, 900, confirmed_buys={"b1": ConfirmedBuy("different-client-id", shares)},
+    ) is None
+    result = await verify_position_cost(client, "SNDK", shares, 0, 900, confirmed_buys={"b1": confirmed})
+    assert result == PositionCost("SNDK", shares, Decimal("49.74"), Decimal(".17"), 900, 1, 1)
+
+    outside = Decimal("0.555804331")
+    assert await verify_position_cost(
+        client, "SNDK", outside, 0, 900, confirmed_buys={"b1": ConfirmedBuy(confirmed.client_order_id, outside)},
+    ) is None
+    details["b1"]["status"] = "CANCELED"
+    assert await verify_position_cost(
+        client, "SNDK", shares, 0, 900, confirmed_buys={"b1": confirmed},
+    ) is None

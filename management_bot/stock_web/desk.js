@@ -130,6 +130,67 @@ function gauge(rating){
   const at=stages.indexOf(rating);if(at!==-1){const [x,y]=pt(Math.PI-(at+.5)*Math.PI/5,29);g.append(svg("line",{x1:44,y1:43,x2:x,y2:y}));}
   return g;
 }
+const tradingViewOrigin="https://www.tradingview-widget.com";
+const tradingViewFrames=new WeakMap();
+window.addEventListener("message",event=>{
+  if(event.origin===tradingViewOrigin&&event.source){
+    tradingViewFrames.get(event.source)?.(event.data?.name);
+  }
+});
+function technicalAnalysis(symbol){
+  const stage=el("div","technical-stage loading");
+  const status=el("p","hint");status.setAttribute("role","status");
+  const retry=btn("重试",()=>load());
+  const link=safeLink("https://www.tradingview.com/symbols/"+symbol.replace(":","-")+"/technicals/","打开 TradingView 原页 ↗");
+  const panel=el("details","technical",el("summary","","TradingView 技术分析"),
+    stage,status,el("div","technical-links",link,retry));
+  let frame,timer;
+  function clear(){
+    window.clearTimeout(timer);
+    if(frame?.contentWindow)tradingViewFrames.delete(frame.contentWindow);
+    frame?.remove();
+    frame=null;
+  }
+  function load(){
+    clear();
+    stage.classList.add("loading");
+    status.hidden=false;
+    status.textContent="正在加载技术指标…";
+    retry.hidden=true;
+    // The remote document keeps its own origin for the vendor WebSocket.
+    // No TradingView script runs inside the authenticated Stock Desk document.
+    const next=el("iframe","tv");
+    next.title=symbol+" TradingView 技术分析";
+    next.setAttribute("sandbox","allow-scripts allow-same-origin");
+    next.referrerPolicy="no-referrer";
+    const url=new URL("/embed-widget/technical-analysis/?locale=zh_CN",tradingViewOrigin);
+    url.hash=encodeURIComponent(JSON.stringify({
+      symbol,interval:"1D",showIntervalTabs:true,width:"100%",height:400,
+      displayMode:"single",colorTheme:"light",isTransparent:true
+    }));
+    next.src=url.href;
+    function unavailable(){
+      if(frame!==next)return;
+      clear();
+      status.hidden=false;
+      status.textContent="技术指标暂未载入，可打开原页查看。";
+      retry.hidden=false;
+    }
+    frame=next;
+    stage.append(frame);
+    tradingViewFrames.set(frame.contentWindow,name=>{
+      if(name==="tv-widget-no-data"){unavailable();return;}
+      if(name!=="tv-widget-ready")return;
+      window.clearTimeout(timer);
+      stage.classList.remove("loading");
+      status.hidden=true;
+    });
+    frame.addEventListener("error",unavailable,{once:true});
+    timer=window.setTimeout(unavailable,25000);
+  }
+  panel.addEventListener("toggle",()=>{if(panel.open)load();else clear();});
+  return panel;
+}
 function research(a){
   const info=a.analyst, root=el("div","stack");
   if(info?.rating && info.source && info.as_of){
@@ -147,10 +208,7 @@ function research(a){
   }else root.append(hint("分析师评级 · 暂无已核实数据"));
   const symbol=a.tradingview_symbol;
   if(/^(NASDAQ|NYSE|AMEX):[A-Z0-9][A-Z0-9.-]{0,14}$/.test(symbol||"")){
-    const d=el("details","technical",el("summary","","TradingView 技术分析"),safeLink("https://www.tradingview.com/symbols/"+symbol.replace(":","-")+"/technicals/","打开 TradingView 原页 ↗"));
-    d.ontoggle=()=>{if(!d.open||d.querySelector("iframe"))return;
-      const frame=el("iframe","tv");frame.title=symbol+" TradingView 技术分析";frame.setAttribute("sandbox","allow-scripts");frame.referrerPolicy="no-referrer";
-      frame.src="./technical.html?"+new URLSearchParams({symbol});d.insertBefore(frame,d.querySelector("a"));};root.append(d);
+    root.append(technicalAnalysis(symbol));
   }else root.append(hint("TradingView · 暂无已核实的证券代码"));
   return root;
 }
@@ -565,7 +623,123 @@ function renderStrategy(){
 }
 
 const orderKinds={intents:"意向与回执","session-orders":"限价委托",open:"未结委托",scheduled:"排队",orders:"历史委托",trades:"成交",executors:"执行中"};
-let orderRows=[],orderError="",roundError="";
+const orderStates={
+  WAITING_QUOTE:"等待可交易盘口", LOCKED:"已锁价 · 待提交", WAITING_BAND:"等待价带",
+  WAITING_SESSION:"等待交易时段", WAITING_PREFLIGHT:"等待执行条件", ACTIVATING:"激活中",
+  CANCEL_PENDING:"撤单核对中", NEW:"已挂单"
+};
+const orderReasons={
+  "Waiting for the confirmed trading session":"等待已确认的交易时段",
+  "Waiting for a verified Binance overnight transition":"等待币安确认夜盘已开启",
+  waiting_for_market_open:"等待盘中开市", waiting_for_extended:"等待可交易时段",
+  quote_stale:"当前盘口已过期"
+};
+const orderMetric=(title,value)=>el("div","",el("dt","",title),el("dd","",value));
+const moneyUSDC=(amount)=>decimal(amount)+" USDC";
+const orderPrice=(amount)=>moneyUSDC(amount)+" / 股";
+const stockShares=(amount)=>shares(amount)+" 股";
+const receiptKey=(action,id)=>action+":"+id;
+const hasRuntimeReceipt=r=>["session_order","session_round"].includes(r.action)
+  && !["READY","PREVIEW_ONLY"].includes(r.state);
+let orderRows=[],orderSnapshots=new Map(),orderError="",roundError="";
+
+function intentRecord(v){
+  const latest=orderSnapshots.get(receiptKey(v.action,v.payload?.id??v.id));
+  const pre=v.preview||{},saved=v.result||{}, result=latest??saved;
+  const operation=Boolean(v.payload?.target);
+  const context=result.schedule||result.ledger||result.executor||result;
+  const terms={...pre.target_terms,...pre.request,...result.request,...v.payload};
+  const stage=!operation&&hasRuntimeReceipt(v)?(result.state||v.state):v.state;
+  const kind=terms.order_type??terms.kind??(v.action==="session_order"?"LIMIT":null);
+  const session=terms.session??pre.desk?.ticket?.session??result.target_session??context.target_session??pre.target_session;
+  const symbol=terms.symbol??result.symbol??context.symbol??pre.symbol;
+  const round=v.action==="session_round";
+  const intentAction=round||operation||!terms.side?label(v.action):label(terms.side);
+  const header=el("div","intent-title",el("strong","",symbol?symbol+" · "+intentAction:intentAction),
+    el("span","badge intent-state",orderStates[stage]??label(stage)));
+  const metrics=el("dl","intent-metrics");
+  const add=(title,value)=>{if(value!=null&&value!=="")metrics.append(orderMetric(title,value));};
+  if(session||kind)add(round?"交易时段":"委托方式",[session==="MARKET_OPEN"?"盘中":session&&label(session),kind&&label(kind)].filter(Boolean).join(" · "));
+  if(round&&finite(terms.first_amount)){
+    const addCount=Number(terms.adds);
+    if(finite(terms.adds)&&(addCount===0||finite(terms.add_amount))){
+      add("策略预算上限",moneyUSDC(Number(terms.first_amount)+(addCount===0?0:addCount*Number(terms.add_amount))));
+    }
+    add("首买规则",finite(terms.first_drop)?"跌 "+terms.first_drop+"% · "+moneyUSDC(terms.first_amount):null);
+    if(addCount>0&&finite(terms.spacing)&&finite(terms.add_amount)){
+      add("后续补仓","每再跌 "+terms.spacing+" 个百分点 · "+moneyUSDC(terms.add_amount)+" · 最多 "+addCount+" 次");
+    }
+    if(finite(terms.take_value)){
+      add("止盈规则",terms.take_mode==="NET"?"净赚 "+moneyUSDC(terms.take_value):
+        terms.take_mode==="PERCENT"?"较含费均价上涨 "+terms.take_value+"%":null);
+    }
+    const progress=result.projection;
+    if(progress?.accounting_verified===true&&finite(progress.qty))add("本轮剩余持股",stockShares(progress.qty));
+    if(progress?.next&&finite(progress.next.price))add("下一档买价",orderPrice(progress.next.price)+
+      (finite(progress.next.budget)?" · "+moneyUSDC(progress.next.budget):""));
+    if(finite(progress?.target))add("当前目标卖价",orderPrice(progress.target));
+  }else{
+    const inclusive=terms.market_total_budget??(v.action==="session_order"?terms.quote_budget:null);
+    if(terms.side==="BUY"&&finite(inclusive))add("含费预算",moneyUSDC(inclusive));
+    else if(terms.side==="BUY"&&finite(terms.quote_budget))add("买入预算",moneyUSDC(terms.quote_budget));
+    const marketBudget=terms.side==="BUY"&&kind==="MARKET"&&finite(terms.quote_budget);
+    const ledgerOrder=context.orders?.length===1?context.orders[0]:null;
+    const ordered=marketBudget?context.quantity??ledgerOrder?.requested_base:
+      context.quantity??context.requested_shares??terms.shares??terms.amount;
+    if(!operation&&finite(ordered)){
+      add(terms.side==="SELL"?"卖出股数":"委托股数",stockShares(ordered));
+    }
+    if(finite(context.locked_price))add("已锁定限价",orderPrice(context.locked_price));
+    else if(finite(terms.price))add("每股限价",orderPrice(terms.price));
+    else if(finite(terms.offset_pct))add("首盘口定价",Number(terms.offset_pct)===0?"按首个合资格对手价":
+      "首个合资格对手价 "+(Number(terms.offset_pct)>0?"+":"")+terms.offset_pct+"%");
+    const target=context.target_trading_date??context.target_date??pre.target_trading_date;
+    if(target)add("目标交易日",target+"（美东）");
+    const fills=v.fills?.filter(fill=>!terms.side||fill.side===terms.side);
+    const filled=context.cumulative_base??(fills?.length&&fills.every(f=>finite(f.quantity))?
+      fills.reduce((total,f)=>total+Number(f.quantity),0):null);
+    if(!operation&&context.accounting_verified!==false&&finite(filled)){
+      add("累计已成",stockShares(filled));
+      if(finite(ordered))add(["CANCELED","CANCELLED","EXPIRED","REJECTED"].includes(stage)?"未成交股数":"剩余股数",
+        stockShares(Math.max(0,Number(ordered)-Number(filled))));
+    }
+  }
+  const card=el("article","receipt intent-card",header);
+  if(metrics.childElementCount)card.append(metrics);
+  const reason=context.reason??context.last_block_reason??result.reason??(
+    ["READY","PREVIEW_ONLY"].includes(stage)?pre.reason:null);
+  if(reason)card.append(el("p","intent-note",orderReasons[reason]??reason));
+  const timestamp=when(context.confirmed_at_ms??result.confirmed_at_ms??v.created);
+  const identification=el("details","intent-ids",el("summary","","回执详情"),
+    detail([["意向编号",v.id],["交易模式",label(v.mode)],
+      ...(timestamp!=="—"?[[context.confirmed_at_ms||result.confirmed_at_ms?"确认时间":"创建时间",timestamp]]:[]),
+      ...(context.day_close_ms?[["交易日截止",when(context.day_close_ms)]]:[]),
+      ...(hasRuntimeReceipt(v)?[["状态来源",latest?"Runtime 当前状态":"上次保存的回执"]]:[]),
+      ...(context.exchange_order_id?[["币安委托号",context.exchange_order_id]]:[]),
+      ...(operation?[["原编号",terms.target]]:[])]));
+  const footer=el("footer","intent-controls",identification,
+    btn(["READY","PREVIEW_ONLY"].includes(v.state)?"查看预检":round?"查看策略回执":"查询订单状态",
+      ()=>{returnDraft=null;return queryIntent(v.id);}));
+  card.append(footer);
+  return card;
+}
+
+async function readIntentSnapshots(intents){
+  const routes=[["session_order","session-orders"],["session_round","rounds?state=all"]].filter(([action])=>
+    intents.some(v=>v.action===action&&hasRuntimeReceipt(v)&&v.mode===health.runtime_mode));
+  const groups=await Promise.allSettled(routes.map(([,path])=>api(path)));
+  const snapshots=new Map();
+  for(const [index,group] of groups.entries()){
+    if(group.status!=="fulfilled")continue;
+    const [action]=routes[index];
+    const ids=new Set(intents.filter(v=>v.action===action&&hasRuntimeReceipt(v)&&v.mode===health.runtime_mode)
+      .map(v=>v.payload?.id??v.id));
+    for(const runtime of collection(group.value)){
+      if(ids.has(runtime?.id))snapshots.set(receiptKey(action,runtime.id),runtime);
+    }
+  }
+  return snapshots;
+}
 function orderRecord(record){
   const r=record, p=r.request||r.request_payload||r, key=r.id??r.schedule_id??r.executor_id;
   const state=r.state??r.status??r.orderStatus;
@@ -602,13 +776,7 @@ function renderOrders(){
   if(orderError){root.append(el("p","error",orderError));return root;}
   const filtered=orderSelection?orderRows.filter(r=>(r.request?.round_id??r.round_id)===orderSelection):orderRows;
   if(!filtered.length)root.append(el("p","empty","暂无"+orderKinds[orderKind]+"记录"));
-  for(const r of filtered){
-    if(orderKind==="intents"){
-      const terms=r.payload||{};
-      root.append(el("article","receipt",row(el("strong","",text(terms.symbol??r.preview?.symbol)+" · "+label(r.action)),el("span","badge",label(r.state))),
-        hint("意向编号 "+r.id),btn(["READY","PREVIEW_ONLY"].includes(r.state)?"查看预检":"查询订单状态",()=>{returnDraft=null;return queryIntent(r.id);})));
-    }else root.append(orderRecord(r));
-  }
+  for(const r of filtered)root.append(orderKind==="intents"?intentRecord(r):orderRecord(r));
   return root;
 }
 function paint(){
@@ -647,8 +815,11 @@ async function refreshPage(showLoading=true){
     if(currentTab==="orders"){
       const kind=orderKind;orderError="";
       try{
-        const records=await api(kind);if(version!==pageVersion)return;orderRows=collection(records);
-      }catch(err){if(version!==pageVersion)return;orderRows=[];orderError="订单数据不可用 · "+err.message;}
+        const records=collection(await api(kind));if(version!==pageVersion)return;
+        const snapshots=kind==="intents"?await readIntentSnapshots(records):new Map();
+        if(version!==pageVersion)return;
+        orderRows=records;orderSnapshots=snapshots;
+      }catch(err){if(version!==pageVersion)return;orderRows=[];orderSnapshots.clear();orderError="订单数据不可用 · "+err.message;}
     }
     if(version===pageVersion)paint();
   }catch(err){

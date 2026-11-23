@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 
 
 _ZERO = Decimal(0)
@@ -21,6 +21,12 @@ class PositionCost:
     observed_through_ms: int
     executions: int
     orders: int
+
+
+@dataclass(frozen=True)
+class ConfirmedBuy:
+    client_order_id: str
+    quantity: Decimal
 
 
 @dataclass(frozen=True)
@@ -49,7 +55,9 @@ def _fill(row) -> _Fill:
     return _Fill(identifier, time_ms, _amount(row["qty"], positive=True), _amount(row["price"], positive=True))
 
 
-async def verify_position_cost(client, symbol, shares, start_ms, end_ms, *, splits=()) -> PositionCost | None:
+async def verify_position_cost(
+    client, symbol, shares, start_ms, end_ms, *, splits=(), confirmed_buys=None,
+) -> PositionCost | None:
     """Check receipt and execution history, using moving-average cost and verified splits.
 
     A receipt-level fee is assigned proportionally to its buy executions. Selling
@@ -65,12 +73,29 @@ async def verify_position_cost(client, symbol, shares, start_ms, end_ms, *, spli
             client.history_window("trade", start_ms, end_ms, symbol),
             client.history_window("order", start_ms, end_ms, symbol),
         )
-        return await _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, order_rows, events)
+        return await _verified_total(
+            client, symbol, shares, start_ms, end_ms, trade_rows, order_rows, events,
+            confirmed_buys or {},
+        )
     except (ArithmeticError, KeyError, TypeError, ValueError):
         return None
 
 
-async def _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, order_rows, splits):
+def _matches_single_confirmed_buy(order, detail, reported, wallet_shares, confirmed):
+    """Reconcile a final wallet digit only when the registered buy agrees exactly."""
+    display_step = Decimal("0.00000001")
+    wallet_step = Decimal("0.000000001")
+    return (
+        detail["side"] == "BUY" and detail["status"] == order.get("status") == "FILLED"
+        and confirmed.client_order_id == detail.get("clientOrderId") == order.get("clientOrderId")
+        and confirmed.quantity == wallet_shares and wallet_shares % wallet_step == 0
+        and reported.as_tuple().exponent == -8 and reported < wallet_shares
+        and wallet_shares.quantize(display_step, rounding=ROUND_DOWN) == reported
+        and _amount(order.get("qty")) == _amount(detail.get("qty")) == reported
+    )
+
+
+async def _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, order_rows, splits, confirmed_buys):
     fills_by_order = defaultdict(list)
     seen = set()
     for row in trade_rows:
@@ -96,6 +121,7 @@ async def _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, 
         return None
 
     timeline = []
+    wallet_quantity_verified = False
     for order_id, order in orders.items():
         booked = fills_by_order[order_id]
         detail = await client.order_detail(order_id=order_id)
@@ -117,6 +143,12 @@ async def _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, 
                 or (order.get("fee") is not None and _amount(order["fee"]) != fee)
                 or (order.get("quote") is not None and order["quote"] != "USDC")):
             return None
+        # Display only. Use the wallet quantity for a sole completed BUY when
+        # the exchange's reported precision and the registered intent corroborate it.
+        if len(orders) == 1 and len(fills) == 1 and not splits and order_id in confirmed_buys:
+            wallet_quantity_verified = _matches_single_confirmed_buy(
+                order, detail, fill_quantity, shares, confirmed_buys[order_id],
+            )
         total_principal, total_fee = principal, fee
         ordered_fills = sorted(fills, key=lambda fill: (fill.time_ms, fill.identifier))
         for fill in ordered_fills[:-1]:
@@ -152,7 +184,7 @@ async def _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, 
             purchase_principal *= balance
             purchase_fees *= balance
             remaining -= quantity
-    if remaining != shares:
+    if remaining != shares and not wallet_quantity_verified:
         return None
     return PositionCost(symbol, shares, purchase_principal + purchase_fees, purchase_fees,
                         end_ms, len(seen), len(orders))
