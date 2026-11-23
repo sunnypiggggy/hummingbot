@@ -60,6 +60,7 @@ COMMAND_ROUTES = {
     "/menu": "m:home",
     "/status": "m:overview",
     "/profit": "m:profit",
+    "/stocks": "m:stock-desk",
 }
 
 
@@ -183,12 +184,18 @@ class TradingManagementBot:
     def _authorized(self, user_id: int, chat_id: int, chat_type: str) -> bool:
         return user_id == self.settings.admin_user_id and chat_id == user_id and chat_type == "private"
 
+    def _stock_desk_rows(self) -> list[list[tuple[str, str]]]:
+        if not self.miniapp:
+            return []
+        url = self.settings.stocks_miniapp_public_url.rstrip("/") + "/?entry=menu"
+        return [[("打开美股交易台", url)]]
+
     def _home(self) -> tuple[str, list[list[tuple[str, str]]]]:
         return (
             "🐷 交易系统维护管理 Bot V3\n\n"
             "Grid / DCA / Stock 的交易判断仍由各自风控容器负责。\n"
             "请选择功能：",
-            HOME_ROWS,
+            [*self._stock_desk_rows(), *HOME_ROWS],
         )
 
     def _command_route(self, route: str) -> tuple[str, list[list[tuple[str, str]]]]:
@@ -198,6 +205,10 @@ class TradingManagementBot:
             return self._overview(), [[("🔄 刷新", "m:overview"), ("🏠 主菜单", "m:home")]]
         if route == "m:profit":
             return self._profit(), [[("🔄 刷新", "m:profit"), ("🏠 主菜单", "m:home")]]
+        if route == "m:stock-desk":
+            rows = self._stock_desk_rows()
+            return ("美股交易台" if rows else "当前未启用美股交易小程序",
+                    [*rows, [("🏠 主菜单", "m:home")]])
         raise ValueError("未知命令页面")
 
     @staticmethod
@@ -2149,8 +2160,13 @@ class TradingManagementBot:
         os.replace(temporary, self.settings.health_path)
 
     def _sync_command_menu(self) -> None:
+        admin_id = self.settings.admin_user_id
         self.telegram.set_commands(BOT_COMMANDS)
-        self.telegram.set_commands_menu(self.settings.admin_user_id)
+        admin_commands = list(BOT_COMMANDS)
+        if self.miniapp:
+            admin_commands.append({"command": "stocks", "description": "打开美股交易台"})
+        self.telegram.set_commands(admin_commands, chat_id=admin_id)
+        self.telegram.set_commands_menu(admin_id)
 
     def run(self) -> None:
         if self.miniapp:

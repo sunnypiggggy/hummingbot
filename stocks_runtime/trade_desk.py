@@ -1,6 +1,7 @@
 """Read models and server-side sizing for the Telegram stock desk."""
 from decimal import Decimal, ROUND_DOWN
 
+from stocks_runtime.account_costs import account_quote_symbol
 from stocks_runtime.executor_config import equity_fee_reserve
 from stocks_runtime.policy import SAFE_TICKER
 from stocks_runtime.session_orders import (
@@ -18,10 +19,11 @@ CATALOG = {
 }
 ANALYST = {
     "MU": ("强烈买入", "1631.56", "TradingView / FactSet",
-           "https://www.tradingview.com/symbols/NASDAQ-MU/forecast-price-target/"),
-    "SKHY": ("强烈买入", "268.50", "TipRanks", "https://www.tipranks.com/stocks/skhy/forecast"),
+           "https://www.tradingview.com/symbols/NASDAQ-MU/forecast-price-target/", 56, 48, "1150", "3000"),
+    "SKHY": ("强烈买入", "268.50", "TipRanks", "https://www.tipranks.com/stocks/skhy/forecast",
+             8, 8, "200", "400"),
     "SNDK": ("强烈买入", "270.46", "TradingView / FactSet",
-             "https://www.tradingview.com/symbols/NASDAQ-SNDK/forecast-price-target/"),
+             "https://www.tradingview.com/symbols/NASDAQ-SNDK/forecast-price-target/", 34, 20, "163", "450"),
 }
 
 
@@ -40,10 +42,11 @@ def identity(symbol):
                 "kind": "ETF" if display_symbol in {"QQQ", "SPY"} else "STOCK",
                 "tradingview_symbol": listing if display_symbol in CATALOG and display_symbol != "ANT" else None}
     if display_symbol in ANALYST:
-        rating, target, source, url = ANALYST[display_symbol]
+        rating, target, source, url, coverage, target_coverage, low, high = ANALYST[display_symbol]
         response["analyst"] = {
             "rating": rating, "target": target, "currency": "USD", "source": source, "url": url,
-            "as_of": "2026-11-22", "months": 12,
+            "as_of": "2026-11-22", "months": 12, "coverage": coverage,
+            "target_coverage": target_coverage, "low": low, "high": high,
         }
     return response
 
@@ -60,24 +63,47 @@ def spendable(snapshot, usage):
     return (max(ZERO, free - reserved) if free is not None else None), reserved
 
 
-def summarize_position(wallet, lots, inventory_known):
+def position_mark(connector, symbol):
+    if connector is None:
+        return None
+    book = connector.latest_quote(symbol)
+    if book is None:
+        return None
+    # Use the same observation timestamp as the connector's freshness check.
+    timestamp = connector._last_quote_timestamp.get(symbol)
+    if timestamp is None:
+        return None
+    return book[0], int(timestamp * 1000)
+
+
+def summarize_position(wallet, lots, inventory_known, manual_sellable=None, *, mark=None, basis=None):
     symbol = wallet["symbol"]
     owned = [lot for lot in lots if lot["symbol"] == symbol]
-    managed = sum((decimal(lot["total_base"]) for lot in owned), ZERO)
-    manual = sum((decimal(lot["available_base"]) for lot in owned if lot["owner_id"] == "unassigned"), ZERO)
+    shares = decimal(wallet["total"])
     strategy = sum((decimal(lot["total_base"]) for lot in owned if lot["owner_id"].startswith(":round:")), ZERO)
-    known_cost = sum((decimal(lot["cost_quote"]) for lot in owned), ZERO)
-    cost = (known_cost / managed if inventory_known and managed > 0 and managed == decimal(wallet["total"])
-            and all(decimal(lot["cost_quote"]) > 0 for lot in owned) else None)
+    known_cost = basis.total_cost if basis is not None else None
+    cost = known_cost / shares if known_cost is not None and shares > 0 else None
+    mark_price, mark_at_ms = mark if mark is not None else (None, None)
+    market_value = mark_price * shares if mark_price is not None else None
+    pnl = market_value - known_cost if market_value is not None and cost is not None else None
     return {
         **identity(symbol), **wallet, "wallet_symbol": wallet["asset"],
-        "manual_sellable": min(manual, wallet["available"]) if inventory_known else None,
+        "manual_sellable": manual_sellable,
         "strategy_held": strategy if inventory_known else None, "average_cost": cost,
+        "mark_price": mark_price, "mark_at_ms": mark_at_ms, "mark_kind": "BID" if mark is not None else None,
+        "mark_symbol": account_quote_symbol(symbol) if mark is not None else None,
+        "cost_total": known_cost,
+        "cost_source": "BINANCE_FILLS" if basis is not None else None,
+        "cost_at_ms": basis.observed_through_ms if basis is not None else None,
+        "cost_buy_fees": basis.purchase_fees if basis is not None else None,
+        "market_value": market_value, "unrealized_pnl": pnl,
+        "unrealized_pnl_pct": pnl / known_cost * 100 if pnl is not None else None,
     }
 
 
 async def portfolio(state, seconds, *, include_history=True):
     account = getattr(state, "stocks_live_account", None)
+    connector = getattr(state, "stocks_connector", None)
     snapshot = account.current if account else None
     policy, ledger = state.stocks_policy, state.stocks_ledger
     usage = await ledger.capital_usage(policy.prices)
@@ -97,13 +123,28 @@ async def portfolio(state, seconds, *, include_history=True):
              if symbol in by_symbol else None)
         for symbol in CATALOG if symbol in policy.symbols
     ]
+    positions = None
+    if snapshot:
+        costs = getattr(state, "stocks_account_costs", None)
+        account_costs = await costs.current(snapshot) if costs is not None else {}
+        positions = []
+        for wallet in snapshot["items"]:
+            symbol = wallet["symbol"]
+            can_query = inventory_known and symbol in policy.symbols
+            available = await ledger.wallet_sell_capacity(symbol) if can_query else None
+            position = summarize_position(
+                wallet, lots, inventory_known, available,
+                mark=position_mark(connector, account_quote_symbol(symbol)), basis=account_costs.get(symbol))
+            if symbol not in policy.symbols:
+                position["sell_block_reason"] = "币安当前未提供此股票的交易规则"
+            positions.append(position)
     valuation = await account.performance(seconds, include_history=include_history) if account else {}
     return {
         **valuation, "status": "fresh" if snapshot else "unavailable",
         "cash_available": spend, "cash_wallet_available": funding(snapshot), "cash_reserved": reserved,
         "observed_at_ms": snapshot["observed_at_ms"] if snapshot else None,
-        "positions": [summarize_position(wallet, lots, inventory_known) for wallet in snapshot["items"]] if snapshot else None,
-        "catalog": catalog, "market_phase": getattr(state.stocks_connector, "market_phase", "UNKNOWN"),
+        "positions": positions,
+        "catalog": catalog, "market_phase": getattr(connector, "market_phase", "UNKNOWN"),
     }
 
 
@@ -119,10 +160,15 @@ async def ticket(state, symbol, session, kind, side, offset):
     cash, _ = spendable(snapshot, usage)
     entry = await ledger.whitelist_entry(symbol)
     limits = await ledger.active_limits()
-    wallet = next((row for row in snapshot["items"] if row["symbol"] == symbol), None) if snapshot else None
-    inventory_known = bool(snapshot and policy.history and policy.history.ready and not policy.history.external_latched)
-    sellable = (min(wallet["available"], await ledger.managed_available("unassigned", symbol))
-                if wallet and inventory_known else ZERO if inventory_known else None)
+    wallet_sell = side == "SELL" and policy.mode == "LIVE"
+    sellable = None
+    if side == "SELL" and symbol in policy.symbols:
+        if wallet_sell:
+            if policy.live_authorized and policy.new_risk_ready():
+                sellable = await ledger.wallet_sell_capacity(symbol)
+        elif snapshot and policy.history and policy.history.ready and not policy.history.external_latched:
+            wallet = next((row for row in snapshot["items"] if row["symbol"] == symbol), None)
+            sellable = min(wallet["available"], await ledger.managed_available("unassigned", symbol)) if wallet else ZERO
     symbol_cap = min(limits.max_symbol_exposure, decimal(entry["max_position_notional"])) if entry else ZERO
     principal_cap = max(ZERO, min(
         limits.max_order_notional, symbol_cap - decimal(usage["by_symbol"].get(symbol)),
@@ -204,5 +250,6 @@ async def ticket(state, symbol, session, kind, side, offset):
         ),
         "bid": market.get("bid") if market.get("eligible") else None,
         "ask": market.get("ask") if market.get("eligible") else None,
-        "indicative_price": price, "cash_available": cash, "sellable": sellable, "options": options,
+        "indicative_price": price, "cash_available": cash, "sellable": sellable,
+        "wallet_sell": wallet_sell, "options": options,
     }

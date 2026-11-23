@@ -38,6 +38,7 @@ from hummingbot.strategy_v2.models.base import RunnableStatus  # noqa: E402
 from stocks_runtime.binance_client import BinanceStocksReadClient  # noqa: E402
 from stocks_runtime.adoption import LiveAdoptions, reconcile_adoptions  # noqa: E402
 from stocks_runtime.live_account import LiveStocksAccount  # noqa: E402
+from stocks_runtime.account_costs import WalletPositionCosts, account_quote_symbol  # noqa: E402
 from stocks_runtime.live_buy_catalog import LIVE_BUY_ADDITIONS, eligible_live_buy_additions  # noqa: E402
 from stocks_runtime.reconciliation import HistoryReconciler  # noqa: E402
 from stocks_runtime.auth import auth_user, require_session_live_confirmation  # noqa: E402
@@ -174,7 +175,7 @@ async def _refresh_runtime(app, stop: asyncio.Event) -> None:
             else:
                 try:
                     snapshot = await app.state.stocks_live_account.refresh()
-                    held_symbols.update(row["symbol"] for row in snapshot["items"] if row["total"])
+                    held_symbols.update(account_quote_symbol(row["symbol"]) for row in snapshot["items"] if row["total"])
                 except Exception as exc:
                     logger.warning("Stocks funding wallet refresh failed (%s)", type(exc).__name__)
                 held_symbols.update(await ledger.managed_positions())
@@ -602,6 +603,9 @@ async def stocks_lifespan(runtime_app):
             runtime_app.state.stocks_history = await HistoryReconciler.initialize(
                 ledger, activation_ms=runtime_app.state.stocks_activation_ms,
             )
+            runtime_app.state.stocks_account_costs = WalletPositionCosts(
+                live_account, runtime_app.state.stocks_history, _items(market_info),
+            )
             runtime_app.state.stocks_policy.live_account = live_account
             runtime_app.state.stocks_policy.history = runtime_app.state.stocks_history
         direct_symbols = _direct_symbols(market_info)
@@ -693,6 +697,8 @@ async def stocks_lifespan(runtime_app):
         # Generic startup recovery may cancel or recreate unverified orders.
         executor_service.start()
         tasks.append(asyncio.create_task(_refresh_runtime(runtime_app, stop)))
+        if not paper_mode and client.api_key:
+            tasks.append(asyncio.create_task(runtime_app.state.stocks_account_costs.run(stop)))
         tasks.append(asyncio.create_task(runtime_app.state.stocks_async_scheduler.run(stop)))
         if settings.mode == "LIVE":
             tasks.append(asyncio.create_task(session_orders.run(stop)))

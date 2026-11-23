@@ -140,6 +140,16 @@ class PostgresManagedLedger:
                 f"ALTER TABLE {self.SCHEMA}.executor_intents "
                 "ADD COLUMN IF NOT EXISTS fee_reserve NUMERIC NOT NULL DEFAULT 0"
             )
+            if self.SCHEMA == "binance_stocks":
+                await connection.execute(f"""
+                    CREATE TABLE IF NOT EXISTS {self.SCHEMA}.wallet_sell_allocations (
+                        executor_id TEXT PRIMARY KEY REFERENCES {self.SCHEMA}.executor_intents(executor_id),
+                        managed_reserved NUMERIC NOT NULL CHECK (managed_reserved >= 0),
+                        funding_reserved NUMERIC NOT NULL CHECK (funding_reserved >= 0),
+                        funding_used NUMERIC NOT NULL DEFAULT 0 CHECK (funding_used BETWEEN 0 AND funding_reserved),
+                        managed_fee NUMERIC NOT NULL DEFAULT 0,
+                        observed_at_ms BIGINT NOT NULL
+                    )""")
             await connection.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {self.SCHEMA}.managed_orders (
@@ -499,6 +509,57 @@ class PostgresManagedLedger:
             )
         return Decimal(value or 0)
 
+    async def _wallet_sell_remaining(self, db, symbol, excluded_id=None):
+        s = self.SCHEMA
+        return await db.fetchval(f"""SELECT COALESCE(SUM(a.funding_reserved-a.funding_used),0)
+            FROM {s}.wallet_sell_allocations a JOIN {s}.executor_intents i USING(executor_id)
+            WHERE i.symbol=$1 AND i.status=ANY($2::text[])
+              AND ($3::text IS NULL OR i.executor_id<>$3)""", symbol, list(ACTIVE_INTENT_STATES), excluded_id)
+
+    async def _wallet_sell_inventory(self, db, symbol, executor_id=None):
+        from stocks_runtime.adoption import wallet_evidence
+
+        try:
+            free, total, observed = wallet_evidence(self.funding_snapshot, symbol, self.freshness_seconds)
+        except (ValueError, KeyError, ArithmeticError):
+            return None
+        s = self.SCHEMA
+        row = await db.fetchrow(f"""SELECT
+                COALESCE(SUM(total_base),0) AS assigned,
+                COALESCE(SUM(available_base) FILTER(WHERE owner_id='unassigned'),0) AS manual,
+                (SELECT live_authorized AND NOT external_activity_latched FROM {s}.runtime_state WHERE singleton) AS ready,
+                EXISTS(SELECT 1 FROM {s}.managed_orders WHERE symbol=$1 AND
+                    (updated_at>=to_timestamp($2::double precision/1000) OR (side='SELL' AND status='PENDING'))) AS pending
+            FROM {s}.inventory_lots WHERE symbol=$1""", symbol, observed)
+        remaining = await self._wallet_sell_remaining(db, symbol, executor_id)
+        if not row["ready"] or row["pending"] or total < row["assigned"] + remaining:
+            return None
+        if executor_id is not None:
+            # Re-check the original split without swapping inventory sources as balances change.
+            allocation = await db.fetchrow(f"""SELECT a.*, i.requested_base
+                FROM {s}.wallet_sell_allocations a JOIN {s}.executor_intents i USING(executor_id)
+                WHERE i.executor_id=$1 AND i.symbol=$2 AND i.status=ANY($3::text[])""",
+                executor_id, symbol, list(ACTIVE_INTENT_STATES))
+            if allocation is None or allocation["funding_used"]:
+                return None
+            managed = allocation["managed_reserved"]
+            available = min(free - (row["assigned"] - row["manual"] - managed) - remaining,
+                            total - (row["assigned"] - managed) - remaining, allocation["requested_base"])
+        else:
+            managed = row["manual"]
+            # The wallet does not identify who owns a locked share. Retain all existing
+            # claims in the free-balance check until a concrete order supplies that evidence.
+            available = min(free - (row["assigned"] - managed) - remaining,
+                            total - (row["assigned"] - managed) - remaining)
+        return max(Decimal(0), available), managed, observed
+
+    async def wallet_sell_capacity(self, symbol, *, executor_id=None):
+        if self.SCHEMA != "binance_stocks":
+            return None
+        async with self._pool.acquire() as db:
+            inventory = await self._wallet_sell_inventory(db, symbol, executor_id)
+            return inventory[0] if inventory is not None else None
+
     async def executor_record(self, executor_id: str) -> Optional[Dict[str, Any]]:
         async with self._pool.acquire() as connection:
             intent = await connection.fetchrow(
@@ -642,23 +703,38 @@ class PostgresManagedLedger:
                         not session_order or not config.get("round_id") or owner != session_round_owner(config["round_id"])
                     ):
                         raise LedgerConflict("策略专属库存只能由原轮退出")
-                    available = await connection.fetchval(
-                        f"SELECT available_base FROM {self.SCHEMA}.inventory_lots WHERE owner_id=$1 AND symbol=$2",
-                        owner,
-                        symbol,
-                    )
-                    if available is None or Decimal(available) < Decimal(requested_base):
-                        raise LedgerLimitExceeded(f"managed {symbol} inventory is insufficient for SELL")
-                    await connection.execute(
-                        f"""
-                        UPDATE {self.SCHEMA}.inventory_lots
-                        SET available_base=available_base-$3, updated_at=now()
-                        WHERE owner_id=$1 AND symbol=$2
-                        """,
-                        owner,
-                        symbol,
-                        Decimal(requested_base),
-                    )
+                    wallet_sell = config.get("wallet_sell") is True
+                    managed_reserved = Decimal(requested_base)
+                    if wallet_sell:
+                        if (self.SCHEMA != "binance_stocks" or owner != "unassigned"
+                                or executor_type not in {"order_executor", "session_limit"} or config.get("round_id")
+                                or not managed_reserved.is_finite() or managed_reserved <= 0):
+                            raise LedgerConflict("普通钱包卖出与原始预留参数不符")
+                        inventory = await self._wallet_sell_inventory(connection, symbol)
+                        if inventory is None:
+                            raise LedgerUnavailable("币安可卖股数待核实")
+                        capacity, managed, observed = inventory
+                        if capacity < requested_base:
+                            raise LedgerLimitExceeded("实际可卖股数不足，策略持仓与挂单预留不可用于本次卖出")
+                        managed_reserved = min(managed_reserved, managed)
+                    else:
+                        available = await connection.fetchval(
+                            f"SELECT available_base FROM {self.SCHEMA}.inventory_lots WHERE owner_id=$1 AND symbol=$2",
+                            owner, symbol,
+                        )
+                        if available is None or Decimal(available) < managed_reserved:
+                            raise LedgerLimitExceeded(f"managed {symbol} inventory is insufficient for SELL")
+                    if managed_reserved:
+                        await connection.execute(
+                            f"""
+                            UPDATE {self.SCHEMA}.inventory_lots
+                            SET available_base=available_base-$3, updated_at=now()
+                            WHERE owner_id=$1 AND symbol=$2
+                            """,
+                            owner,
+                            symbol,
+                            managed_reserved,
+                        )
                     source_owner = owner
                 await connection.execute(
                     f"""
@@ -677,6 +753,10 @@ class PostgresManagedLedger:
                     source_owner,
                     canonical,
                 )
+                if side == "SELL" and wallet_sell:
+                    await connection.execute(f"""INSERT INTO {self.SCHEMA}.wallet_sell_allocations
+                        (executor_id,managed_reserved,funding_reserved,observed_at_ms) VALUES($1,$2,$3,$4)""",
+                        executor_id, managed_reserved, Decimal(requested_base) - managed_reserved, observed)
                 if session_order is not None:
                     await connection.execute(
                         f"""INSERT INTO {self.SCHEMA}.session_orders
@@ -984,7 +1064,13 @@ class PostgresManagedLedger:
             filled = await connection.fetchval(
                 f"SELECT COALESCE(SUM(cumulative_base), 0) FROM {self.SCHEMA}.managed_orders "
                 "WHERE executor_id=$1 AND side='SELL'", executor_id)
-            unfilled = max(Decimal("0"), intent["requested_base"] - (filled or 0))
+            reserved = intent["requested_base"]
+            if _decode_jsonb_fields(intent, "config")["config"].get("wallet_sell") is True:
+                reserved = await connection.fetchval(f"""SELECT managed_reserved
+                    FROM {self.SCHEMA}.wallet_sell_allocations WHERE executor_id=$1""", executor_id)
+                if reserved is None:
+                    raise LedgerConflict("Missing original wallet sell allocation")
+            unfilled = max(Decimal("0"), reserved - filled)
             if unfilled:
                 await connection.execute(
                     f"UPDATE {self.SCHEMA}.inventory_lots SET available_base=available_base+$3, "
@@ -1281,8 +1367,19 @@ class PostgresManagedLedger:
     async def _reserve_live_sell(self, connection, intent, symbol, quantity):
         from stocks_runtime.adoption import wallet_evidence
 
-        free, total, observed = wallet_evidence(self.funding_snapshot, symbol, self.freshness_seconds)
         s = self.SCHEMA
+        if _decode_jsonb_fields(intent, "config")["config"].get("wallet_sell") is True:
+            existing = await connection.fetchval(f"""SELECT EXISTS(SELECT 1 FROM {s}.managed_orders
+                WHERE executor_id=$1)""", intent["executor_id"])
+            if existing:
+                raise LedgerConflict("Wallet sell already registered; reconcile its exchange status")
+            inventory = await self._wallet_sell_inventory(connection, symbol, intent["executor_id"])
+            if inventory is None:
+                raise LedgerUnavailable("币安可卖股数待核实")
+            if quantity != intent["requested_base"] or quantity <= 0 or quantity > inventory[0]:
+                raise LedgerLimitExceeded("实际可卖股数不足或与已确认股数不符")
+            return
+        free, total, observed = wallet_evidence(self.funding_snapshot, symbol, self.freshness_seconds)
         if not quantity.is_finite() or quantity <= 0 or free < quantity:
             raise LedgerLimitExceeded("Funding Wallet currently available shares are insufficient for SELL")
         assigned = await connection.fetchval(
@@ -1397,7 +1494,12 @@ class PostgresManagedLedger:
                     or (Decimal(cumulative_base) > 0 and Decimal(cumulative_quote) <= 0)
                 ):
                     raise LedgerConflict("24H 固定股数委托的成交金额或终态数量无法核对")
-                if delta_base > 0:
+                wallet_sell = (order["side"] == "SELL"
+                               and _decode_jsonb_fields(intent, "config")["config"].get("wallet_sell") is True)
+                if wallet_sell:
+                    await self._record_wallet_sell(connection, order, Decimal(cumulative_base),
+                                                   Decimal(cumulative_fee), delta_quote)
+                elif delta_base > 0:
                     if order["side"] == "BUY":
                         owner = self._buy_lot_owner(intent)
                         await connection.execute(
@@ -1504,6 +1606,33 @@ class PostgresManagedLedger:
             config = _decode_jsonb_fields(intent, "config")["config"]
             return session_round_owner(config["round_id"]) if config.get("round_id") else "unassigned"
         return "unassigned" if intent["executor_type"] == "order_executor" else intent["executor_id"]
+
+    async def _record_wallet_sell(self, db, order, shares, fee, delta_quote):
+        """Attribute only known-cost fills to the managed lot. The order keeps all venue amounts."""
+        s = self.SCHEMA
+        allocation = await db.fetchrow(f"""SELECT * FROM {s}.wallet_sell_allocations
+            WHERE executor_id=$1 FOR UPDATE""", order["executor_id"])
+        if not allocation:
+            raise LedgerConflict("Missing original wallet sell allocation")
+        known = min(shares, allocation["managed_reserved"])
+        old_known = min(order["cumulative_base"], allocation["managed_reserved"])
+        delta_known = known - old_known
+        delta_shares = shares - order["cumulative_base"]
+        managed_fee = fee * known / shares if shares else Decimal(0)
+        delta_fee = managed_fee - allocation["managed_fee"]
+        if delta_known or delta_fee:
+            proceeds = delta_quote * delta_known / delta_shares if delta_shares else Decimal(0)
+            updated = await db.execute(f"""UPDATE {s}.inventory_lots SET
+                total_base=total_base-$2,
+                realized_pnl_quote=realized_pnl_quote+$3-CASE WHEN total_base>0 THEN cost_quote/total_base*$2 ELSE 0 END,
+                cost_quote=GREATEST(0,cost_quote-CASE WHEN total_base>0 THEN cost_quote/total_base*$2 ELSE 0 END),
+                fees_quote=fees_quote+$4, updated_at=now()
+                WHERE owner_id='unassigned' AND symbol=$1 AND total_base>=$2""",
+                order["symbol"], delta_known, proceeds, delta_fee)
+            if updated != "UPDATE 1":
+                raise LedgerConflict("Wallet sell exceeds its managed allocation")
+        await db.execute(f"""UPDATE {s}.wallet_sell_allocations SET funding_used=$2,managed_fee=$3
+            WHERE executor_id=$1""", order["executor_id"], shares - known, managed_fee)
 
     async def mark_external_activity(self, payload: Dict[str, Any]) -> None:
         event_id = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()

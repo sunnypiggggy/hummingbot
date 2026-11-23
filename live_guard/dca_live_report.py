@@ -1536,7 +1536,7 @@ class UnifiedTelegramReporting:
         for source in sources:
             self.outbox.ingest(
                 Path(source), attachment_builder=self.parameter_worker.schedule,
-                event_context=self.channel_event_context.annotate,
+                event_context=lambda event: self.channel_event_context.annotate(event, report=report),
             )
         worker = self.parameter_worker.poll()
         sent = self.outbox.drain(self.client) if self.enabled and self.client is not None else 0

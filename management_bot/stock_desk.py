@@ -17,6 +17,7 @@ ACTIONS = {
     "session_round": "单轮策略",
     "round_stop": "停止本轮新增买入",
     "round_resume": "恢复本轮观察",
+    "round_close": "强制平仓",
     "session_cancel": "撤销 24 小时委托余量",
     "order": "单笔委托",
     "position": "创建策略仓位",
@@ -43,6 +44,7 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 RULES = {"session_order", "session_round"}
 RULE_OPERATIONS = {
     "round_stop": ("session_round", "stop"), "round_resume": ("session_round", "resume"),
+    "round_close": ("session_round", "close"),
     "session_cancel": ("session_order", "cancel"),
 }
 
@@ -304,6 +306,8 @@ class StockDesk:
             preview = client.session_rule(base,"get",target)
             if preview.get("id") != target:
                 raise ValueError("原意向待核对")
+            if action == "round_close" and (preview.get("force_close") or preview.get("state") == "COMPLETED"):
+                raise ValueError("本轮已在平仓或已结束，请查询原编号")
         elif action in {"order", "position", "adopt"}:
             payload.setdefault("id", "stock-" + key)
             if preview is None:
@@ -479,7 +483,7 @@ class StockDesk:
             changed = db.execute(
                 "UPDATE stock_intents SET state=?, result=? WHERE owner=? AND id=? "
                 "AND state NOT IN ('FILLED','CANCELED','EXPIRED','REJECTED') "
-                "AND (action IN ('session_order','session_round','round_stop','round_resume','session_cancel') OR "
+                "AND (action IN ('session_order','session_round','round_stop','round_resume','round_close','session_cancel') OR "
                 "(NOT (state='PARTIAL' AND ? IN ('UNKNOWN','QUEUED','ACCEPTED')) "
                 "AND NOT (state='ACCEPTED' AND ? IN ('UNKNOWN','QUEUED'))))",
                 (state, json.dumps(result), owner, key, state, state),
@@ -571,6 +575,15 @@ def rule_operation_status(action, result, key):
         if result.get("state") == "CANCELED":
             return "CANCELED"
         return "ACCEPTED" if result.get("cancel_requested") else "UNKNOWN"
+    if action == "round_close":
+        if result.get("operations", {}).get(key) != "close":
+            return "UNKNOWN"
+        state = receipt_state(action, result)
+        if state == "ACCEPTED":
+            forced = [c for c in result.get("children", []) if c.get("force_close")]
+            if forced and forced[-1].get("state") == "PARTIALLY_FILLED":
+                return "PARTIAL"
+        return state
     return "FILLED" if result.get("operations",{}).get(key) == RULE_OPERATIONS[action][1] else "UNKNOWN"
 
 
@@ -660,10 +673,13 @@ def preset_order(client, form):
     if not option or not option.get("enabled"):
         raise ValueError(option.get("reason") if option else "预设已不可用，请刷新")
     amount = str(number(option["amount"], "含费预算或股数"))
+    wallet_sell = side == "SELL" and view.get("wallet_sell") is True
     if kind == "LIMIT":
         payload = order_input(client, "session_order", dict(
             symbol=symbol, session=session, side=side, offset_pct=offset, amount=amount,
         ))
+        if wallet_sell:
+            payload["wallet_sell"] = True
         return "session_order", payload, view, option
     payload = {"symbol": symbol, "side": side, "order_type": "MARKET", "activation_policy": "QUEUE_IF_CLOSED"}
     if side == "BUY":
@@ -673,4 +689,6 @@ def preset_order(client, form):
         )
     else:
         payload["amount"] = amount
+        if wallet_sell:
+            payload["wallet_sell"] = True
     return "order", payload, view, option

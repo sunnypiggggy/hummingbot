@@ -74,20 +74,28 @@ def test_session_authorization_on_real_http_routes():
     service = SimpleNamespace(confirm=AsyncMock(return_value={"ok":True}),
                               preview=AsyncMock(return_value={"allowed":True}))
     app.state.stocks_session_orders = service
+    close_round = AsyncMock(return_value={"ok": True})
+    app.state.stocks_session_rounds = SimpleNamespace(close=close_round)
     app.state.stocks_settings = SimpleNamespace(mode="LIVE")
     app.state.stocks_economic_authorized = True
     with TestClient(app) as client:
         routes = ["/stocks/session-orders", "/stocks/session-orders/order-001/cancel",
                   "/stocks/session-rounds", "/stocks/session-rounds/round-001/stop",
-                  "/stocks/session-rounds/round-001/resume"]
+                  "/stocks/session-rounds/round-001/resume", "/stocks/session-rounds/round-001/close"]
         for route in routes:
             for headers in [{}, {"X-Stock-Expected-Mode":"PAPER"},
                             [("X-Stock-Expected-Mode","LIVE"), ("X-Stock-Expected-Mode","PAPER")]]:
                 assert client.post(route, headers=headers, json=buy("http-test")).status_code == 409
         service.confirm.assert_not_awaited()
+        close_round.assert_not_awaited()
         assert client.post(routes[0], headers={"X-Stock-Expected-Mode":"LIVE"}, json=buy("http-test")).status_code == 200
+        assert client.post(routes[-1], headers={"X-Stock-Expected-Mode":"LIVE"},
+                           json={"id":"force-intent-1"}).status_code == 200
+        close_round.assert_awaited_once_with("round-001", "force-intent-1")
         app.state.stocks_settings.mode = "SHADOW"
         assert client.post(routes[0], headers={"X-Stock-Expected-Mode":"LIVE"}, json=buy("http-shadow")).status_code == 409
+        assert client.post(routes[-1], headers={"X-Stock-Expected-Mode":"LIVE"},
+                           json={"id":"force-intent-2"}).status_code == 409
         assert client.post(routes[0] + "/preview", json=buy("preview-only")).status_code == 200
         app.state.stocks_settings.mode = "PAPER"
         assert client.post(routes[0] + "/preview", json=buy("paper-only")).status_code == 409

@@ -151,6 +151,7 @@ class LiveAdoptions:
             assigned = await db.fetchval(
                 f"SELECT COALESCE(sum(total_base),0) FROM {s}.inventory_lots WHERE symbol=$1", symbol
             )
+            assigned += await self.ledger._wallet_sell_remaining(db, symbol)
             # Existing managed shares must never be allocated again, even if the
             # exchange has not yet reflected a concurrent order in its balance.
             # The wallet does not identify which owner a frozen share belongs

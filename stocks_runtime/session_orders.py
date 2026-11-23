@@ -45,7 +45,7 @@ def common_increment(exchange_step, minimum_precision):
 
 
 def normalized(data, round_id=None, limit_price=None):
-    allowed = {"id", "symbol", "session", "side", "quote_budget", "shares", "source_owner", "offset_pct"}
+    allowed = {"id", "symbol", "session", "side", "quote_budget", "shares", "source_owner", "offset_pct", "wallet_sell"}
     if round_id:
         allowed.add("target_trading_date")
     if set(data) - allowed:
@@ -57,6 +57,9 @@ def normalized(data, round_id=None, limit_price=None):
     session = data.get("session")
     if session not in {"RTH", "24H"} or side not in {"BUY", "SELL"}:
         raise ValueError("须指定 RTH 或 24H 和 BUY/SELL")
+    wallet_sell = data.get("wallet_sell") is True
+    if wallet_sell and (side != "SELL" or round_id or data.get("source_owner") not in (None, "unassigned")):
+        raise ValueError("普通钱包卖出不能使用指定归属批次")
     result = dict(id=key, symbol=symbol, session=session, side=side)
     offset = Decimal(str(data.get("offset_pct", 0)))
     if not offset.is_finite() or offset not in OFFSETS:
@@ -81,6 +84,8 @@ def normalized(data, round_id=None, limit_price=None):
         if not SAFE_ID.fullmatch(owner):
             raise ValueError("库存归属无效")
         result["source_owner"] = owner
+        if wallet_sell:
+            result["wallet_sell"] = True
     if round_id:
         if not SAFE_ID.fullmatch(round_id) or limit_price is None:
             raise ValueError("策略子单需要稳定轮次和确定的限价")
@@ -157,6 +162,12 @@ class SessionOrders:
         if connector is None:
             raise LedgerUnavailable("缺少可核对的股票行情连接")
         return await connector.session_market(symbol, session)
+
+    async def preview_snapshot(self, symbol, session):
+        connector = getattr(self.state, "stocks_connector", None)
+        if connector is None:
+            raise LedgerUnavailable("缺少可核对的股票行情连接")
+        return await connector.preview_session_market(symbol, session)
 
     async def market(self, symbol, session):
         m = await self.snapshot(symbol, session)
@@ -280,6 +291,12 @@ class SessionOrders:
 
     async def _finish(self, row, status, reason=None):
         await self.ledger.finish_session_order(row["id"], status, reason)
+
+    async def request_round_cancellations(self, key, db):
+        """Called under the session worker lock and the round close transaction."""
+        await db.execute(f"""UPDATE {self.table} SET cancel_requested=TRUE,updated_at=now()
+            WHERE request->>'round_id'=$1 AND state<>ALL($2::text[]) AND NOT cancel_requested""",
+            key, sorted(TERMINAL))
 
     async def cancel(self, key):
         self._authorized()

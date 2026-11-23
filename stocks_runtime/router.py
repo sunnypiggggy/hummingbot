@@ -34,6 +34,7 @@ class SessionOrderRequest(BaseModel):
     quote_budget: Optional[Decimal] = Field(default=None, gt=0)
     shares: Optional[Decimal] = Field(default=None, gt=0)
     source_owner: Optional[str] = Field(default=None, min_length=8, max_length=64)
+    wallet_sell: bool = False
 
 
 async def _session_result(awaitable):
@@ -54,13 +55,13 @@ async def _session_result(awaitable):
 @router.post("/session-orders/preview")
 async def preview_session_order(payload: SessionOrderRequest, request: Request):
     service = request.app.state.stocks_session_orders
-    return await _session_result(service.preview(payload.model_dump(exclude_none=True)))
+    return await _session_result(service.preview(payload.model_dump(exclude_none=True, exclude_defaults=True)))
 
 
 @router.post("/session-orders")
 async def confirm_session_order(payload: SessionOrderRequest, request: Request):
     service = request.app.state.stocks_session_orders
-    return await _session_result(service.confirm(payload.model_dump(exclude_none=True)))
+    return await _session_result(service.confirm(payload.model_dump(exclude_none=True, exclude_defaults=True)))
 
 
 @router.get("/session-orders")
@@ -111,9 +112,12 @@ class OrderExecutorRequest(BaseModel):
     activation_policy: Literal["IMMEDIATE", "QUEUE_IF_CLOSED"] = "IMMEDIATE"
     quote_budget: Optional[Decimal] = Field(default=None, gt=0)
     market_total_budget: Optional[Decimal] = Field(default=None, gt=Decimal(".35"))
+    wallet_sell: bool = False
 
     @model_validator(mode="after")
     def validate_order(self):
+        if self.wallet_sell and (self.side != "SELL" or self.source_owner is not None):
+            raise ValueError("普通钱包卖出不能使用指定归属批次")
         if self.order_type == "LIMIT" and self.price is None:
             raise ValueError("LIMIT requires price")
         if self.order_type == "MARKET" and self.price is not None:
@@ -681,6 +685,8 @@ def _order_config(payload: OrderExecutorRequest) -> Dict[str, Any]:
     )
     if payload.market_total_budget is not None:
         config["market_total_budget"] = str(payload.market_total_budget)
+    if payload.wallet_sell:
+        config["wallet_sell"] = True
     return config
 
 

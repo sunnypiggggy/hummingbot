@@ -4,7 +4,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from stocks_runtime.trade_desk import summarize_position, ticket
+from stocks_runtime.position_cost import PositionCost
+from stocks_runtime.trade_desk import portfolio, summarize_position, ticket
 
 
 @pytest.mark.asyncio
@@ -18,9 +19,9 @@ async def test_buy_presets_use_wallet_and_exposure_and_sell_presets_use_own_inve
         active_limits=AsyncMock(return_value=SimpleNamespace(
             max_symbol_exposure=Decimal("1000"), max_managed_exposure=Decimal("2000"), max_order_notional=Decimal("500"),
         )),
-        managed_available=AsyncMock(return_value=Decimal("3.257")),
+        wallet_sell_capacity=AsyncMock(return_value=Decimal("3.211")),
     )
-    policy = SimpleNamespace(prices={}, symbols={"AAPL"}, new_risk_ready=lambda: True,
+    policy = SimpleNamespace(prices={}, symbols={"AAPL"}, mode="LIVE", live_authorized=True, new_risk_ready=lambda: True,
                              history=SimpleNamespace(ready=True, external_latched=False))
     account = SimpleNamespace(current={"usdc_available": Decimal("576.44"),
                                        "items": [{"symbol": "AAPL", "available": Decimal("3.211")}]})
@@ -42,12 +43,16 @@ async def test_buy_presets_use_wallet_and_exposure_and_sell_presets_use_own_inve
     sells = await ticket(state, "AAPL", "24H", "LIMIT", "SELL", 1)
     assert sells["indicative_price"] == Decimal("99.99")
     assert sells["sellable"] == Decimal("3.211")
+    assert sells["wallet_sell"] is True
     assert {option["key"]: option["amount"] for option in sells["options"]} == {
         "25%": Decimal(".80"), "50%": Decimal("1.60"), "75%": Decimal("2.40"), "MAX": Decimal("3.21"),
     }
     account.current = None
     stale = await ticket(state, "AAPL", "RTH", "LIMIT", "BUY", 0)
     assert stale["cash_available"] is None and not any(option["enabled"] for option in stale["options"])
+    ledger.wallet_sell_capacity.return_value = None
+    stale = await ticket(state, "AAPL", "RTH", "LIMIT", "SELL", 0)
+    assert stale["sellable"] is None and not any(option["enabled"] for option in stale["options"])
 
 
 def test_wallet_cost_and_strategy_stock_are_distinct_from_manually_sellable_shares():
@@ -58,10 +63,67 @@ def test_wallet_cost_and_strategy_stock_are_distinct_from_manually_sellable_shar
         dict(symbol="AAPL", owner_id=":round:session001", total_base=Decimal("2"), available_base=Decimal("2"),
              cost_quote=Decimal("240")),
     ]
-    result = summarize_position(wallet, lots, True)
+    result = summarize_position(wallet, lots, True, Decimal("1.5"), mark=(Decimal("115"), 1780000000000))
     assert result["manual_sellable"] == Decimal("1.5")
     assert result["strategy_held"] == Decimal("2")
     assert result["average_cost"] is None
+    assert (result["mark_price"], result["mark_at_ms"], result["mark_kind"]) == (
+        Decimal("115"), 1780000000000, "BID"
+    )
+    assert result["market_value"] == Decimal("575")
+    assert result["unrealized_pnl"] is None and result["unrealized_pnl_pct"] is None
     wallet["total"] = Decimal("4")
-    assert summarize_position(wallet, lots, True)["average_cost"] == Decimal("110")
+    basis = PositionCost("AAPL", Decimal("4"), Decimal("440"), Decimal(".7"), 1780000000000, 2, 2)
+    based = summarize_position(wallet, lots, True, mark=(Decimal("99"), 1780000000000), basis=basis)
+    assert based["average_cost"] == Decimal("110")
+    assert based["market_value"] == Decimal("396")
+    assert based["unrealized_pnl"] == Decimal("-44")
+    assert based["unrealized_pnl_pct"] == Decimal("-10")
+    assert based["cost_source"] == "BINANCE_FILLS" and based["cost_buy_fees"] == Decimal(".7")
+    unmarked = summarize_position(wallet, lots, True)
+    assert unmarked["mark_price"] is None and unmarked["market_value"] is None
+    assert unmarked["unrealized_pnl"] is None and unmarked["unrealized_pnl_pct"] is None
     assert summarize_position(wallet, lots, False)["manual_sellable"] is None
+
+
+@pytest.mark.asyncio
+async def test_portfolio_covers_unassigned_wallet_and_uses_the_exact_symbols_fresh_quote():
+    ledger = SimpleNamespace(
+        capital_usage=AsyncMock(return_value=dict(pending_buy_principal=0, fee_reserve=0)),
+        managed_position_rows=AsyncMock(return_value=[]),
+        whitelist_rows=AsyncMock(return_value=[]),
+        wallet_sell_capacity=AsyncMock(return_value=Decimal("2")),
+    )
+    account = SimpleNamespace(
+        current=dict(
+            observed_at_ms=1780000000000, usdc_available=Decimal("10"),
+            items=[
+                dict(symbol="MU", asset="EQ_MU", total=Decimal("2"), available=Decimal("2")),
+                dict(symbol="SKHYV", asset="EQ_SKHYV", total=Decimal("3"), available=Decimal("3")),
+            ],
+        ),
+        performance=AsyncMock(return_value={}),
+    )
+    policy = SimpleNamespace(mode="LIVE", live_authorized=True, prices={}, symbols={"MU", "SKHY"},
+                             new_risk_ready=lambda: True, history=SimpleNamespace(ready=True, external_latched=False))
+    connector = SimpleNamespace(
+        market_phase="MARKET_OPEN",
+        latest_quote=lambda symbol: {
+            "MU": (Decimal("25"), Decimal("26")), "SKHY": (Decimal("20"), Decimal("21")),
+            "SKHYV": (Decimal("100"), Decimal("101")),
+        }.get(symbol),
+        _last_quote_timestamp={"MU": 1780000000.5, "SKHY": 1780000000, "SKHYV": 1780000000},
+    )
+    state = SimpleNamespace(stocks_ledger=ledger, stocks_policy=policy, stocks_live_account=account,
+                            stocks_market_info=[], stocks_connector=connector)
+    result = await portfolio(state, 60)
+    mu, skhyv = result["positions"]
+    assert mu["manual_sellable"] == Decimal("2")
+    assert mu["mark_at_ms"] == 1780000000500
+    assert mu["market_value"] == Decimal("50")
+    assert mu["unrealized_pnl"] is None
+    assert skhyv["manual_sellable"] is None
+    assert skhyv["sell_block_reason"]
+    assert skhyv["mark_price"] == Decimal("20") and skhyv["mark_symbol"] == "SKHY"
+    assert skhyv["market_value"] == Decimal("60")
+    ledger.wallet_sell_capacity.assert_awaited_once_with("MU")

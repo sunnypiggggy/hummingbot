@@ -14,7 +14,7 @@ from management_bot.clients import ServiceError, StocksClient
 from management_bot.stock_desk import ACTIONS, SYMBOL, order_input, preset_order
 
 
-def verified_admin(raw, token, admin_id, now):
+def verified_admin_fields(raw, token, admin_id, now):
     pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=32)
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -29,6 +29,11 @@ def verified_admin(raw, token, admin_id, now):
     user = json.loads(fields.get("user", "{}"))
     if user.get("id") != admin_id:
         raise PermissionError("仅管理员可访问")
+    return fields
+
+
+def verified_admin(raw, token, admin_id, now):
+    verified_admin_fields(raw, token, admin_id, now)
     return admin_id
 
 
@@ -77,6 +82,35 @@ class MiniApp:
             + "/?"
             + urlencode({"launch": self.issue(owner, "launch", 300)})
         )
+
+    def menu_session(self, raw):
+        owner = self.settings.admin_user_id
+        now = time.time()
+        fields = verified_admin_fields(raw, self.token, owner, now)
+        query_id = fields.get("query_id", "")
+        if not query_id.strip():
+            raise PermissionError("请从管理 Bot 私聊菜单重新打开交易台")
+        if fields.get("chat_type", "private") not in {"private", "sender"}:
+            raise PermissionError("交易台只允许从私聊打开")
+        if "chat" in fields:
+            chat = json.loads(fields["chat"])
+            if not isinstance(chat, dict) or chat.get("type") != "private" or chat.get("id") != owner:
+                raise PermissionError("交易台只允许从管理员私聊打开")
+        claim = hashlib.sha256(b"telegram-menu-query\0" + query_id.encode()).hexdigest()
+        session = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(session.encode()).hexdigest()
+        expires = now + 900
+        with closing(self.desk.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM stock_web_sessions WHERE expires<=?", (now,))
+            claimed = db.execute(
+                "INSERT INTO stock_web_sessions VALUES(?,?,?,?) ON CONFLICT(digest) DO NOTHING",
+                (claim, "menu_query", owner, expires),
+            ).rowcount
+            if claimed != 1:
+                raise PermissionError("本次菜单登录已使用，请关闭后从私聊菜单重新打开")
+            db.execute("INSERT INTO stock_web_sessions VALUES(?,?,?,?)", (digest, "session", owner, expires))
+        return session
 
     def consume(self, raw, purpose):
         digest = hashlib.sha256(raw.encode()).hexdigest()
@@ -200,7 +234,11 @@ class MiniApp:
                 data = json.loads(environ["wsgi.input"].read(length))
                 if not isinstance(data, dict):
                     raise ValueError("请求格式无效")
-            if route == "login" and method == "POST":
+            if route == "login" and method == "POST" and "entry" in data:
+                if data["entry"] != "menu" or set(data) != {"entry", "initData"}:
+                    raise PermissionError("菜单入口无效，请从管理员私聊重新打开")
+                value = {"session": self.menu_session(data["initData"])}
+            elif route == "login" and method == "POST":
                 owner = verified_admin(
                     data.get("initData", ""), self.token, self.settings.admin_user_id, time.time()
                 )

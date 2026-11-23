@@ -242,6 +242,9 @@ class BinanceStocksExchange(ExchangePyBase):
     async def session_market(self, symbol: str, session: str) -> Dict[str, Any]:
         return await session_limits.session_market(self, symbol, session)
 
+    async def preview_session_market(self, symbol: str, session: str) -> Dict[str, Any]:
+        return await session_limits.session_market(self, symbol, session, for_preview=True)
+
     def _require_managed_session(self, client_order_id):
         if (not self._economic_authorized or not self._account_authorized or not self._disclaimer_confirmed
                 or not self.is_trading_required or self._session_limit_guard is None

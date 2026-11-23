@@ -484,6 +484,9 @@ GRID_LIVE_BOT = "grid-live-fdusd-400"
 MODEL_HOUR_SECONDS = 3600
 V23_SIGNAL_DELAY_SECONDS = 300
 ALERT_EVIDENCE_WINDOW_SECONDS = 150
+DCA_LOSS_MECHANISMS = {"strategy_loss_breaker", "portfolio_loss_breaker"}
+DCA_PORTFOLIO_PAIRS = ("BTC-USDT", "ETH-USDT")
+DCA_TAIL_ONLY = "尾仓核验完成，本次未卖出"
 ALERT_ZONE = ZoneInfo("Asia/Taipei")
 STRATEGY_LABELS = {
     "grid": "Grid", "dca": "DCA", "grid+dca": "Grid / DCA",
@@ -543,12 +546,39 @@ def _state_section(row: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     return found if isinstance(found, Mapping) else {}
 
 
+def _alert_epoch(value: Any) -> float | None:
+    try:
+        if type(value) in (int, float):
+            return float(value) if math.isfinite(value) else None
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return stamp.timestamp() if stamp.tzinfo is not None else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _dca_reentry_funding_notice(event: Mapping[str, Any]) -> bool:
+    reason = str(event.get("reason") or "")
+    return (
+        event.get("strategy") == "dca"
+        and event.get("action") == "wait_for_reentry_verification"
+        and (reason == "insufficient_quote_budget" or reason.startswith("重入资金不足"))
+    )
+
+
+def _dca_pnl_pairs(event: Mapping[str, Any]) -> tuple[str, ...]:
+    if str(event.get("mechanism") or "").startswith("portfolio_"):
+        return DCA_PORTFOLIO_PAIRS
+    pairs = tuple(pair.strip() for pair in str(event.get("pair") or "").split(","))
+    return pairs if all(pair in DCA_PORTFOLIO_PAIRS for pair in pairs) and len(set(pairs)) == len(pairs) else ()
+
+
 class ChannelEventContext:
     """Use published execution evidence to label events from older producers."""
 
     def __init__(self, bots_path: Path, dca_state: Path) -> None:
         self.grid_state = bots_path / "instances" / GRID_LIVE_BOT / "data" / "live_grid_runtime_state.json"
         self.dca_state = dca_state / "guard_state.json"
+        self.dca_audit = dca_state / "risk_audit.jsonl"
         self.grid_hours: dict[int, dict[str, Any]] = {}
 
     def observe_grid(self, *, now: float | None = None) -> None:
@@ -583,13 +613,9 @@ class ChannelEventContext:
         for previous in sorted(self.grid_hours)[:-2]:
             self.grid_hours.pop(previous)
 
-    def annotate(self, event: dict[str, Any]) -> None:
-        try:
-            occurred = datetime.fromisoformat(str(event.get("occurred_at")).replace("Z", "+00:00"))
-            if occurred.tzinfo is None:
-                return
-            when = occurred.timestamp()
-        except (TypeError, ValueError, OverflowError, OSError):
+    def annotate(self, event: dict[str, Any], *, report: Mapping[str, Any] | None = None) -> None:
+        when = _alert_epoch(event.get("occurred_at"))
+        if when is None:
             return
         details = dict(_alert_details(event))
         if (
@@ -598,12 +624,10 @@ class ChannelEventContext:
         ):
             self._annotate_grid(event, details, when)
         elif (
-            event.get("source") == "dca-live-guard"
-            and event.get("mechanism") == "v22_weekly_buy_gate"
-            and event.get("action") in {"aggregate_gate_blocks_orders", "await_remaining_gates"}
-            and details.get("execution_applied") is True
+            event.get("source") == "dca-live-guard" and event.get("strategy") == "dca"
+            and event.get("mechanism") in RISK_NAMES
         ):
-            self._confirm_dca_permissions(event, details, when)
+            self._annotate_dca(event, details, when, report or {})
         else:
             return
         event["details"] = details
@@ -628,8 +652,39 @@ class ChannelEventContext:
         if not released:
             details["v23_data_restored"] = True
 
-    def _confirm_dca_permissions(self, event: Mapping[str, Any], details: dict[str, Any], when: float) -> None:
+    def _annotate_dca(
+        self, event: Mapping[str, Any], details: dict[str, Any], when: float, report: Mapping[str, Any],
+    ) -> None:
         observed, state = _read_notification_state(self.dca_state)
+        if (
+            event.get("mechanism") == "v22_weekly_buy_gate"
+            and event.get("action") in {"aggregate_gate_blocks_orders", "await_remaining_gates"}
+            and details.get("execution_applied") is True
+        ):
+            self._confirm_dca_permissions(event, details, when, observed, state)
+        self._dca_pnl_context(event, details, when, state)
+
+        if _dca_reentry_funding_notice(event):
+            recovery = self._dca_audit_recovery(event, when, "recoverable_reentry_wait")
+            funding = _state_section(recovery, "reentry_capital")
+            checked = _alert_epoch(funding.get("observed_at"))
+            if (
+                funding.get("healthy") is True and funding.get("buy_ready") is False
+                and funding.get("reason") == "insufficient_quote_budget"
+                and checked is not None and 0 <= when - checked <= ALERT_EVIDENCE_WINDOW_SECONDS
+            ):
+                details["dca_reentry_funding"] = {
+                    key: funding.get(key) for key in ("free_quote", "required_quote", "required_with_buffer")
+                }
+        if event.get("action") == "recoverable_exit_complete" and event.get("transition") in {"EXIT_COMPLETE", "COOLDOWN"}:
+            recovery = self._dca_audit_recovery(event, when, "recoverable_exit_complete")
+            if self._dca_verified_no_fill_tail(event, recovery, report):
+                details["dca_exit_tail_only"] = True
+
+    @staticmethod
+    def _confirm_dca_permissions(
+        event: Mapping[str, Any], details: dict[str, Any], when: float, observed: float, state: Mapping[str, Any],
+    ) -> None:
         aggregate = _state_section(state, "gate_aggregate")
         row = _state_section(_state_section(aggregate, "bots"), str(event.get("bot")))
         same_update = (
@@ -641,6 +696,116 @@ class ChannelEventContext:
             and row.get("sell_enabled") is details.get("effective_sell_enabled")
         )
         details["execution_applied"] = row.get("controller_applied") if same_update else None
+
+    @staticmethod
+    def _dca_pnl_context(
+        event: Mapping[str, Any], details: dict[str, Any], when: float, state: Mapping[str, Any],
+    ) -> None:
+        pairs = _dca_pnl_pairs(event)
+        if not pairs:
+            return
+        bots = _state_section(state, "bots")
+        recent = {}
+        for name, bot in bots.items():
+            if not isinstance(bot, Mapping) or bot.get("pair") not in pairs:
+                continue
+            if len(pairs) == 1 and event.get("bot") and name != event["bot"]:
+                continue
+            snapshot = _state_section(bot, "latest")
+            at = _alert_epoch(snapshot.get("observed_at"))
+            raw = _alert_decimal(snapshot.get("raw_pnl_quote"))
+            window = _alert_decimal(snapshot.get("pnl_quote"))
+            if (
+                at is not None and abs(at - when) <= ALERT_EVIDENCE_WINDOW_SECONDS
+                and snapshot.get("reconciliation_status") == "RECONCILED"
+                and snapshot.get("equity_source") == "cash_plus_strategy_owned_inventory_mtm_v1"
+                and raw is not None and window is not None
+            ):
+                if bot["pair"] in recent:
+                    return
+                recent[bot["pair"]] = (at, raw, window)
+        if set(recent) == set(pairs):
+            details["dca_pnl_snapshot"] = {
+                "observed_at": max(recent[pair][0] for pair in pairs),
+                "cumulative_quote": str(sum(recent[pair][1] for pair in pairs)),
+                "window_quote": str(sum(recent[pair][2] for pair in pairs)),
+            }
+
+    def _dca_audit_recovery(
+        self, event: Mapping[str, Any], when: float, audit_event: str,
+    ) -> Mapping[str, Any]:
+        if not event.get("bot") or not event.get("correlation_id"):
+            return {}
+        try:
+            with self.dca_audit.open("rb") as stream:
+                offset = max(0, os.fstat(stream.fileno()).st_size - 1024 * 1024)
+                stream.seek(offset)
+                if offset and stream.read(1) != b"\n":
+                    stream.readline()
+                lines = stream.read().splitlines()
+        except OSError:
+            return {}
+        for line in reversed(lines):
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(item, Mapping) or item.get("event") != audit_event or item.get("bot") != event["bot"]:
+                continue
+            stamp = _alert_epoch(item.get("timestamp"))
+            recovery = _state_section(item, "recovery")
+            if (
+                stamp is not None and 0 <= when - stamp <= 3
+                and str(recovery.get("triggered_at")) == event["correlation_id"]
+                and (not event.get("pair") or item.get("pair") == event["pair"])
+                and (audit_event != "recoverable_reentry_wait" or item.get("reason") == event.get("reason"))
+            ):
+                return recovery
+        return {}
+
+    @staticmethod
+    def _dca_verified_no_fill_tail(
+        event: Mapping[str, Any], recovery: Mapping[str, Any], report: Mapping[str, Any],
+    ) -> bool:
+        verification = _state_section(recovery, "exit_verification")
+        if (
+            _state_section(recovery, "last_flatten_result").get("status") != "dust"
+            or recovery.get("exit_order_attempts") != 0
+            or recovery.get("last_exit_fill") or _state_section(recovery, "execution").get("last_fill")
+            or not all(verification.get(key) is True for key in (
+                "order_verified", "trade_verified", "balance_verified", "runtime_verified",
+                "residual_below_exchange_minimum",
+            ))
+        ):
+            return False
+        beginning = _alert_epoch(recovery.get("triggered_at"))
+        completed = _alert_epoch(recovery.get("exit_completed_at"))
+        window = _state_section(report, "window")
+        start = _alert_epoch(window.get("start_at_epoch"))
+        end = _alert_epoch(window.get("end_at_epoch"))
+        if None in (beginning, completed, start, end) or not start <= beginning <= completed <= end:
+            return False
+        bots = report.get("bots")
+        if not isinstance(bots, list):
+            return False
+        for bot in bots:
+            if not isinstance(bot, Mapping) or (
+                bot.get("bot_name"), bot.get("trading_pair")
+            ) != (event.get("bot"), event.get("pair")):
+                continue
+            trades = _state_section(bot, "trades")
+            fills = trades.get("fills_7d")
+            if (
+                bot.get("database_available") is not True
+                or _state_section(bot, "position").get("reconciliation_status") != "RECONCILED"
+                or trades.get("truncated") is not False or not isinstance(fills, list)
+            ):
+                return False
+            times = [_alert_epoch(fill.get("timestamp")) for fill in fills if isinstance(fill, Mapping)]
+            return len(times) == len(fills) and all(
+                at is not None and not beginning - 1 <= at <= completed + 1 for at in times
+            )
+        return False
 
 
 def _alert_time(value: Any) -> str:
@@ -760,12 +925,18 @@ def explain_event(event: Mapping[str, Any]) -> str:
     if transition == "EXITING":
         return "普通交易已暂停。系统正在撤单、核对成交并处理剩余可卖持仓。"
     if transition == "EXIT_COMPLETE":
+        if details.get("dca_exit_tail_only") is True:
+            if event.get("phase_to") == "LATCHED":
+                return "普通交易继续暂停，等待人工复核。"
+            return "恢复普通交易还需通过后续检查。"
         if event.get("phase_to") == "LATCHED":
             return "已确认没有剩余可卖持仓。普通交易继续暂停，等待人工复核。"
         return "已确认没有剩余可卖持仓。恢复普通交易还需通过后续检查。"
     if transition == "COOLDOWN":
         return "普通交易继续暂停，冷却结束后再检查是否可恢复。"
     if transition == "REENTRY":
+        if _dca_reentry_funding_notice(event):
+            return "普通交易继续暂停。"
         if action == "recoverable_reentry_leg_filled":
             return "恢复持仓的买单已有成交，整个组合仍在核对，普通交易继续暂停。"
         if event.get("requires_manual_action"):
@@ -815,6 +986,10 @@ def _risk_title(event: Mapping[str, Any]) -> str:
         label = "时段限制已解除"
     elif transition == "ACTION_FAILED" and action == "recoverable_exit_manual_intervention":
         label = "清仓未完成，需人工核对"
+    elif transition == "EXIT_COMPLETE" and details.get("dca_exit_tail_only") is True:
+        label = DCA_TAIL_ONLY
+    elif transition == "REENTRY" and _dca_reentry_funding_notice(event):
+        label = "重入资金不足"
     return f"{name} · {label}"
 
 
@@ -849,6 +1024,11 @@ def _risk_measurements(event: Mapping[str, Any]) -> str:
             f"阈值 {threshold:.2%}" if threshold is not None else "",
         ) if part)
     if mechanism.endswith("_loss_breaker"):
+        if event.get("strategy") == "dca" and mechanism in DCA_LOSS_MECHANISMS:
+            if threshold is None:
+                match = re.search(r"<=\s*(-\d+(?:\.\d+)?)\s+USDT\s*$", str(event.get("reason") or ""))
+                threshold = _alert_decimal(match.group(1)) if match else None
+            return f"亏损限额 {abs(threshold):.2f} USDT" if threshold is not None else ""
         return "，".join(part for part in (
             f"触发时净损益 {trigger:.4f} {quote}".rstrip() if trigger is not None else "",
             f"亏损限额 {abs(threshold):.4f} {quote}".rstrip() if threshold is not None else "",
@@ -856,15 +1036,52 @@ def _risk_measurements(event: Mapping[str, Any]) -> str:
     return ""
 
 
+def _dca_pnl_lines(event: Mapping[str, Any], details: Mapping[str, Any]) -> list[str]:
+    snapshot = _state_section(details, "dca_pnl_snapshot")
+    cumulative = _alert_decimal(snapshot.get("cumulative_quote"))
+    risk = _alert_decimal(event.get("trigger_value")) if event.get("mechanism") in DCA_LOSS_MECHANISMS else None
+    timing = "触发时" if risk is not None else "账本时点"
+    if risk is None:
+        risk = _alert_decimal(snapshot.get("window_quote"))
+    scope = "组合，" if len(_dca_pnl_pairs(event)) == 2 else ""
+    cumulative_text = f"{cumulative:+.2f} USDT" if cumulative is not None else "暂无可核对数据"
+    risk_text = f"{risk:+.4f} USDT" if risk is not None else "暂无可核对数据"
+    lines = [
+        f"累计实际盈亏（{scope}扣费后含持仓估值） {cumulative_text}",
+        f"本轮风控盈亏（{scope}{timing}） {risk_text}",
+    ]
+    at = _alert_time(snapshot.get("observed_at"))
+    if at:
+        lines.append(f"账本截至 {at} 台北时间")
+    return lines
+
+
+def _dca_funding_line(details: Mapping[str, Any]) -> str:
+    evidence = _state_section(details, "dca_reentry_funding")
+    free = _alert_decimal(evidence.get("free_quote"))
+    planned = _alert_decimal(evidence.get("required_quote"))
+    buffered = _alert_decimal(evidence.get("required_with_buffer"))
+    required = buffered if buffered is not None and buffered > 0 else planned
+    if free is None or required is None or not 0 <= free < required:
+        return "当时的可用金额和所需金额待核对。"
+    hint = f"（含缓冲，计划额度 {planned:.2f} USDT）" if planned is not None and required > planned else ""
+    return f"实际可用 {free:.2f} USDT，所需 {required:.2f} USDT{hint}"
+
+
 def _risk_message(event: Mapping[str, Any]) -> list[str]:
     details = _alert_details(event)
     transition = event.get("transition")
     mechanism = event.get("mechanism")
     lines = [_alert_header(event, _risk_title(event)), explain_event(event)]
+    funding_notice = _dca_reentry_funding_notice(event)
+    if funding_notice:
+        lines.append(_dca_funding_line(details))
+    if event.get("strategy") == "dca" and mechanism in RISK_NAMES:
+        lines.extend(_dca_pnl_lines(event, details))
     measurement = _risk_measurements(event)
     if measurement:
         lines.append(measurement)
-    if transition in {"TRIGGERED", "EXIT_DELAY", "ACTION_FAILED", "LATCHED", "REENTRY"}:
+    if not funding_notice and transition in {"TRIGGERED", "EXIT_DELAY", "ACTION_FAILED", "LATCHED", "REENTRY"}:
         reason = _alert_reason(event.get("reason"))
         if reason:
             lines.append(reason)
@@ -873,6 +1090,8 @@ def _risk_message(event: Mapping[str, Any]) -> list[str]:
     if elapsed is not None and transition in {"EXIT_DELAY", "ACTION_FAILED"}:
         lines.append(f"已 {elapsed:.0f} 秒未见清仓进展。")
     if transition in {"COOLDOWN", "EXIT_COMPLETE"}:
+        if transition == "COOLDOWN" and details.get("dca_exit_tail_only") is True:
+            lines.append(f"{DCA_TAIL_ONLY}。")
         manually_held = event.get("phase_to") == "LATCHED" or mechanism == "cumulative_risk_budget"
         cooldown = _alert_time(details.get("cooldown_until"))
         if cooldown and not manually_held:

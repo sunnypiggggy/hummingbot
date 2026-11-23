@@ -102,8 +102,8 @@ class StocksClient(JsonClient):
         path = "/stocks/" + route
         if operation == "get":
             return self.request("GET", path + "/" + quote(value, safe=""))
-        if operation in {"stop", "resume", "cancel"}:
-            control = {"id": operation_id} if operation in {"stop","resume"} else {}
+        if operation in {"stop", "resume", "close", "cancel"}:
+            control = {"id": operation_id} if operation != "cancel" else {}
             return self.request("POST", path + "/" + quote(value, safe="") + "/" + operation, control)
         if operation not in {"preview", "confirm"}:
             raise ValueError("未知的 24 小时意向操作")

@@ -72,7 +72,7 @@ def require_limit(market, side, quantity, price):
         raise ValueError("Order notional violates exchange limits")
 
 
-async def session_market(exchange, symbol, session):
+async def session_market(exchange, symbol, session, *, for_preview=False):
     from stocks_runtime.market_calendar import xnys_market_state
 
     symbol = str(symbol).upper()
@@ -99,7 +99,14 @@ async def session_market(exchange, symbol, session):
             result["overnight_supported"] = True
         if session == "24H" and result["overnight_supported"] is not True:
             raise PermissionError("24H trading is not confirmed for this symbol")
-        require_session(exchange, result, now_ms())
+        reference_only = False
+        try:
+            require_session(exchange, result, now_ms())
+        except PermissionError as exc:
+            if not for_preview:
+                raise
+            reference_only = True
+            result["reason"] = str(exc)
         status = str(rule.get("tradingStatus", rule.get("status", "TRADING"))).upper()
         active = {"TRADING", "ACTIVE", "NORMAL", "TRADING_RESUMED"}
         if status not in active or exchange._trading_status.get(symbol) not in active:
@@ -141,6 +148,17 @@ async def session_market(exchange, symbol, session):
         # origin time is absent the request start bounds its age conservatively.
         origin = quote.get("T")
         quote_at = int(number(origin, "quote timestamp")) if origin is not None else started - 5000
+        if for_preview:
+            try:
+                require_session(exchange, result, received)
+                require_quote({**result, "quote_at_ms": quote_at}, received)
+            except PermissionError as exc:
+                reference_only = True
+                result["reason"] = str(exc)
+            if reference_only:
+                if 0 <= received - quote_at <= constants.QUOTE_STALE_SECONDS * 1000:
+                    result.update(reference_ask=ask, reference_quote_at_ms=quote_at)
+                return result
         result.update(bid=bid, ask=ask, quote_at_ms=quote_at, received_at_ms=received,
                       quote_source="BINANCE_REST_BBO", min_price=ask * down, max_price=bid * up)
         require_session(exchange, result, received)

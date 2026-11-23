@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from stocks_runtime.auth import auth_user
-from stocks_runtime.executor_config import equity_fee_reserve
+from stocks_runtime.executor_config import equity_fee_reserve, session_round_owner
 from stocks_runtime.ledger import LedgerConflict, LedgerLimitExceeded, LedgerUnavailable
 from hummingbot.connector.exchange.binance_stocks.binance_stocks_constants import QUOTE_STALE_SECONDS
 from stocks_runtime.session_orders import amount_text, common_increment, order_quantity
@@ -57,6 +57,7 @@ def initial_progress():
         "stop_buys": False,
         "buy_paused": False,
         "exiting": False,
+        "force_close": False,
         "qty": "0",
         "buy_cost": "0",
         "sale_net": "0",
@@ -134,6 +135,7 @@ def projection(terms, progress, book=None, *, preview=False):
     book = book or {}
     reconciling = progress.get("state") == "RECONCILING"
     finished = progress.get("state") == "COMPLETED"
+    force_close = bool(progress.get("force_close"))
     stamp = book.get("quote_at_ms")
     now = time.time_ns() // 1_000_000
     usable = bool(not finished and not reconciling and book.get("eligible")
@@ -141,10 +143,17 @@ def projection(terms, progress, book=None, *, preview=False):
                   and decimal(book["ask"]) >= decimal(book["bid"]) > 0 and stamp is not None
                   and 0 <= now - stamp <= QUOTE_STALE_SECONDS * 1000 and now < (book.get("session_close_ms") or 0))
     rules = {**progress.get("projection_rules", {}), **{k: v for k, v in book.items() if v is not None}}
+    reference = book.get("reference_ask") if preview and not usable else None
+    reference_at = book.get("reference_quote_at_ms") if reference is not None else None
+    if reference is not None and terms["session"] == "RTH":
+        rules["phase"] = "MARKET_OPEN"
     tick = common_increment(decimal(rules["tick_size"]), CENT) if rules.get("tick_size") else None
     children = progress.get("children", [])
     sells = [c for c in children if c["side"] == "SELL"]
     live_sell = next((c for c in reversed(sells) if c["state"] not in TERMINAL), None)
+    displayed_sell = live_sell
+    if force_close and live_sell and (not live_sell.get("force_close") or not live_sell.get("exchange_order_id")):
+        displayed_sell = None
     sold = sum((decimal(c["cumulative_base"]) for c in sells), ZERO)
     sell_fees = sum((decimal(c["cumulative_fee"]) for c in sells), ZERO)
     net = sum((decimal(c["cumulative_quote"]) for c in sells), ZERO) - sell_fees
@@ -153,8 +162,9 @@ def projection(terms, progress, book=None, *, preview=False):
     buy_permission = book.get("tradability") in {"BUY", "BUY_SELL", "BOTH", "ALL"}
     sell_permission = book.get("tradability") in {"SELL", "BUY_SELL", "BOTH", "ALL"}
     levels = progress.get("levels", [])
-    if preview and usable and buy_permission and tick and book.get("ask"):
-        levels = indicative_levels(terms, decimal(book["ask"]), tick)
+    preview_ask = book.get("ask") if preview and usable else reference
+    if preview_ask and buy_permission and tick:
+        levels = indicative_levels(terms, decimal(preview_ask), tick)
     if not levels:
         levels = [{"price": None, "budget": terms["add_amount"] if i else terms["first_amount"]}
                   for i in range(terms["adds"] + 1)]
@@ -204,18 +214,22 @@ def projection(terms, progress, book=None, *, preview=False):
             except ValueError:
                 can_estimate = False
         rows.append(dict(index=index, buy_price=price, budget=amount_text(budget), status=status, basis=basis,
-                         filled_qty=amount_text(filled), break_even=break_even, target=target))
+                         trigger_drop_pct=terms["first_drop"] + index * terms["spacing"],
+                         filled_qty=amount_text(filled), break_even=break_even, target=None if force_close else target))
     qty = bought-sold
     break_even, target = exits(bought, spent, qty, net, live_sell)
     return dict(levels=rows, anchor=progress.get("anchor"), next=next_buy, eligible=usable,
                 bid=amount_text(decimal(book["bid"])) if usable and sell_permission else None,
                 ask=amount_text(decimal(book["ask"])) if usable and buy_permission else None,
+                reference_ask=amount_text(decimal(reference)) if reference is not None and buy_permission else None,
+                reference_quote_at_ms=reference_at if buy_permission else None,
                 quote_at_ms=stamp if usable else None, quote_source=book.get("quote_source") if usable else None,
                 phase=book.get("phase"), reason=progress.get("reason") or book.get("reason"),
                 accounting_verified=not reconciling and qty >= 0,
                 qty=amount_text(qty) if qty >= 0 else None, buy_cost=amount_text(spent), buy_fees=amount_text(buy_fees),
-                sale_net=amount_text(net), sell_fees=amount_text(sell_fees), break_even=break_even, target=target,
-                locked_exit_price=live_sell["price"] if live_sell else None)
+                sale_net=amount_text(net), sell_fees=amount_text(sell_fees), break_even=break_even,
+                target=None if force_close else target, force_close=force_close,
+                locked_exit_price=displayed_sell["price"] if displayed_sell else None)
 
 
 class SessionRounds:
@@ -255,7 +269,7 @@ class SessionRounds:
 
     def _response(self, terms, progress):
         book = self.books.get((terms["symbol"], terms["session"]))
-        return {**terms, **progress, "projection": projection(terms, progress, book)}
+        return {**terms, **progress, "force_close": bool(progress.get("force_close")), "projection": projection(terms, progress, book)}
 
     async def list(self, state, cursor, limit):
         if cursor and not await self.ledger._pool.fetchval(f"SELECT 1 FROM {self.table} WHERE id=$1", cursor):
@@ -270,9 +284,9 @@ class SessionRounds:
         return {"rows": [self._response(*self._decode(row)) for row in rows[:limit]],
                 "next_cursor": rows[limit-1]["id"] if len(rows)>limit else None}
 
-    async def _save(self, key, progress):
+    async def _save(self, key, progress, db=None):
         progress["revision"] = progress.get("revision", 0) + 1
-        await self.ledger._pool.execute(
+        await (db if db is not None else self.ledger._pool).execute(
             f"UPDATE {self.table} SET progress=$2::jsonb,completed=$3 WHERE id=$1",
             key,
             json.dumps(progress),
@@ -294,6 +308,31 @@ class SessionRounds:
             if inserted:
                 await self._step(terms["id"])
         return await self.get(terms["id"])
+
+    async def close(self, key, operation_id):
+        async with self.lock:
+            _, progress = await self._load(key)
+            operations = progress.setdefault("operations", {})
+            previous = operations.get(operation_id)
+            if previous is not None and previous != "close":
+                raise LedgerConflict("该操作编号已用于其他指令")
+            if previous is None:
+                operations[operation_id] = "close"
+                if progress.get("force_close") or progress["state"] == "COMPLETED":
+                    await self._save(key, progress)
+                else:
+                    # Serialize with any active delivery. Freeze all earlier children
+                    # and the user's instruction atomically before releasing the worker.
+                    async with self.orders.lock:
+                        progress.update(force_close=True, stop_buys=True, exiting=True, buy_paused=False,
+                                        force_close_at_ms=time.time_ns() // 1_000_000,
+                                        target_price=None, next_buy_price=None, next_budget=None,
+                                        state="EXITING", reason="已停止买入，正在核实本轮可卖股数")
+                        async with self.ledger._pool.acquire() as db, db.transaction():
+                            await self.orders.request_round_cancellations(key, db)
+                            await self._save(key, progress, db)
+                    await self._step(key)
+        return await self.get(key)
 
     async def stop(self, key, operation_id):
         async with self.lock:
@@ -369,7 +408,9 @@ class SessionRounds:
             snapshot = await self.orders.snapshot(*cache_key)
         except Exception:
             self.books.pop(cache_key, None)
-            raise
+            if not progress.get("force_close"):
+                raise
+            snapshot = {"eligible": False, "reason": "等待可核实的卖出盘口"}
         self.books[cache_key] = snapshot
         market = snapshot if snapshot.get("eligible") else None
         day = date.fromisoformat(str(market["trading_date"])).isoformat() if market else None
@@ -381,13 +422,16 @@ class SessionRounds:
                 return
         for child in progress["children"]:
             previous_state = child["state"]
-            if previous_state not in TERMINAL or (rollover and child.get("registered")):
+            if previous_state not in TERMINAL or (rollover or progress.get("force_close")) and child.get("registered"):
                 if not await self._sync_child(progress, child):
                     return
                 buy_just_finished |= (
                     previous_state not in TERMINAL and child["state"] in TERMINAL and child["side"] == "BUY"
                 )
             if child["state"] not in TERMINAL:
+                if active is not None:
+                    progress.update(state="RECONCILING", reason="本轮有多笔未终结委托，等待核对")
+                    return
                 active = child
             base, gross, paid = (
                 decimal(child[f]) for f in ("cumulative_base", "cumulative_quote", "cumulative_fee")
@@ -405,6 +449,11 @@ class SessionRounds:
         progress.update(qty=str(qty), buy_cost=str(spent), sale_net=str(proceeds))
         if day:
             progress["verified_day"] = day
+        if progress.get("force_close") and (not active or active.get("force_close")):
+            owned = await self.ledger.managed_total(session_round_owner(terms["id"]), symbol)
+            if owned != qty:
+                progress.update(state="RECONCILING", reason="本轮成交余量与专属库存不一致，等待核对")
+                return
         if (progress["exiting"] or progress["stop_buys"]) and not active and not qty:
             progress.update(
                 state="COMPLETED",
@@ -416,7 +465,10 @@ class SessionRounds:
             )
             return
         if progress["stop_buys"] and active and active["side"] == "BUY":
-            await self._cancel_buy(progress, active)
+            await self._cancel_child(progress, active)
+            return
+        if progress.get("force_close"):
+            await self._liquidate(terms, progress, active, last, qty, market, day)
             return
         if not market:
             progress["reason"] = snapshot.get("reason") or "等待合资格时段与新鲜盘口"
@@ -468,7 +520,7 @@ class SessionRounds:
             return
         if active:
             if active["side"] == "BUY" and progress["exiting"]:
-                await self._cancel_buy(progress, active)
+                await self._cancel_child(progress, active)
             elif active["state"] == "PREPARED":
                 await self._dispatch_prepared(terms, progress, active, day)
             else:
@@ -495,6 +547,58 @@ class SessionRounds:
         self._choose_next_buy(
             terms, progress, day, ask, observed, buy_allowed, decimal(market["min_notional"])
         )
+
+    async def _liquidate(self, terms, progress, active, last, qty, market, day):
+        progress.update(state="EXITING", target_price=None)
+        if active and not active.get("force_close"):
+            await self._cancel_child(progress, active)
+            return
+        if active and decimal(active["size"]) - decimal(active["cumulative_base"]) > qty:
+            await self._cancel_child(progress, active)
+            progress["reason"] = "清仓委托余量超过最新核实股数，撤余后重新核对"
+            return
+        if active and active["state"] != "PREPARED":
+            progress["reason"] = "按原清仓委托跟踪已成交股数及余量"
+            return
+        if not market or market.get("tradability") not in {"SELL", "ALL", "BUY_SELL", "BOTH"}:
+            progress["reason"] = "等待允许卖出的交易时段和有效买一"
+            return
+        now = time.time_ns() // 1_000_000
+        observed = market.get("quote_at_ms")
+        if (observed is None or observed < max(progress["force_close_at_ms"], market.get("session_open_ms") or 0)
+                or not 0 <= now - observed <= QUOTE_STALE_SECONDS * 1000
+                or now >= (market.get("session_close_ms") or market.get("day_close_ms") or 0)):
+            progress["reason"] = "等待清仓确认后的新鲜买一"
+            return
+        if not active and last and last.get("force_close") and day <= last["day"] and last["state"] in {"REJECTED","EXPIRED"}:
+            reason = last.get("reason") or "本交易日的清仓委托已终结"
+            progress["reason"] = f"{reason}。下一交易日核实剩余股数并重新定价"
+            return
+        if not active and last and last.get("force_close") and observed <= last["prepared_quote_ms"]:
+            progress["reason"] = "等待下一笔新鲜买一为剩余股份定价"
+            return
+        bid, ask = decimal(market["bid"]), decimal(market["ask"])
+        tick = common_increment(decimal(market["tick_size"]), CENT)
+        if bid <= 0 or ask < bid or tick <= 0:
+            progress["reason"] = "暂未取得有效双边盘口或最小价位"
+            return
+        price = aligned(bid, tick, ROUND_DOWN)
+        if price <= 0:
+            progress["reason"] = "买一低于可提交的最小价位"
+            return
+        if active:
+            if active["day"] == day and (now - active["prepared_quote_ms"] > QUOTE_STALE_SECONDS*1000
+                                         or decimal(active["price"]) > price):
+                # No session order exists for PREPARED. Save its refreshed limit
+                # first so restart recovers exactly the parameters to dispatch.
+                active.update(price=str(price), prepared_quote_ms=observed)
+                progress["reason"] = "已更新待提交清仓单的买一限价"
+                return
+            await self._dispatch_prepared(terms, progress, active, day)
+            return
+        self._prepare(terms, progress, day, "SELL", None, qty, price, observed)
+        progress["children"][-1].update(force_close=True, prepared_quote_ms=observed)
+        progress["reason"] = "已按新鲜买一确定本轮清仓限价，提交前复核库存与盘口"
 
     def _choose_next_buy(self, terms, progress, day, ask, observed, buy_allowed, min_notional):
         for n, level in enumerate(progress["levels"]):
@@ -549,6 +653,10 @@ class SessionRounds:
             # A registration preceding an ambiguous response is always reconciled by its original ID.
             if await self.child_record(active["id"]) is None:
                 active["state"] = "REJECTED"
+                if active.get("force_close"):
+                    active["reason"] = str(exc)[:200]
+                    progress.update(state="EXITING", reason=active["reason"])
+                    return
                 progress.update(state="PAUSED", buy_paused=True, reason=str(exc)[:200])
                 info = getattr(exc, "context", {})
                 if getattr(exc, "code", "") == "资金不足" and "available" in info:
@@ -601,15 +709,17 @@ class SessionRounds:
             progress.update(
                 state="PAUSED", buy_paused=True, reason=order.get("reason") or "子单未完成，买入已暂停"
             )
+        if child.get("force_close") and state in TERMINAL and order.get("reason"):
+            child["reason"] = str(order["reason"])[:200]
         child.update(state=state, **{field: str(decimal(value)) for field, value in zip(fields, totals)})
         return True
 
-    async def _cancel_buy(self, progress, child):
+    async def _cancel_child(self, progress, child):
         if child["state"] == "PREPARED":
             child["state"] = "CANCELED"
         elif child["state"] != "CANCEL_PENDING":
             await self.orders.cancel(child["id"])
-        progress["reason"] = "核实买单最终成交及费用后处理剩余股份"
+        progress["reason"] = "等待原委托撤余并核实最终成交和费用"
 
     @staticmethod
     def _prepare(terms, progress, day, side, level, size, price, observed):
@@ -667,7 +777,7 @@ async def preview_round(terms: RoundTerms, request: Request):
     state = request.app.state
     await check_round_access(state, terms.symbol)
     try:
-        market = await state.stocks_session_orders.snapshot(terms.symbol, terms.session)
+        market = await state.stocks_session_orders.preview_snapshot(terms.symbol, terms.session)
     except (LedgerUnavailable, OSError, TimeoutError) as exc:
         raise HTTPException(503, "无法核实股票交易资格") from exc
     if terms.session == "24H" and market.get("overnight_supported") is False:
@@ -724,6 +834,17 @@ async def round_status(key: str, request: Request):
 
 class RoundOperation(BaseModel):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
+
+
+@router.post("/{key}/close")
+async def close_round(key: str, operation: RoundOperation, request: Request):
+    require_live(request)
+    try:
+        return await round_service(request).close(key, operation.id)
+    except KeyError as exc:
+        raise HTTPException(404, "单轮策略不存在") from exc
+    except LedgerConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/{key}/stop")

@@ -92,13 +92,44 @@ async def test_confirm_handler_leaves_first_eligible_book_for_persisted_round():
         stocks_policy=SimpleNamespace(new_risk_ready=lambda: True),
         stocks_ledger=SimpleNamespace(whitelist_entry=AsyncMock(return_value={"enabled": True})),
         stocks_session_rounds=service,
-        stocks_session_orders=SimpleNamespace(snapshot=book),
+        stocks_session_orders=SimpleNamespace(preview_snapshot=book),
     )
     request = SimpleNamespace(app=SimpleNamespace(state=state), headers={"X-Stock-Expected-Mode": "LIVE"})
     assert (await preview_round(terms, request))["indicative_ask"] == "103"
     await submit_round(terms, request)
     assert book.await_count == 1
     service.confirm.assert_awaited_once_with(values)
+
+
+@pytest.mark.asyncio
+async def test_regular_strategy_preview_calculates_ladder_with_non_executable_reference():
+    _, _, values, _ = scenario()
+    terms = RoundTerms(**{**values, "session": "RTH"})
+    stamp = time.time_ns() // 1_000_000
+    book = {
+        "eligible": False, "phase": "OVERNIGHT", "tradability": "BUY_SELL",
+        "reference_ask": "100", "reference_quote_at_ms": stamp,
+        "tick_size": "0.01", "step_size": "0.000001", "min_qty": "0.000001",
+        "min_notional": "5", "fractional": True, "fractional_extended": False,
+    }
+    state = SimpleNamespace(
+        stocks_settings=SimpleNamespace(mode="LIVE"),
+        stocks_policy=SimpleNamespace(new_risk_ready=lambda: True),
+        stocks_ledger=SimpleNamespace(whitelist_entry=AsyncMock(return_value={"enabled": True})),
+        stocks_session_orders=SimpleNamespace(preview_snapshot=AsyncMock(return_value=book)),
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    preview = await preview_round(terms, request)
+    chart = preview["projection"]
+    assert preview["indicative_ask"] is None and preview["anchor"] is None
+    assert chart["bid"] is None and chart["eligible"] is False and chart["quote_at_ms"] is None
+    assert chart["reference_ask"] == "100" and chart["reference_quote_at_ms"] == stamp
+    assert [Decimal(row["buy_price"]) for row in chart["levels"]] == [98, 95, 92]
+    assert all(Decimal(row["target"]) > Decimal(row["break_even"]) for row in chart["levels"])
+    state.stocks_session_orders.preview_snapshot.return_value = {"eligible": False}
+    missing = (await preview_round(terms, request))["projection"]
+    assert [row["trigger_drop_pct"] for row in missing["levels"]] == [2, 5, 8]
+    assert missing["reference_ask"] is None and all(row["target"] is None for row in missing["levels"])
 
 
 @pytest.mark.asyncio
@@ -192,3 +223,56 @@ def test_projection_uses_actual_buys_prior_sales_and_only_incremental_fee_on_act
     p["state"] = "RECONCILING"
     pending = projection(terms,p,book)
     assert [pending[k] for k in ("bid","ask","break_even","target","next")] == [None]*5
+
+
+@pytest.mark.asyncio
+async def test_force_waits_for_buy_cancel_final_and_permitted_fresh_bid(monkeypatch):
+    from stocks_runtime import session_rounds
+    now = 100_000
+    monkeypatch.setattr(session_rounds, "time", SimpleNamespace(time_ns=lambda: now * 1_000_000))
+    rounds, venue, terms, p = scenario()
+    await rounds.evaluate(terms, p)
+    venue.book.update(quote_at_ms=1100, ask="98", bid="97")
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    buy = venue.records[venue.posts[0]["id"]]
+    buy.update(state="UNKNOWN", cumulative_base=".4", cumulative_quote="39", cumulative_fee=".35")
+    p.update(force_close=True, force_close_at_ms=90_000, exiting=True, stop_buys=True, target_price=None)
+    rounds.ledger.managed_total = AsyncMock(return_value=Decimal(".6"))
+    await rounds.evaluate(terms, p)
+    assert p["state"] == "RECONCILING" and len(venue.posts) == 1
+    buy["state"] = "PARTIALLY_FILLED"
+    venue.book["eligible"] = False
+    await rounds.evaluate(terms, p)
+    assert venue.cancels == [venue.posts[0]["id"]] and len(p["children"]) == 1
+    buy.update(state="CANCELED", accounting_verified=False, cumulative_base=".6", cumulative_quote="58.8")
+    await rounds.evaluate(terms, p)
+    assert p["state"] == "RECONCILING"
+    buy["accounting_verified"] = True
+    await rounds.evaluate(terms, p)
+    assert Decimal(p["qty"]) == Decimal(".6") and p["state"] == "EXITING"
+    venue.book.update(eligible=True, quote_at_ms=89_999, session_close_ms=199_000, bid="84.127", ask="84.14")
+    await rounds.evaluate(terms,p)
+    venue.book.update(quote_at_ms=99_999, tradability="BUY")
+    await rounds.evaluate(terms,p)
+    assert len(p["children"]) == 1 and len(venue.posts) == 1
+    venue.book["tradability"] = "SELL"
+    rounds.ledger.managed_total.return_value = Decimal(".25")
+    await rounds.evaluate(terms,p)
+    assert p["state"] == "RECONCILING" and len(p["children"]) == 1
+    rounds.ledger.managed_total.return_value = Decimal(".6")
+    await rounds.evaluate(terms,p)
+    child = p["children"][-1]
+    assert child["force_close"] and Decimal(child["price"]) == Decimal("84.12")
+    await rounds.evaluate(terms,p)
+    assert len(venue.posts) == 2 and Decimal(venue.posts[-1]["shares"]) == Decimal(".6")
+
+
+@pytest.mark.asyncio
+async def test_force_can_finish_without_an_order_or_quote():
+    rounds,venue,terms,p = scenario()
+    p.update(force_close=True, force_close_at_ms=0, exiting=True, stop_buys=True)
+    venue.snapshot = AsyncMock(side_effect=TimeoutError())
+    rounds.ledger.managed_total = AsyncMock(return_value=Decimal(0))
+    await rounds.evaluate(terms,p)
+    assert p["state"] == "COMPLETED" and not venue.posts and not venue.cancels

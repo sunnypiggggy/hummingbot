@@ -5,6 +5,8 @@ import asyncio
 import time
 from decimal import Decimal
 
+from stocks_runtime.account_costs import account_quote_symbol
+
 
 class LiveStocksAccount:
     max_age_ms = 30_000
@@ -67,7 +69,7 @@ class LiveStocksAccount:
         for row in snapshot["items"]:
             if not row["total"]:
                 continue
-            price = prices.get(row["symbol"])
+            price = prices.get(account_quote_symbol(row["symbol"]))
             if not price or not price.is_finite() or price <= 0:
                 self.valuation = None
                 return

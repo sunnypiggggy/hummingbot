@@ -68,6 +68,46 @@ class FakeRuntime:
         return {"status": "PENDING", "executor_id": p["id"]}
 
 
+def test_strategy_force_close_needs_explicit_confirmation_and_tracks_the_original_operation(system):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    current = {"id": "round-force-test", "symbol": "MU", "session": "24H", "state": "BUYING", "qty": "0.5"}
+    calls = []
+
+    def endpoint(action, operation, value, *, operation_id=None):
+        assert action == "session_round"
+        if operation == "preview":
+            return dict(allowed=True)
+        if operation in {"confirm", "get"}:
+            return dict(current)
+        assert operation == "close" and value == current["id"] and operation_id
+        calls.append(operation_id)
+        current.update(operations={operation_id: "close"}, force_close=True, state="EXITING")
+        raise ServiceError("simulated timeout after durable acceptance")
+
+    client.session_rule = endpoint
+    terms = dict(symbol="MU", session="24H", first_drop=2, first_amount=50, adds=1, add_amount=50,
+                 spacing=3, take_mode="NET", take_value=5)
+    desk.prepare(client, cfg.admin_user_id, "session_round", terms, key=current["id"])
+    desk.confirm(client, cfg, cfg.admin_user_id, current["id"])
+    client.health = lambda: dict(runtime_mode="LIVE", economic_requests_enabled=True, live_authorized=True,
+                                 new_risk_enabled=False)
+    code, preview = http(app, "api/preview", dict(action="round_close", mode="LIVE", target=current["id"]), token)
+    assert code == 200 and preview["preview"]["qty"] == "0.5" and not calls
+    key = preview["id"]
+
+    assert http(app, "api/confirm", {"id": key}, token)[1]["state"] == "UNKNOWN"
+    assert http(app, f"api/intents/{key}", token=token)[1]["state"] == "ACCEPTED"
+    assert http(app, "api/confirm", {"id": key}, token)[1]["state"] == "ACCEPTED"
+    assert calls == [key]
+
+    current["children"] = [{"force_close": True, "state": "PARTIALLY_FILLED"}]
+    assert http(app, f"api/intents/{key}", token=token)[1]["state"] == "PARTIAL"
+    current.update(state="COMPLETED", qty="0")
+    assert http(app, f"api/intents/{key}", token=token)[1]["state"] == "FILLED"
+    assert calls == [key]
+
+
 def test_mobile_market_preset_binds_runtime_budget_to_one_confirmation(system):
     cfg, client, _, app = system
     token = login(cfg, app)
@@ -147,8 +187,9 @@ def system(tmp_path):
     return cfg, client, desk, MiniApp(cfg, desk, lambda: client)
 
 
-def signed(cfg, user=7, stamp=None):
-    fields = dict(user=json.dumps({"id": user}), auth_date=str(int(time.time()) if stamp is None else stamp))
+def signed(cfg, user=7, stamp=None, **context):
+    fields = dict(user=json.dumps({"id": user}), auth_date=str(int(time.time()) if stamp is None else stamp),
+                  **context)
     key = hmac.digest(b"WebAppData", cfg.read_token().encode(), "sha256")
     fields["hash"] = hmac.new(
         key, "\n".join(f"{k}={v}" for k, v in sorted(fields.items())).encode(), hashlib.sha256
@@ -180,6 +221,29 @@ def login(cfg, app):
     assert code == 200
     assert http(app, "api/login", body)[0] == 403
     return data["session"]
+
+
+def test_private_direct_menu_rejects_forgery_and_claims_signed_query_once(system):
+    cfg, client, desk, app = system
+    form = dict(entry="menu", initData=signed(cfg, query_id="query_A1"))
+    invalid = [
+        signed(cfg), signed(cfg, user=8, query_id="other-admin"),
+        signed(cfg, stamp=int(time.time()) - 301, query_id="old"),
+        signed(cfg, query_id="group", chat_type="group"), form["initData"] + "X",
+    ]
+    for init_data in invalid:
+        assert http(app, "api/login", dict(entry="menu", initData=init_data))[0] == 403
+    assert http(app, "api/login", form, origin="https://other.test")[0] == 403
+    launch = parse_qs(urlsplit(app.launch(cfg.admin_user_id)).query)["launch"][0]
+    assert http(app, "api/login", dict(form, launch=launch))[0] == 403
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        attempts = list(pool.map(lambda _: http(app, "api/login", form), range(4)))
+    assert sorted(result[0] for result in attempts) == [200, 403, 403, 403]
+    session = next(value["session"] for status, value in attempts if status == 200)
+    restarted = MiniApp(cfg, desk, lambda: client)
+    assert http(restarted, "api/status", token=session)[0] == 200
+    assert http(restarted, "api/login", form)[0] == 403
+    assert http(restarted, "api/login", dict(initData=signed(cfg), launch=launch))[0] == 200
 
 
 def test_mobile_assets_and_invalid_identity_are_read_only(system):

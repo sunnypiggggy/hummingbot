@@ -1,5 +1,6 @@
 """Cross-day strategy accounting through the real queue, policy and PostgreSQL ledger."""
 
+import asyncio
 import os
 import time
 import uuid
@@ -25,6 +26,7 @@ class LocalVenue:
         self.bid, self.ask = D("99.95"), D("100")
         self.stale = False
         self.posts = {}
+        self.cancels = []
         self.orders = None
 
     async def session_market(self, symbol, session):
@@ -54,6 +56,11 @@ class LocalVenue:
         await self.ledger.record_cumulative_fill(client_order_id=cid, exchange_order_id=self.posts[cid]["exchange_id"],
             cumulative_base=D(qty), cumulative_quote=D(gross), cumulative_fee=D(fee), status=status)
 
+    async def cancel_session_limit(self, *, client_order_id, exchange_order_id, symbol, session):
+        assert self.posts[client_order_id]["exchange_id"] == exchange_order_id
+        self.cancels.append(client_order_id)
+        return True  # Acknowledgement alone does not prove a final filled quantity.
+
 
 @asynccontextmanager
 async def temporary_round_ledger():
@@ -76,7 +83,79 @@ async def temporary_round_ledger():
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not os.getenv("STOCKS_SESSION_TEST_DSN"), reason="requires a designated loopback PostgreSQL")
-async def test_partial_round_recovery_across_days_keeps_manual_stock_and_actual_fees_separate():
+async def test_wallet_sell_reserves_only_verified_shares_and_excludes_strategy_with_partial_cancel():
+    async with temporary_round_ledger() as ledger:
+        await ledger.set_live_authorized(True)
+        await ledger.ensure_whitelist({"MU"})
+        ledger.set_quote_balances(D(500), D(500))
+        wallet = dict(source="binance_funding_wallet", observed_at_ms=int(time.time()*1000),
+                      usdc_total=D(500), usdc_available=D(500),
+                      items=[dict(symbol="MU", asset="EQ_MU", total=D(4), available=D(4), locked=0,
+                                  freeze=0, withdrawing=0)])
+        ledger.funding_snapshot = wallet
+        policy = StocksExecutorPolicy(ledger, "LIVE", True)
+        policy.update_market({"MU"}, {"MU": D(100)})
+        policy.live_account = SimpleNamespace(current=wallet)
+        policy.history = SimpleNamespace(ready=True, external_latched=False)
+        venue = LocalVenue(ledger, wallet)
+        app = SimpleNamespace(state=SimpleNamespace(stocks_ledger=ledger, stocks_policy=policy,
+            stocks_connector=venue, stocks_economic_authorized=True, stocks_settings=SimpleNamespace(mode="LIVE")))
+        venue.orders = SessionOrders(app)
+        await venue.orders.initialize()
+        async with ledger._pool.acquire() as db:
+            await db.execute(f"""INSERT INTO {ledger.SCHEMA}.inventory_lots
+                (owner_id,symbol,total_base,available_base,cost_quote)
+                VALUES ('unassigned','MU',0.5,0.5,45),(':round:test-round','MU',1,1,90)""")
+        assert await ledger.wallet_sell_capacity("MU") == 3
+        request = dict(id="wallet-001", symbol="MU", side="SELL", session="24H", shares="1.5", wallet_sell=True)
+        venue.stale = True
+        assert (await venue.orders.preview(request))["allowed"]
+        assert not venue.posts
+        await venue.orders.confirm(request)
+        assert await ledger.wallet_sell_capacity("MU") == D("1.5")
+        assert await ledger.managed_available("unassigned", "MU") == 0
+        with pytest.raises(LedgerLimitExceeded):
+            await venue.orders.confirm(dict(request, id="wallet-002", shares="1.51"))
+        with pytest.raises(ValueError):
+            await venue.orders.confirm(dict(request, id="wallet-003", source_owner="test-round"))
+        await ledger.close()
+        await ledger.initialize()
+        ledger.funding_snapshot = wallet
+        venue.orders = SessionOrders(app)
+        await venue.orders.initialize()
+        venue.stale = False
+        await venue.orders.tick()
+        assert len(venue.posts) == 1
+        assert (await venue.orders.confirm(request))["state"] == "OPEN"
+        cid = next(iter(venue.posts))
+        await venue.fill(cid, ".8", "80", ".4", "PARTIALLY_FILLED")
+        assert await ledger.wallet_sell_capacity("MU") is None  # Newer execution than wallet.
+        await venue.orders.cancel(request["id"])
+        assert venue.cancels == [cid]
+        await venue.fill(cid, ".8", "80", ".4", "CANCELED")
+        await venue.orders.tick()
+        await venue.fill(cid, ".8", "80", ".8", "CANCELED")
+        wallet["items"][0].update(total=D("3.2"), available=D("3.2"))
+        await asyncio.sleep(.005)
+        wallet["observed_at_ms"] = int(time.time() * 1000)
+        assert await ledger.wallet_sell_capacity("MU") == D("2.2")
+        assert await ledger.managed_total(":round:test-round", "MU") == 1
+        assert await ledger.managed_total("unassigned", "MU") == 0
+        assert await ledger.managed_available("unassigned", "MU") == 0
+        assert await ledger.realized_pnl() == D(5)
+        row = await venue.orders.get(request["id"])
+        assert (row["state"], row["cumulative_base"], row["cumulative_fee"]) == ("CANCELED", D(".8"), D(".8"))
+        async with ledger._pool.acquire() as db:
+            assert await db.fetchval(f"""SELECT fees_quote FROM {ledger.SCHEMA}.inventory_lots
+                WHERE owner_id='unassigned' AND symbol='MU'""") == D(".5")
+        wallet["observed_at_ms"] -= 100000000
+        assert await ledger.wallet_sell_capacity("MU") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("STOCKS_SESSION_TEST_DSN"), reason="requires a designated loopback PostgreSQL")
+@pytest.mark.parametrize("force", [False, True])
+async def test_partial_round_recovery_across_days_keeps_manual_stock_and_actual_fees_separate(force):
     async with temporary_round_ledger() as ledger:
         await ledger.ensure_whitelist({"MU"})
         ledger.set_quote_balances(D(1000), D(1000))
@@ -171,6 +250,46 @@ async def test_partial_round_recovery_across_days_keeps_manual_stock_and_actual_
         sell_cid = (await venue.orders.get(sell["id"]))["client_order_id"]
         await venue.fill(sell_cid, ".40", "42.40", ".35", "PARTIALLY_FILLED")
         assert D((await pump(1))["qty"]) == D(".60")
+        if force:
+            import asyncio
+            venue.bid, venue.ask = D("83"), D("83.05")  # Below both cost and take-profit.
+            op = "force-close-op"
+            first, replay = await asyncio.gather(rounds.close(batch, op), rounds.close(batch, op))
+            assert first["operations"] == replay["operations"] == {op:"close"}
+            assert first["force_close"] and first["target_price"] is None
+            assert first["projection"]["target"] is None and first["projection"]["locked_exit_price"] is None
+            assert (await venue.orders.get(sell["id"]))["cancel_requested"] is True
+            assert venue.cancels == [sell_cid] and len(venue.posts) == 4
+            rounds = await restart()
+            assert (await rounds.close(batch, op))["force_close"]
+            await pump()
+            assert len(venue.posts) == 4
+            await venue.fill(sell_cid, ".45", "47.70", ".35", "CANCELED")
+            state = await pump(5)
+            exiting = state["children"][-1]
+            assert exiting["force_close"] and D(exiting["size"]) == D(".55") and D(exiting["price"]) == 83
+            cid3 = (await venue.orders.get(exiting["id"]))["client_order_id"]
+            assert venue.posts[cid3]["quantity"] == D(".55")
+            await venue.fill(cid3, ".25", "20.75", ".35", "PARTIALLY_FILLED")
+            await rounds.close(batch, "another-close-op")
+            assert D((await pump())["qty"]) == D(".30")
+            assert len(venue.posts) == 5 and venue.cancels == [sell_cid]
+            venue.trading_date = "2026-11-25"
+            await venue.fill(cid3, ".25", "20.75", ".35", "EXPIRED")
+            venue.bid, venue.ask = D("78"), D("78.02")
+            rounds = await restart()
+            state = await pump(5)
+            replacement = state["children"][-1]
+            assert replacement["force_close"] and D(replacement["size"]) == D(".30")
+            cid4 = (await venue.orders.get(replacement["id"]))["client_order_id"]
+            assert venue.posts[cid4]["quantity"] == D(".30") and venue.posts[cid4]["price"] == 78
+            await venue.fill(cid4, ".30", "23.40", ".35", "FILLED")
+            done = await pump()
+            assert done["state"] == "COMPLETED" and D(done["qty"]) == 0
+            assert D(done["net_profit"]) == D("-8.90")
+            assert (await rounds.close(batch,op)) == done
+            assert len(venue.posts) == 6 and await ledger.managed_total("unassigned","MU") == old_qty
+            return
         venue.trading_date = "2026-11-25"
         rounds = await restart()
         assert len((await pump())["children"]) == 3

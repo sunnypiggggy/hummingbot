@@ -188,6 +188,130 @@ def test_report_requires_matching_controller_evidence_for_legacy_dca_permissions
     assert "普通买入已放行，普通卖出已放行" in format_event(payload)
 
 
+def test_dca_risk_message_keeps_cumulative_and_trigger_profit_separate(tmp_path):
+    context = ChannelEventContext(tmp_path / "bots", tmp_path)
+    at = "2026-11-23T03:17:10+00:00"
+    stamp = datetime.fromisoformat(at).timestamp()
+    common = {"equity_source": "cash_plus_strategy_owned_inventory_mtm_v1",
+              "observed_at": stamp, "reconciliation_status": "RECONCILED"}
+    context.dca_state.write_text(json.dumps({"bots": {
+        "dca-live-btcusdt-200": {"pair": "BTC-USDT", "latest": {
+            **common, "raw_pnl_quote": "9.99", "pnl_quote": "-7.62",
+        }},
+        "dca-live-ethusdt-200": {"pair": "ETH-USDT", "latest": {
+            **common, "raw_pnl_quote": "-11.2574", "pnl_quote": "-26.2173",
+        }},
+    }}), encoding="utf-8")
+    common_event = {"source": "dca-live-guard", "strategy": "dca", "bot": "dca-live-ethusdt-200",
+                    "pair": "ETH-USDT", "occurred_at": at}
+    individual = event(
+        **common_event, mechanism="strategy_loss_breaker", trigger_value="-26.2185",
+        reason="single bot PnL -26.2185 <= -16 USDT",
+    )
+    context.annotate(individual)
+    message = format_event(individual)
+    assert "累计实际盈亏（扣费后含持仓估值） -11.26 USDT" in message
+    assert "本轮风控盈亏（触发时） -26.2185 USDT" in message
+    assert "亏损限额 16.00 USDT" in message and "触发时净损益" not in message
+    portfolio = event(
+        **common_event, mechanism="portfolio_loss_breaker", trigger_value="-33.8392",
+        reason="combined PnL -33.8392 <= -32 USDT",
+    )
+    context.annotate(portfolio)
+    message = format_event(portfolio)
+    assert "累计实际盈亏（组合，扣费后含持仓估值） -1.27 USDT" in message
+    assert "本轮风控盈亏（组合，触发时） -33.8392 USDT" in message
+    signal = event(**common_event, mechanism="v22_weekly_buy_gate", trigger_value="0.93")
+    context.annotate(signal)
+    message = format_event(signal)
+    assert "本轮风控盈亏（账本时点） -26.2173 USDT" in message
+    assert "模型风险概率 93.00%" in message
+
+
+def test_dca_tail_message_requires_completed_dust_audit_and_covered_no_fill_window(tmp_path):
+    context = ChannelEventContext(tmp_path / "bots", tmp_path)
+    event_time = "2026-11-23T03:17:17.100565+00:00"
+    end = datetime.fromisoformat(event_time).timestamp()
+    begin = end - 7
+    base = event(
+        source="dca-live-guard", strategy="dca", bot="dca-live-ethusdt-200", pair="ETH-USDT",
+        mechanism="strategy_loss_breaker", transition="EXIT_COMPLETE", phase_to="COOLDOWN",
+        action="recoverable_exit_complete", occurred_at=event_time, correlation_id=str(begin),
+    )
+    audit = {
+        "timestamp": "2026-11-23T03:17:17.100049+00:00", "event": "recoverable_exit_complete",
+        "bot": base["bot"], "pair": base["pair"], "recovery": {
+            "triggered_at": begin, "exit_completed_at": end - 1, "exit_order_attempts": 0,
+            "last_flatten_result": {"status": "dust"}, "execution": {"last_fill": {}},
+            "exit_verification": {key: True for key in (
+                "order_verified", "trade_verified", "balance_verified", "runtime_verified",
+                "residual_below_exchange_minimum",
+            )},
+        },
+    }
+    context.dca_audit.write_text(json.dumps(audit) + "\n", encoding="utf-8")
+    trades = {"truncated": False, "fills_7d": []}
+    report = {
+        "window": {"start_at_epoch": begin - 60, "end_at_epoch": end + 4},
+        "bots": [{"bot_name": base["bot"], "trading_pair": base["pair"], "database_available": True,
+                  "position": {"reconciliation_status": "RECONCILED"}, "trades": trades}],
+    }
+    for transition in ("EXIT_COMPLETE", "COOLDOWN"):
+        result = {**base, "transition": transition}
+        context.annotate(result, report=report)
+        assert "尾仓核验完成，本次未卖出" in format_event(result)
+
+    stale = {**report, "window": {**report["window"], "end_at_epoch": begin - 1}}
+    no_evidence = dict(base)
+    context.annotate(no_evidence, report=stale)
+    assert "尾仓核验完成，本次未卖出" not in format_event(no_evidence)
+    for side in ("BUY", "SELL"):
+        trades["fills_7d"] = [{"timestamp": begin + 1, "side": side}]
+        filled = dict(base)
+        context.annotate(filled, report=report)
+        assert "尾仓核验完成，本次未卖出" not in format_event(filled)
+
+    audit["recovery"]["exit_order_attempts"] = 1
+    context.dca_audit.write_text(json.dumps(audit) + "\n", encoding="utf-8")
+    trades["fills_7d"] = []
+    prior_order = dict(base)
+    context.annotate(prior_order, report=report)
+    assert "尾仓核验完成，本次未卖出" not in format_event(prior_order)
+
+
+def test_dca_reentry_funding_notice_reads_the_same_failed_budget_check(tmp_path):
+    context = ChannelEventContext(tmp_path / "bots", tmp_path)
+    at = "2026-11-23T03:17:07.634938+00:00"
+    when = datetime.fromisoformat(at).timestamp()
+    payload = event(
+        source="dca-live-guard", strategy="dca", bot="dca-live-ethusdt-200", pair="",
+        mechanism="portfolio_loss_breaker", transition="REENTRY", action="wait_for_reentry_verification",
+        reason="重入资金不足，保留已买回库存并等待；普通交易仍关闭",
+        occurred_at=at, trigger_value="-33.8392", correlation_id="1795348850.1989594",
+    )
+    audit = {
+        "timestamp": "2026-11-23T03:17:07.633969+00:00", "event": "recoverable_reentry_wait",
+        "bot": payload["bot"], "reason": payload["reason"], "recovery": {
+            "triggered_at": 1795348850.1989594, "reentry_capital": {
+                "observed_at": when - 1, "healthy": True, "buy_ready": False, "reason": "insufficient_quote_budget",
+                "free_quote": "364.51415786", "required_quote": "380", "required_with_buffer": "380.760",
+            },
+        },
+    }
+    context.dca_audit.write_text(json.dumps(audit) + "\n", encoding="utf-8")
+    rendered = dict(payload)
+    context.annotate(rendered)
+    message = format_event(rendered)
+    assert "实际可用 364.51 USDT，所需 380.76 USDT（含缓冲，计划额度 380.00 USDT）" in message
+    assert "组合，触发时） -33.8392 USDT" in message
+    assert "保留已买回库存" not in message
+
+    different_episode = {**payload, "correlation_id": "1795348900"}
+    context.annotate(different_episode)
+    assert "当时的可用金额和所需金额待核对" in format_event(different_episode)
+    assert "364.51" not in format_event(different_episode)
+
+
 def test_param_publish_waits_for_delivery_and_does_not_claim_orders_have_changed():
     candidate = event(
         mechanism="parameter_update", transition="PARAMETER_APPROVAL_PENDING",

@@ -29,6 +29,9 @@ dialog{padding:0;border:0;color:var(--ink);background:var(--paper)}dialog::backd
 @media(min-width:680px){main{padding-top:24px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.cash{padding:24px 28px 18px}.cash-foot{font-size:12px}.top{height:71px}#ticket{margin:auto;border-radius:20px}.handle{display:none}.order{max-width:760px}}
 @media(min-width:990px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:375px){.rating-box{gap:4px}.target{padding-left:9px}.cash{padding:17px 15px 12px}.cash-foot{font-size:10px}.top{height:57px}}
+.mini.force-action{color:var(--red,#9a3527);background:#fff7f4;border-color:#eed7cf}
+#forceReview{width:min(calc(100% - 24px),430px);margin:auto;border:1px solid var(--line);border-radius:16px;padding:18px;max-height:86dvh;overflow:auto;box-shadow:0 12px 60px #14211e30}
+#forceReview h2{margin:0 0 12px;font-size:20px}#forceReview footer{display:flex;align-items:center;gap:8px;margin-top:16px}#forceReview footer .primary{flex:1;margin:0}#forceReview dt{max-width:45%}
 </style>
 <style>
 .equities {margin:0 0 14px;padding:18px clamp(15px,3vw,28px) 13px;border:1px solid #cfdfd6;border-radius:18px;background:#edf5ef;color:#163e31}
@@ -46,6 +49,15 @@ dialog{padding:0;border:0;color:var(--ink);background:var(--paper)}dialog::backd
 .equity-note {margin-top:7px}
 .cost-strip {display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 16px 8px;font-size:12px}
 .cost-strip span:first-child {color:var(--sub)}
+.details summary {min-height:44px}
+.position-metrics {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0 15px 10px;padding:9px 0;border-block:1px solid var(--line)}
+.position-metrics>div {min-width:0;padding-inline:8px}
+.position-metrics>div:first-child {padding-left:0}
+.position-metrics>div+div {border-left:1px solid var(--line)}
+.position-metrics dt,.position-metrics small {font-size:10px;color:var(--sub);line-height:1.35}
+.position-metrics dd {font-size:clamp(13px,3.45vw,16px);font-weight:680;line-height:1.22;overflow-wrap:anywhere;margin-top:3px}
+.position-metrics small {display:block;margin-top:3px;overflow-wrap:anywhere}
+.position-metrics [data-position-pnl-pct] {color:inherit}
 .cost-preview {background:#f3f6f0;border-radius:10px;padding:9px 12px;margin:7px 0 10px}
 .cost-preview .pair {font-size:12px;align-items:flex-start}
 .cost-preview .pair>div:last-child {text-align:right}
@@ -158,6 +170,7 @@ dialog{padding:0;border:0;color:var(--ink);background:var(--paper)}dialog::backd
 <main class="wrap"><div id="notice" class="notice" role="status"></div><section id="screen" aria-label="持仓"></section></main>
 <nav aria-label="主导航"><div class="navinner" id="nav"></div></nav>
 <dialog id="ticket" aria-labelledby="ticketTitle"><div id="sheetHead"></div><div id="sheetBody"></div><div id="sheetFoot"></div></dialog>
+<dialog id="forceReview" aria-labelledby="forceTitle"><h2 id="forceTitle">复核强制平仓</h2><div id="forceTerms"></div><footer><button type="button" class="mini" data-dismiss-force>返回策略</button><button type="button" class="sellmain primary" data-str-op="force-confirm">确认模拟强制平仓</button></footer></dialog>
 <script>
 /* Public instruments and published consensus only. Prices are USD per US-listed share/ADS. */
 const DeskMarket = (() => {
@@ -1029,7 +1042,8 @@ const DeskStrategy = (() => {
     const exit=DeskEngine.lookup(s,r.exitOrderId);
     const active=working(exit) ? exit : levels.map(l=>DeskEngine.lookup(s,l.orderId)).find(working);
     return {id:r.id, config:{...r.config}, symbol:r.symbol, anchor:r.anchor, totalBudget:r.totalBudget, levels,
-      state:r.state, ...a, targetPrice, lockedExitPrice:r.lockedExitPrice,
+      state:r.state, ...a, targetPrice:r.forceClose?null:targetPrice, lockedExitPrice:r.lockedExitPrice,
+      forceClose:r.forceClose===true,forceOrderId:r.forceOrderId||null,forceCancelId:r.forceCancelId||null,
       expectedNetAtTarget:netAt(s,r,a,targetPrice), estimatedNetNow:netAt(s,r,a,current?.quote?.bid),
       ...funds, reason:funds.waitingForFunds && funds.shortfall===0 ? "本档资金已足，可以恢复观察。" : r.reason,
       activeOrderId:active?.id || null, exitOrderId:r.exitOrderId,
@@ -1075,7 +1089,11 @@ const DeskStrategy = (() => {
       }
     }
     const a=accounting(s,r);
-    if (r.lockedExitPrice!==null) {
+    if (r.forceClose) {
+      const inFlight=s.orders.some(o=>o.owner===r.id && o.symbol===r.symbol && working(o));
+      r.state=a.qty>0 || inFlight || r.reconciling?"EXITING":"COMPLETED";
+      if(r.state==="COMPLETED")r.reason="强制平仓已结束，本轮剩余 0 股。";
+    } else if (r.lockedExitPrice!==null) {
       r.state=a.qty>0 ? "EXITING" : "COMPLETED"; r.pauseCause=null;
       if (!a.qty) r.reason="本轮持股已全部卖出。";
     } else if(canceled) { r.state="PAUSED"; r.reason="买单余量已撤销，后续买入已暂停。";r.pauseCause="CANCELED"; }
@@ -1126,9 +1144,83 @@ const DeskStrategy = (() => {
     const id="DCA-"+r.id+"-S"+(r.exitOrderIds.length+1);
     const placed=DeskEngine.submit(s,spec,id,m);
     if (!placed.ok){r.reason=placed.reason;return result(s,r);}
-    if(r.config.firstQuotePolicy)Object.assign(placed.order,{targetDay:m.tradeDate,timeInForce:"DAY"});
-    r.exitOrderId=id;r.exitOrderIds.push(id);r.reason="止盈卖单已提交，等待实际成交。";
+    if(r.config.firstQuotePolicy || r.forceClose)Object.assign(placed.order,{targetDay:m.tradeDate||new Date(m.asOf).toISOString().slice(0,10),timeInForce:"DAY"});
+    r.exitOrderId=id;r.exitOrderIds.push(id);
+    if(r.forceClose){r.forceOrderId=id;r.reason="强制平仓卖单已提交，等待模拟成交。";}
+    else r.reason="止盈卖单已提交，等待实际成交。";
     return result(s,r);
+  }
+  // During a forced exit the only order that may survive is this round's current liquidation.
+  function forceStep(s,r,input) {
+    const day=input?.tradeDate;
+    const stamp=toMillis(input?.asOf);
+    const latest=transientBooks.get(r)||r.displayBook;
+    const freshEvent=Number.isFinite(stamp) && stamp>=Math.max(r.lastMarket.asOf,latest?.observedAt??0);
+    const own=s.orders.filter(o=>o.owner===r.id && o.symbol===r.symbol);
+    for(const o of own){
+      if(!working(o) && o.id!==r.reconciling)continue;
+      const expired=input?.dayEnded || (day && o.targetDay && day>o.targetDay);
+      if(o.id===r.forceOrderId && !expired && !r.reconciling)continue;
+      if(r.config.firstQuotePolicy){
+        const receipt=freshEvent?input?.receipt:null;
+        const filled=receipt?.id===o.id && receipt.status==="FILLED" && o.status==="filled" &&
+          o.filled===o.qty && receipt.filled===o.filled && receipt.principal===o.filledPrincipal && receipt.fee===o.feePaid;
+        if(!filled && !DeskDay.settled(o,receipt)){
+          if(!r.reconciling && !expired)r.forceCancelId=o.id;
+          r.reconciling=o.id;r.reason="等待原委托撤余或到期回执，核对最终成交股数与费用。";
+          return result(s,r);
+        }
+        if(!filled){o.status=receipt.status==="EXPIRED"?"expired":"canceled";o.queued=false;}
+        r.reconciling=null;r.forceCancelId=null;
+      }else if(working(o))DeskEngine.cancel(s,o.id);
+      if(o.id===r.forceOrderId){r.forceOrderId=null;r.lockedExitPrice=null;}
+    }
+    const active=own.find(o=>o.id===r.forceOrderId && working(o));
+    if(!active){r.exitOrderId=null;r.lockedExitPrice=null;}
+    sync(s,r.id);
+    if(r.state==="COMPLETED")return result(s,r);
+    if(active){r.reason="强制平仓卖单在途，等待剩余股数成交。";return result(s,r);}
+    const m=input && quoteSnapshot(s,r.symbol,input), raw=input?.quote;
+    const valid=freshEvent && m && forwardQuote(m,r.lastMarket) && sessionOpen(s,r,m) && input.accepting!==false && !input.dayEnded &&
+      (!raw?.symbol || raw.symbol===r.symbol) && (!raw?.phase || raw.phase===m.phase) && (!raw?.tradeDate || raw.tradeDate===day) &&
+      (!r.config.firstQuotePolicy || (day>=r.tradeDate && DeskDay.usable(s,r.symbol,input)));
+    if(!valid){
+      if(Number.isFinite(stamp) && stamp>=r.lastMarket.asOf && input?.phase){
+        r.lastMarket={phase:input.phase,asOf:stamp,tradeDate:day,quote:null};
+        if(r.config.firstQuotePolicy && input.dayEnded && day>=r.tradeDate)r.tradeDate=DeskDay.next(day);
+      }
+      r.reason="等待本轮合资格时段的有效买一，再按剩余股数挂平仓限价。";return result(s,r);
+    }
+    r.lastMarket=m;if(r.config.firstQuotePolicy)r.tradeDate=day;
+    const bid=markPrice(s,r.symbol,m.quote.bid,true);
+    if(r.config.firstQuotePolicy && !DeskDay.inBand(s,r.symbol,bid,m.quote)){
+      r.reason="买一暂不符合限价范围，等待下一笔报价。";return result(s,r);
+    }
+    r.lockedExitPrice=bid;
+    const out=exit(s,r,m,accounting(s,r));
+    if(!r.forceOrderId){r.lockedExitPrice=null;return result(s,r);}
+    r.lastExecutionQuoteKey=quoteKey(m);
+    return out;
+  }
+  function forceReview(s,id){
+    const r=lookup(s,id);if(!r)return null;
+    const viewRound=view(s,id),book=transientBooks.get(r)||r.displayBook||chartBook(s,r,r.lastMarket);
+    const bid=!r.reconciling?book.bid:null;
+    const market=bid!==null && book.at===r.lastMarket.quote?.quoteAsOf ? {...r.lastMarket} :
+      {phase:book.closed?"CLOSED":r.lastMarket.phase,tradeDate:book.tradeDate??r.lastMarket.tradeDate,
+        asOf:Math.max(book.observedAt??0,r.lastMarket.asOf),quote:null};
+    return {id,symbol:r.symbol,session:r.config.session,qty:viewRound.qty,activeOrderId:viewRound.activeOrderId,
+      pending:r.reconciling,market,bid:market.quote?bid:null,state:r.state,requested:!!r.forceClose};
+  }
+  function forceClose(s,id,event,market) {
+    const r=lookup(s,id);if(!r)return error("没有找到该轮策略。");
+    market??=forceReview(s,id).market;
+    return record(s,r,event,"FORCE_CLOSE",market,()=>{
+      if(r.forceClose || r.state==="COMPLETED")return result(s,r,{replay:true});
+      r.forceClose=true;r.state="EXITING";r.pauseCause=null;r.lockedExitPrice=null;
+      for(const level of r.levels)if(!level.orderId)level.status="SKIPPED";
+      return forceStep(s,r,market);
+    });
   }
   function dayGate(s,r,input){
     if(!r.config.firstQuotePolicy)return null;
@@ -1167,6 +1259,7 @@ const DeskStrategy = (() => {
     if(!r) return error("没有找到该轮策略。");
     return record(s,r,event,"TICK",market,()=>{
       if (r.state==="COMPLETED") return result(s,r,{replay:true});
+      if(r.forceClose)return forceStep(s,r,market);
       const gate=dayGate(s,r,market);if(gate)return gate;
       const m=quoteSnapshot(s,r.symbol,market);
       if (!market || !forwardQuote(m,r.lastMarket)) return {ok:false,reason:"需要更新且有效的模拟盘口。",round:view(s,id)};
@@ -1210,7 +1303,12 @@ const DeskStrategy = (() => {
     const r=lookup(s,id);
     if(!r) return error("没有找到该轮策略。");
     return record(s,r,event,"ADVANCE",market,()=>{
-      const gate=dayGate(s,r,market);if(gate)return gate;
+      if(r.forceClose){
+        if(r.state==="COMPLETED")return result(s,r,{replay:true});
+        const o=DeskEngine.lookup(s,r.forceOrderId);
+        if(!working(o) || r.reconciling || market?.dayEnded || (o.targetDay && market?.tradeDate>o.targetDay))return forceStep(s,r,market);
+        if(!market || !chartBook(s,r,market).bid)return error("等待本轮合资格的新鲜盘口，平仓委托未成交。");
+      }else{const gate=dayGate(s,r,market);if(gate)return gate;}
       const v=view(s,id);
       if(!v.activeOrderId) return {ok:false,reason:"本轮没有待推进的委托。",round:v};
       const m=quoteSnapshot(s,r.symbol,market);
@@ -1285,8 +1383,9 @@ const DeskStrategy = (() => {
   function runLadder(s,id){
     const r=lookup(s,id);
     if(!r)return null;
-    const held=accounting(s,r),completed=r.state==="COMPLETED",buyingOver=completed||r.lockedExitPrice!=null;
+    const held=accounting(s,r),completed=r.state==="COMPLETED",buyingOver=completed||r.forceClose||r.lockedExitPrice!=null;
     const current={...held,...exitPrices(s,r,held)};
+    if(r.forceClose)current.target=null;
     const book=transientBooks.get(r) || r.displayBook || chartBook(s,r,r.lastMarket);
     const showBid=Number.isFinite(book.bid) && !r.reconciling;
     const asset=s.symbols[r.symbol];
@@ -1337,7 +1436,7 @@ const DeskStrategy = (() => {
       referenceClose:showClose?asset.referenceClose:null,referenceCloseAt:showClose?closeAt:null,
       currentBidAt:showBid?book.at:null,next,current,lockedExitPrice:r.lockedExitPrice,completed};
   }
-  return Object.freeze({draft,start,tick,advance,resume,sync,view,projectLadder,runLadder});
+  return Object.freeze({draft,start,tick,advance,resume,forceReview,forceClose,sync,view,projectLadder,runLadder});
 })();
 globalThis.DeskStrategy = DeskStrategy;
 </script>
@@ -1399,7 +1498,7 @@ globalThis.DeskStrategy = DeskStrategy;
     if(action.kind==="event24")return DeskDay.advance(engine,action.id,action.event,action.market);
     if(action.kind==="strategy"){
       if(action.op==="start")return DeskStrategy.start(engine,action.id,action.config,action.market);
-      if(["tick","advance","resume"].includes(action.op))
+      if(["tick","advance","resume","forceClose"].includes(action.op))
         return DeskStrategy[action.op](engine,action.id,action.event,action.market);
       return {ok:false,reason:"未知的策略操作。"};
     }
@@ -1532,10 +1631,32 @@ globalThis.DeskStrategy = DeskStrategy;
       <dl class="equity-split"><div><dt>股票市值</dt><dd data-equity-stocks>${stocks===null?"估值待补":usd(stocks)}</dd></div><div><dt>现金（含预留）</dt><dd data-equity-cash>${fmt(cash)} USDC</dd></div></dl>
       <p class="equity-note">${esc(note)}${held.length?"按当前股数、现金和各日收盘价回算。":"按当前现金余额回算。"}1 USDC 按 1 USD 估算。</p></section>`;
   }
+  function positionMetrics(symbol,shares,cost){
+    const code=tradeCode(symbol),asset=market[code];
+    const quote=engine.phase!=="CLOSED"&&asset?.currency==="USD"?DeskEngine.quote(engine,code):null;
+    const close=asset?.referenceCurrency==="USD"&&asset.referenceDate===DeskMarket.referenceDate&&
+      Number.isFinite(asset.referenceClose)&&asset.referenceClose>0?asset.referenceClose:null;
+    const price=quote?.bid??close;
+    const value=price===null?null:price*shares;
+    const profit=value===null||!Number.isFinite(cost)?null:value-cost;
+    const percentage=profit!==null&&cost>0?profit/cost*100:null;
+    const delta=profit===null?null:Number(profit.toFixed(2));
+    const sign=delta===null||delta===0?"muted":delta>0?"positive":"negative";
+    const pnlText=delta===null?"—":(delta<0?"−":delta>0?"+":"")+usd(Math.abs(delta));
+    const pctText=percentage===null?(price===null?"缺少报价":!Number.isFinite(cost)?"成本待核实":"收益率 —"):
+      new Intl.NumberFormat("en-US",{signDisplay:"exceptZero",minimumFractionDigits:2,maximumFractionDigits:2}).format(percentage)+"%";
+    const basis=quote?"模拟买一 · 每股":close!==null?asset.referenceDate.slice(5).replace("-","/")+" · 每股":"暂无报价";
+    return `<dl class="position-metrics" aria-label="本标的估值">
+      <div><dt>${quote?"模拟现价":close!==null?"参考收盘":"现价"}</dt><dd data-position-price>${usd(price)}</dd><small data-position-quote-kind>${basis}</small></div>
+      <div><dt>持仓总权益</dt><dd data-position-value>${usd(value)}</dd></div>
+      <div><dt>未实现盈亏</dt><dd class="${sign}"><span data-position-pnl>${pnlText}</span><small data-position-pnl-pct>${pctText}</small></dd></div>
+    </dl>`;
+  }
   function home(){
     const bal=DeskEngine.summary(engine);
     const held=Object.entries(bal.holdings).filter(([,n])=>n>0).map(([symbol,n])=>[walletCodes[symbol] || symbol,n]);
     const cards=held.map(([symbol,n])=>`<article class="card" data-symbol="${esc(symbol)}"><div class="card-head">${identity(symbol)}<div class="shares">${qty(n)} <small>股</small></div></div>
+      ${positionMetrics(symbol,n,bal.costTotals?.[tradeCode(symbol)])}
       <div class="cost-strip" title="${personal&&profile.costsAsOf?`起始成本已核对成交和买入费用 · ${esc(profile.costsAsOf)}`:"平均成本含买入费用"}"><span>平均持仓成本</span><b data-average-cost>${Number.isFinite(bal.averageCosts?.[tradeCode(symbol)])?usd(bal.averageCosts[tradeCode(symbol)])+" / 股":"成本待核实"}</b></div>
       ${(bal.strategyHeld?.[tradeCode(symbol)]||0)>0?`<p class="str-inventory" data-stock-allocation>策略占用 ${qty(bal.strategyHeld[tradeCode(symbol)])} 股 · 手动可卖 ${qty(bal.sellable[tradeCode(symbol)]||0)} 股</p>`:""}
       ${forecast(symbol)}<div class="actions"${market[symbol]?.forecast?"":' style="margin-top:10px"'}>${seeds[tradeCode(symbol)]?.buyable?actionBtn(symbol,"BUY"):""}${actionBtn(symbol,"SELL")}</div></article>`).join("");
@@ -1846,7 +1967,13 @@ globalThis.DeskStrategy = DeskStrategy;
     if(Number.isFinite(r.lockedAt))fields.push(["首个合格盘口时间",new Date(r.lockedAt).toISOString()]);
     let controls="";
     if(!done){
-      if(r.reconciling)controls=button("receipt","核对原 DAY 委托",true);
+      if(r.reconciling)controls=button("receipt",r.forceCancelId?"核对撤余回执":"核对原 DAY 委托",true);
+      else if(r.forceClose){
+        if(active?.id===r.forceOrderId){
+          controls=button("fill",active.status==="partial"?"完成剩余成交":"模拟部分成交",true);
+          if(r.config.firstQuotePolicy)controls+=button("end","模拟 DAY 结束");
+        }else controls=button("open",marketOpen?"读取下一笔模拟盘口":"模拟开市",true);
+      }
       else if(!marketOpen||r.anchor===null)controls=button("open","模拟开市",true);
       else{
         if(active)controls+=button("fill",active.status==="partial"?"完成剩余成交":"模拟部分成交",true);
@@ -1856,9 +1983,10 @@ globalThis.DeskStrategy = DeskStrategy;
         if(active&&r.config.firstQuotePolicy)controls+=button("end","模拟 DAY 结束");
       }
     }
+    if(!done && !r.forceClose)controls+=`<button type="button" class="mini force-action" data-str-op="force-review" data-round="${esc(roundId)}" data-round-version="${commands.length}">强制平仓</button>`;
     const gap=!done && marketOpen && !active && !exiting && !paused && r.levels.filter(l=>l.status==="WAITING").length>1;
     const metrics=done?[["累计买入",qty(r.bought)+" 股"],["含费投入",fmt(r.buyCost)+" USDC"],["实际净赚",fmt(r.realizedPnl)+" USDC"]]:[];
-    return `<article class="round-card" data-str-round="${esc(roundId)}"><div class="between">${identity(r.symbol)}<span class="badge" data-str-state="${r.state}">${strategyStates[r.state]||esc(r.state)}</span></div>
+    return `<article class="round-card" data-str-round="${esc(roundId)}"><div class="between">${identity(r.symbol)}<span class="badge" data-str-state="${r.state}">${r.forceClose&&!done?"强制平仓中":strategyStates[r.state]||esc(r.state)}</span></div>
       ${metrics.length?`<dl class="str-metrics">${metrics.map(([label,value])=>`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>`:""}
       ${ladderChart(chart,r.config)}
       <p class="hint">本轮持有 <b data-str-qty>${qty(r.qty)}</b> 股 · 尚待触发的补仓 ${done||exiting?0:addsLeft} 次${r.tradeDate?" · 交易日 "+esc(r.tradeDate):""}</p>
@@ -1879,10 +2007,18 @@ globalThis.DeskStrategy = DeskStrategy;
   function replayMarket(r,op){
     const last=r.lastMarket || initialStrategyMarket(r.symbol);
     const active=DeskEngine.lookup(engine,r.activeOrderId);
+    if(op==="receipt" && r.forceCancelId && active?.id===r.forceCancelId){
+      const receipt={...DeskDay.receipt(active),status:"CANCELED"};
+      if(last.phase==="CLOSED"||!last.quote)return {...last,asOf:last.asOf+1000,quote:null,receipt};
+      return {...DeskDay.replay(engine,r.symbol,last,r.tradeDate,"book",active),receipt};
+    }
     const frame=r.config.firstQuotePolicy?DeskDay.replay(engine,r.symbol,last,r.tradeDate,op,active||{}):null;
     if(r.config.firstQuotePolicy&&(!frame||frame.dayEnded))return frame;
     const asOf=frame?.asOf??last.asOf+1000, phase=frame?.phase??(r.config.session==="RTH"?"RTH":"OVERNIGHT");
     let ask=frame?.quote?.ask??last.quote?.ask, bid=frame?.quote?.bid??last.quote?.bid;
+    if(op==="open" && r.forceClose && !frame && (!ask||!bid)){
+      const asset=engine.symbols[r.symbol];ask=asset?.ask;bid=asset?.bid;
+    }
     if(op==="down" || op==="gap"){
       const waiting=r.levels.filter(l=>l.status==="WAITING");
       const level=op==="gap"?waiting.at(-1):waiting[0];
@@ -1893,8 +2029,37 @@ globalThis.DeskStrategy = DeskStrategy;
     }
     return {phase,asOf,...(frame?{tradeDate:frame.tradeDate}:{}),quote:{bid,ask,asOf,kind:"SIM_BBO",fresh:true}};
   }
+  let forceReview=null;
+  function openForceReview(roundId,version){
+    const review=DeskStrategy.forceReview(engine,roundId);
+    if(version!==commands.length||!review||review.requested||review.state==="COMPLETED")return;
+    forceReview={...review,version};
+    const order=DeskEngine.lookup(engine,review.activeOrderId);
+    const waiting=review.pending?"等待原委托终态回执":review.market.phase==="CLOSED"?"休市，等待可交易时段":
+      review.bid===null?"等候合资格的新鲜买一":"当前时段可查价";
+    const pairs=[["股票",review.symbol],["本轮已成交剩余",qty(review.qty)+" 股"],["执行时段",sessionText(review.session)],
+      ["盘口状态",waiting],["参考买一",review.bid===null?"待报价":fmt(review.bid)+" USDC / 股"]];
+    if(order)pairs.push(["待撤委托",sideText(order.side)+" · 已成 "+qty(order.filled)+" 股；未成 "+qty(Math.max(0,order.qty-order.filled))+" 股"]);
+    pairs.push(["本轮编号",roundId]);
+    $("forceTerms").innerHTML=detailPairs(pairs)+`<p class="hint">确认后停止本轮后续买入，先撤原委托余量。按核实后的本轮剩余股数，以合资格买一挂当日限价卖单。部分成交继续跟踪。</p>`;
+    $("forceReview").showModal();$("forceReview").querySelector("[data-dismiss-force]").focus();
+  }
+  async function confirmForceReview(){
+    const review=forceReview;
+    if(strategyBusy || !review || !$("forceReview").open)return;
+    if(review.version!==commands.length){$("forceReview").close();notify("模拟账户已更新，请重新复核本轮剩余股数。");return;}
+    strategyBusy=true;
+    const b=$("forceReview").querySelector("[data-str-op='force-confirm']");b.disabled=true;
+    try{
+      const result=await record({kind:"strategy",op:"forceClose",id:review.id,event:review.id+"-force-close",market:review.market});
+      $("forceReview").close();screen();notify(result.ok?result.round.reason:result.reason);
+    }finally{strategyBusy=false;b.disabled=false;}
+  }
+  $("forceReview").addEventListener("close",()=>{forceReview=null;});
   async function runStrategyAction(b){
     const {strOp:op,round:roundId,roundVersion}=b.dataset;
+    if(op==="force-review"){openForceReview(roundId,Number(roundVersion));return;}
+    if(op==="force-confirm"){await confirmForceReview();return;}
     const key=roundId+"|"+op;
     if(strategyBusy || (lastStrategyClick.key===key && performance.now()-lastStrategyClick.at<350))return;
     let cmd={kind:"strategy",id:roundId,op};
@@ -2023,6 +2188,7 @@ globalThis.DeskStrategy = DeskStrategy;
   document.addEventListener("click",async e=>{
     const b=e.target.closest("button");if(!b||b.disabled)return;
     const d=b.dataset;
+    if(d.dismissForce!==undefined){$("forceReview").close();return;}
     if(d.strJump){const section=$(d.strJump);section?.scrollIntoView({block:"start"});section?.querySelector("button")?.focus({preventScroll:true});return;}
     if(d.strEditor){
       editingStrategy=d.strEditor==="new";

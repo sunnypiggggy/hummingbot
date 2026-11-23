@@ -11,7 +11,7 @@ const labels = {
   PARTIALLY_FILLED:"部分成交", FILLED:"已成交", CANCELED:"已撤销", CANCELLED:"已撤销",
   EXPIRED:"已到期", REJECTED:"已拒绝", SKIPPED:"已跳过", PREPARED:"准备提交", SUBMITTING:"提交中",
   order:"普通委托", session_order:"限价委托", session_round:"单轮策略", round_stop:"停止本轮新增买入",
-  round_resume:"继续等待", session_cancel:"撤销剩余委托", cancel_schedule:"撤销排队计划", pause:"撤销委托",
+  round_resume:"继续等待", round_close:"强制平仓", session_cancel:"撤销剩余委托", cancel_schedule:"撤销排队计划", pause:"撤销委托",
   reduce:"减仓", close:"平仓", position:"买入并设置退出", adopt:"库存转入"
 };
 const text = (v) => v == null || v === "" ? "—" : String(v);
@@ -74,7 +74,13 @@ function safeLink(url, title){
   try{
     const u=new URL(url);
     if(u.protocol!=="https:"||!/(^|\.)(tradingview\.com|tipranks\.com|nasdaq\.com|nasdaqtrader\.com)$/.test(u.hostname))return null;
-    const a=el("a","",title);a.href=u.href;a.target="_blank";a.rel="noopener noreferrer";return a;
+    const a=el("a","",title);a.href=u.href;a.target="_blank";a.rel="noopener noreferrer";
+    a.addEventListener("click",event=>{
+      const tg=window.Telegram?.WebApp;
+      if(!tg?.initData||typeof tg.openLink!=="function"||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+      try{tg.openLink(u.href);event.preventDefault();}catch{/* The standard link remains available. */}
+    });
+    return a;
   }catch{return null;}
 }
 const sheet=$("sheet");
@@ -130,11 +136,13 @@ function research(a){
     const block=el("div","rating",gauge(info.rating),el("div","",el("p","muted","分析师评级"),el("strong","",info.rating)),
       el("div","",el("p","muted","一年平均目标价"),el("strong","",decimal(info.target)+" USD")));
     const evidence=[];
-    if(finite(info.coverage))evidence.push(["覆盖人数",info.coverage]);
+    if(finite(info.coverage))evidence.push(["评级 / 目标价覆盖人数",text(info.coverage)+" / "+text(info.target_coverage)+" 人"]);
     if(finite(info.low)&&finite(info.high))evidence.push(["目标价区间",decimal(info.low)+" – "+decimal(info.high)]);
     if(validPrice(info.reference_close))evidence.push(["参考收盘价",decimal(info.reference_close)]);
     if(finite(info.upside_pct))evidence.push(["较参考收盘",signed(info.upside_pct)+"%"]);
-    const d=el("details","",el("summary","",info.source+" · "+info.as_of),evidence.length?detail(evidence):null,safeLink(info.url,"查看预测来源"));
+    const d=el("details","rating-details",el("summary","",el("span","",info.source+" · "+info.as_of+" 采集"),
+      el("span","rating-toggle","评级详情",el("span","rating-chevron","⌄"))),evidence.length?detail(evidence):null,
+      safeLink(info.url,"打开预测来源 ↗"));
     root.append(block,d);
   }else root.append(hint("分析师评级 · 暂无已核实数据"));
   const symbol=a.tradingview_symbol;
@@ -155,6 +163,34 @@ function equityPlot(history){
   const s=svg("svg",{class:"equity-plot",viewBox:"0 0 300 68",preserveAspectRatio:"none",role:"img","aria-label":"定时账户总权益快照走势"});
   s.append(svg("polyline",{points:line,"vector-effect":"non-scaling-stroke"}));return s;
 }
+const holdingChange = new Intl.NumberFormat("en-US",{
+  minimumFractionDigits:2,maximumFractionDigits:2,signDisplay:"exceptZero"
+});
+function positionMetrics(position){
+  const {mark_price:price,mark_kind:kind,mark_at_ms:observed,market_value:value,
+    unrealized_pnl:pnl,unrealized_pnl_pct:percent}=position;
+  const priceKnown=validPrice(price), valueKnown=finite(value), pnlKnown=finite(pnl);
+  const pnlText=pnlKnown?holdingChange.format(Number(pnl)):"—";
+  const tone=pnlText.startsWith("+")?"positive":pnlText.startsWith("-")?"negative":"";
+  const metrics=el("dl","position-metrics");
+  metrics.setAttribute("aria-label","本标的估值");
+  const priceLabel=priceKnown&&kind==="CLOSE"?"参考收盘":"现价";
+  const reference=position.mark_symbol&&position.mark_symbol!==position.symbol?position.mark_symbol+" ":"";
+  const basis=priceKnown&&kind==="BID"?reference+"买一 · 每股":priceKnown?"每股":"暂无报价";
+  const timestamp=priceKnown&&validPrice(observed)?el("small","position-time",when(observed)):null;
+  metrics.append(
+    el("div","",el("dt","",priceLabel),el("dd","",decimal(priceKnown?price:null),
+      priceKnown?el("small","position-unit","USDC"):null),el("small","position-note",basis),timestamp),
+    el("div","",el("dt","","持仓总权益"),el("dd","",decimal(value),
+      valueKnown?el("small","position-unit","USDC"):null)),
+    el("div","",el("dt","","未实现盈亏"),el("dd",tone,pnlText,
+      pnlKnown?el("small","position-unit","USDC"):null),
+      el("small",finite(percent)?"position-note "+tone:"position-note",
+        finite(percent)?holdingChange.format(Number(percent))+"%":!priceKnown?"缺少报价":
+          !validPrice(position.average_cost)?"成本待核实":"收益率未知"))
+  );
+  return metrics;
+}
 function renderHoldings(){
   const container=el("div","stack"),fresh=port.status==="fresh";
   const range=el("select","range-select");range.setAttribute("aria-label","权益区间");
@@ -172,11 +208,26 @@ function renderHoldings(){
     const identity=stockId(a);
     if(a.wallet_symbol&&walletCode(a)!==a.symbol)identity.append(hint("交易代码 "+a.symbol));
     const item=port.catalog?.find(c=>c.symbol===a.symbol)||{};
-    rows.append(el("article","stock",row(identity,el("b","",shares(a.total)+" 股")),detail([
-      ["平均持仓成本",finite(a.average_cost)?asPrice(a.average_cost):"成本待核实"],["币安可用",shares(a.available)+" 股"],
-      ["策略占用",shares(a.strategy_held)+" 股"],["手动可卖",shares(a.manual_sellable)+" 股"]
-    ]),research({...item,...a}),el("div","actions",btn("补仓",()=>openTicket(a.symbol,"BUY"),"buy",item.buyable!==true),
-      btn("卖出",()=>openTicket(a.symbol,"SELL"),"sell",!finite(a.manual_sellable)||Number(a.manual_sellable)<=0))));
+    const sellable=finite(a.manual_sellable)?Number(a.manual_sellable):null;
+    const canSell=sellable>0;
+    const sell=btn("卖出",()=>openTicket(a.symbol,"SELL"),"sell",!canSell);
+    let sellNote=null;
+    if(!canSell){
+      const reason=a.sell_block_reason||(sellable===null?"可卖股数待核实":
+        finite(a.available)&&Number(a.available)===0?"币安钱包暂无可用股数":
+        Number(a.strategy_held)>0?"可卖股数已被策略或委托占用":"暂无未预留的股数");
+      sellNote=el("p","holding-sell-note",reason);
+      sellNote.id="holding-sell-"+a.symbol;
+      sell.setAttribute("aria-describedby",sellNote.id);
+    }
+    const strategy=Number(a.strategy_held)>0?el("p","holding-allocation","策略占用 "+shares(a.strategy_held)+" 股"):null;
+    rows.append(el("article","stock",row(identity,el("b","",shares(a.total)+" 股")),
+      positionMetrics(a),
+      detail([[a.cost_source==="BINANCE_FILLS"?"平均持仓成本（含买费）":"平均持仓成本",
+        finite(a.average_cost)?asPrice(a.average_cost):"成本待核实"],
+        ...(canSell?[["可卖",shares(sellable)+" 股"]]:[])]),
+      strategy,research({...item,...a}),el("div","holding-actions",el("div","actions",
+        btn("补仓",()=>openTicket(a.symbol,"BUY"),"buy",item.buyable!==true),sell),sellNote)));
   }
   container.append(rows);return container;
 }
@@ -235,6 +286,7 @@ function paintTicket(){
     for(const reason of new Set(buttons.filter(o=>o.enabled!==true&&o.reason).map(o=>o.reason)))body.append(hint(reason));
   };
   const options=Array.isArray(t.options)?t.options:[];
+  if(!buy)body.append(hint(finite(t.sellable)?"可卖 "+shares(t.sellable)+" 股":"可卖股数待核实"));
   presetChoice(buy?"投入比例":"卖出比例",options.filter(o=>String(o.key).endsWith("%")||o.key==="MAX"));
   if(buy)presetChoice("固定金额 · USDC",options.filter(o=>/^\d+$/.test(String(o.key))));
   const selected=options.find(o=>String(o.key)===d.preset&&o.enabled===true), available=buy?t.cash_available:t.sellable;
@@ -272,6 +324,7 @@ async function queryIntent(id){
 function receipt(v){
   viewReceipt=v;const p=v.payload||{}, pre=v.preview||{}, r=v.result||{}, raw=pre.target_terms||pre.request||p;
   const terms=p.target?raw:p,est=pre.estimate||{},desk=pre.desk;
+  const force=v.action==="round_close";
   const body=el("div","stack",row(el("strong","identity",text(terms.symbol||r.symbol||pre.symbol)),el("span","badge",label(v.state))),
     detail([["交易模式",label(v.mode)],["操作",label(v.action)],["意向编号",v.id],["确认截止",when(v.expires)]]));
   const pairs=[];
@@ -301,14 +354,21 @@ function receipt(v){
   if(r.cumulative_base!=null)pairs.push(["已成交",shares(r.cumulative_base)+" 股"]);
   if(finite(r.quantity)&&finite(r.cumulative_base))pairs.push(["剩余",shares(Math.max(0,Number(r.quantity)-Number(r.cumulative_base)))+" 股"]);
   if(r.exchange_order_id)pairs.push(["币安委托号",r.exchange_order_id]);
+  if(force){
+    const round=r.id?r:pre;
+    const estimate=round.projection?.accounting_verified===false?null:(round.projection?.qty??round.qty);
+    pairs.push(["本轮待卖股数",finite(estimate)?shares(estimate)+" 股":"待核对"]);
+    if(v.can_confirm)body.append(hint("确认后停止补仓，核清本轮挂单，再按合资格盘口限价卖出本轮剩余股数。撤单期间的新成交计入最终股数，休市或缺少报价时等待。"));
+  }
   if(pairs.length)body.append(detail(pairs));
   if(v.action==="session_round"&&pre.projection)body.append(renderProjection(pre.projection,true));
   if(r.reason||pre.reason)body.append(hint(r.reason||pre.reason));
   for(const f of v.fills||[])body.append(hint(label(f.side)+" · "+shares(f.quantity)+" 股 · 费用 "+decimal(f.fees)+" USDC"));
   const opts=[];
-  if(returnDraft&&["READY","PREVIEW_ONLY","EXPIRED"].includes(v.state))opts.push(btn("返回修改",returnDraft));
+  if(force&&v.state==="READY")opts.push(btn("取消",closeSheet));
+  else if(returnDraft&&["READY","PREVIEW_ONLY","EXPIRED"].includes(v.state))opts.push(btn("返回修改",returnDraft));
   if(v.can_confirm && canSend(v) && (!v.expires||Number(v.expires)>Date.now()/1000)){
-    const confirm=btn("确认"+label(v.mode)+" · "+label(v.action),async()=>{
+    const confirm=btn(force?"确认强制平仓":"确认"+label(v.mode)+" · "+label(v.action),async()=>{
       if(confirmBusy)return;
       confirmBusy=true;const version=++sheetVersion;const id=v.id;returnDraft=null;
       openSheet("提交确认",hint("正在按意向编号 "+id+" 提交…"));
@@ -321,7 +381,7 @@ function receipt(v){
       }catch(err){
         if(sheetVersion===version&&sheet.open)openSheet("提交结果待核对",el("div","stack",hint("意向编号 "+id),hint(err.message)),[btn("查询订单状态",()=>queryIntent(id),"primary")]);
       }finally{confirmBusy=false;}
-    },"primary");opts.push(confirm);
+    },force?"sell":"primary");opts.push(confirm);
   }else if(v.state==="EXPIRED"&&returnDraft)body.append(hint("预检已过期，请返回修改后重新预检。"));
   else if(v.state==="PREVIEW_ONLY")body.append(hint("当前模式只允许预检。"));
   if(!v.can_confirm)opts.push(btn("查询订单状态",()=>queryIntent(v.id)));
@@ -354,10 +414,14 @@ function distanceBand(p,bid){
 }
 function renderProjection(p, preview=false){
   const rows=Array.isArray(p.levels)?p.levels:[], bid=p.eligible===false?null:p.bid;
-  const ref=!validPrice(bid)&&["CLOSED","MARKET_CLOSED","WEEKEND_CLOSED"].includes(p.phase)?p.reference_close:null;
-  const marked=validPrice(bid)?bid:ref;
+  const previewPrice=preview?p.ask??p.reference_ask:null;
+  const ref=validPrice(previewPrice)?previewPrice:
+    !validPrice(bid)&&["CLOSED","MARKET_CLOSED","WEEKEND_CLOSED"].includes(p.phase)?p.reference_close:null;
+  const marked=validPrice(previewPrice)?previewPrice:validPrice(bid)?bid:ref;
   const figure=el("figure","chart",el("figcaption","",el("strong","",preview?"逐档价格预估":"本轮成交与价格")));
   figure.dataset.projection=preview?"preview":"running";
+  if(validPrice(previewPrice))figure.append(hint("参考卖一 "+asPrice(previewPrice)+" · "+
+    when(p.reference_quote_at_ms??p.quote_at_ms)+"。确认后按所选时段重新取价。"));
   figure.append(el("div","legend",el("span","","含费保本价"),el("span","","目标卖价")));
   const points=rows.map((item,index)=>({...item,index:item.index??index}));
   const extra=validPrice(p.break_even)||validPrice(p.target);
@@ -373,10 +437,10 @@ function renderProjection(p, preview=false){
     for(let i=0;i<3;i++){const v=lo+(hi-lo)*i/2,yy=y(v);
       graph.append(svg("line",{x1:left,y1:yy,x2:right+3,y2:yy,stroke:"#d6dfd6"}),svg("text",{x:left-3,y:yy+3,"text-anchor":"end"},decimal(v)));}
     if(validPrice(marked)){
-      const yy=y(marked),isBid=validPrice(bid),color=isBid?"#106e60":"#53635c",key=isBid?"bid":"reference";
+      const yy=y(marked),isBid=!preview&&validPrice(bid),color=isBid?"#106e60":"#53635c",key=isBid?"bid":"reference";
       graph.append(svg("line",{x1:left,x2:right+5,y1:yy,y2:yy,stroke:color,"stroke-dasharray":"4 3","data-price-marker":key}));
       const tag=svg("g",{"data-price-label":key});tag.append(svg("rect",{x:right+7,y:yy-12,width:87,height:24,rx:4,fill:color}),
-        svg("text",{x:right+11,y:yy-2,class:"price-tag"},isBid?"现价 · 买一":"参考收盘"),svg("text",{x:right+11,y:yy+9,class:"price-tag"},decimal(marked)));
+        svg("text",{x:right+11,y:yy-2,class:"price-tag"},isBid?"现价 · 买一":preview?"参考卖一":"参考收盘"),svg("text",{x:right+11,y:yy+9,class:"price-tag"},decimal(marked)));
       graph.append(tag);
     }
     for(const [key,color] of [["break_even","#886a0b"],["target","#087966"]]){
@@ -403,6 +467,18 @@ function renderProjection(p, preview=false){
       }
     }
     figure.append(graph);
+  }else if(preview&&rows.some(r=>finite(r.trigger_drop_pct))){
+    const graph=svg("svg",{viewBox:"0 0 326 92",role:"img","aria-label":"各档买入触发跌幅"});
+    const peak=Math.max(...rows.map(r=>Number(r.trigger_drop_pct)),1);
+    for(const [i,r] of rows.entries()){
+      const x=(i+.5)*326/rows.length;
+      const y=19+49*Number(r.trigger_drop_pct)/peak;
+      graph.append(svg("line",{x1:x,x2:x,y1:15,y2:y,stroke:"#c3d6c7","stroke-width":2}),
+        svg("circle",{cx:x,cy:y,r:3.5,fill:"#087966"}),
+        svg("text",{x,y:y-6,"text-anchor":"middle"},"−"+r.trigger_drop_pct+"%"),
+        svg("text",{x,y:85,"text-anchor":"middle"},stage(r.index)));
+    }
+    figure.append(graph,hint("暂缺参考卖一。取得报价后显示每档保本价和目标卖价。"));
   }else figure.append(hint(p.reason||"等待首个合资格盘口"));
   if(!preview){
     const metrics=[["现价 · 买一",validPrice(bid)?asPrice(bid):"暂无有效报价"],["报价时间",when(p.quote_at_ms)],
@@ -470,6 +546,8 @@ function roundCard(r){
   const controls=el("div","actions",btn("查看关联委托",()=>{orderSelection=r.id;orderKind="session-orders";return navigate("orders");}));
   if(r.state==="PAUSED"&&!r.stop_buys)controls.append(btn("继续等待",()=>prepare({action:"round_resume",target:r.id})));
   if(!["COMPLETED","RECONCILING"].includes(r.state)&&!r.stop_buys)controls.append(btn("停止新增买入",()=>prepare({action:"round_stop",target:r.id})));
+  if(health.runtime_mode==="LIVE"&&r.state!=="COMPLETED"&&!r.force_close)
+    controls.append(btn("强制平仓",()=>prepare({action:"round_close",target:r.id}),"sell"));
   card.append(controls);return card;
 }
 function renderStrategy(){
@@ -589,17 +667,28 @@ $("refresh").onclick=()=>refreshPage();
 window.addEventListener("hashchange",()=>{if(Object.hasOwn(pages,location.hash.slice(1)))void navigate(location.hash.slice(1));});
 async function start(){
   navState();
+  const url=new URL(location.href), launches=url.searchParams.getAll("launch"), entries=url.searchParams.getAll("entry");
+  const exchanging=launches.length>0 || entries.length>0;
+  if(exchanging){
+    session="";sessionStorage.removeItem("stockSession");
+    $("mode").textContent="验证身份";
+  }
   const tg=window.Telegram?.WebApp;tg?.ready();tg?.expand();
-  const url=new URL(location.href),launch=url.searchParams.get("launch");
-  if(launch&&tg?.initData){
-    const auth=await api("login",{launch,initData:tg.initData});
+  if(exchanging){
+    if(!tg?.initData)throw Error("请从管理 Bot 私聊重新打开交易台。");
+    let credentials;
+    if(entries.length===1 && entries[0]==="menu" && !launches.length)credentials={entry:"menu"};
+    else if(launches.length===1 && launches[0] && !entries.length)credentials={launch:launches[0]};
+    else throw Error("入口无效，请从管理 Bot 私聊重新打开交易台。");
+    const auth=await api("login",{...credentials,initData:tg.initData});
+    if(typeof auth.session!=="string" || !auth.session)throw Error("登录未完成，请从管理员私聊重新打开。");
     session=auth.session;sessionStorage.setItem("stockSession",session);
-    url.searchParams.delete("launch");history.replaceState(null,"",url);
+    url.searchParams.delete("launch");url.searchParams.delete("entry");history.replaceState(null,"",url);
   }
   if(!session){$("mode").textContent="未登录";throw Error("请从管理 Bot 私聊打开「美股交易台」。");}
   await refreshPage();
 }
-start().catch(showError);
+start().catch(err=>{$("mode").textContent="未登录";showError(err);});
 let syncingRound=false;
 async function refreshRound(){
   if(tab!=="strategy"||!session||!selectedRound||syncingRound||sheet.open||document.hidden)return;

@@ -211,10 +211,14 @@ class FakeTelegram:
         self.edited = []
         self.answers = []
         self.commands = []
+        self.chat_commands = {}
         self.command_menu_chat_id = None
 
-    def set_commands(self, commands):
-        self.commands = list(commands)
+    def set_commands(self, commands, *, chat_id=None):
+        if chat_id is None:
+            self.commands = list(commands)
+        else:
+            self.chat_commands[chat_id] = list(commands)
         return True
 
     def set_commands_menu(self, chat_id):
@@ -518,7 +522,7 @@ class FakeSystemMetrics:
 class TelegramFlowTests(TestCase):
     def _bot(
         self, root: Path, *, paper_enabled: bool = False, mutations_enabled: bool = False,
-        model_approval_enabled: bool = False,
+        model_approval_enabled: bool = False, miniapp_url: str = "",
     ) -> TradingManagementBot:
         token = root / "token"
         token.write_text("123456:test-token", encoding="utf-8")
@@ -556,6 +560,7 @@ class TelegramFlowTests(TestCase):
             model_approval_enabled=model_approval_enabled,
             bots={"grid": {"bot_name": "grid", "script": "grid", "conf": "grid"}},
             stocks_paper_trading_enabled=paper_enabled,
+            stocks_miniapp_public_url=miniapp_url,
             reports_root=reports_root,
         )
         bot = TradingManagementBot(settings)
@@ -1026,6 +1031,54 @@ class TelegramFlowTests(TestCase):
             self.assertIn("解除条件", text)
             bot.store.close()
 
+    def test_admin_menu_keeps_existing_commands_and_adds_stock_desk(self):
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory() as raw:
+            bot = self._bot(Path(raw), miniapp_url="https://desk.example/stocks/")
+            menu_url = "https://desk.example/stocks/?entry=menu"
+            chat = {"id": 7, "type": "private"}
+            bot.telegram = TelegramAPI("123:test")
+            bot.telegram._call = Mock(return_value={"message_id": 1})
+            bot._sync_command_menu()
+            commands, admin_commands, menu = bot.telegram._call.call_args_list
+            self.assertEqual("setMyCommands", commands.args[0])
+            self.assertEqual({"type": "all_private_chats"}, json.loads(commands.args[1]["scope"]))
+            base_commands = json.loads(commands.args[1]["commands"])
+            self.assertEqual(["start", "status", "profit"], [item["command"] for item in base_commands])
+            self.assertEqual("setMyCommands", admin_commands.args[0])
+            self.assertEqual({"type": "chat", "chat_id": 7}, json.loads(admin_commands.args[1]["scope"]))
+            self.assertEqual([*base_commands, {"command": "stocks", "description": "打开美股交易台"}],
+                             json.loads(admin_commands.args[1]["commands"]))
+            self.assertEqual("setChatMenuButton", menu.args[0])
+            self.assertEqual("7", menu.args[1]["chat_id"])
+            self.assertEqual({"type": "commands"}, json.loads(menu.args[1]["menu_button"]))
+
+            bot.handle_update({"update_id": 1, "message": {"chat": chat, "from": chat, "text": "/start"}})
+            bot.handle_update({"update_id": 2, "callback_query": {"id": "home", "from": chat, "data": "m:home",
+                              "message": {"chat": chat, "message_id": 1}}})
+            web_app_button = {"text": "打开美股交易台", "web_app": {"url": menu_url}}
+            for method in ("sendMessage", "editMessageText"):
+                payloads = [call.args[1] for call in bot.telegram._call.call_args_list if call.args[0] == method]
+                self.assertEqual(1, len(payloads))
+                rows = json.loads(payloads[0]["reply_markup"])["inline_keyboard"]
+                self.assertEqual(web_app_button, rows[0][0])
+                self.assertIn("m:stock", [item.get("callback_data") for row in rows for item in row])
+            bot.handle_update({"update_id": 3, "message": {"chat": chat, "from": chat, "text": "/stocks"}})
+            method, payload = bot.telegram._call.call_args.args
+            self.assertEqual("sendMessage", method)
+            self.assertEqual(web_app_button, json.loads(payload["reply_markup"])["inline_keyboard"][0][0])
+            for update_id, sender, destination in (
+                (4, {"id": 8}, {"id": 8, "type": "private"}),
+                (5, chat, {"id": -10, "type": "group"}),
+            ):
+                bot.telegram._call.reset_mock()
+                bot.handle_update({"update_id": update_id, "message": {
+                    "chat": destination, "from": sender, "text": "/stocks",
+                }})
+                bot.telegram._call.assert_not_called()
+            bot.store.close()
+
     def test_fixed_commands_map_to_the_same_inline_pages(self):
         with tempfile.TemporaryDirectory() as raw:
             bot = self._bot(Path(raw))
@@ -1036,6 +1089,7 @@ class TelegramFlowTests(TestCase):
             self.assertEqual(["start", "status", "profit"], [
                 item["command"] for item in bot.telegram.commands
             ])
+            self.assertEqual(bot.telegram.commands, bot.telegram.chat_commands[7])
             self.assertEqual(7, bot.telegram.command_menu_chat_id)
             for update_id, command, heading in (
                 (101, "/start", "交易系统维护管理 Bot V3"),

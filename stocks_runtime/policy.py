@@ -107,6 +107,14 @@ class StocksExecutorPolicy:
         if symbol not in self.symbols:
             raise ValueError(f"{symbol} is not present in the current direct-equity exchangeInfo")
         side = trade_side_name(config.get("side"))
+        wallet_sell = (session_request if session_request is not None else config).get("wallet_sell") is True
+        if wallet_sell:
+            if (side != "SELL" or executor_type != "order_executor"
+                    or config.get("managed_source_owner") not in (None, "unassigned")
+                    or session_request and session_request.get("round_id")):
+                raise ValueError("普通钱包卖出不能使用指定归属批次")
+            if self.mode != "LIVE" or not self.live_authorized or not self.new_risk_ready():
+                raise PermissionError("等待核实实盘权限、资金钱包及成交对账")
         if self.mode != "PAPER" and self.live_account is not None:
             if self.live_account.current is None:
                 raise PermissionError("币安资金钱包持仓快照不可用")
@@ -150,7 +158,7 @@ class StocksExecutorPolicy:
                     raise ValueError(f"{field} supports LIMIT or MARKET only")
         limits = await self.ledger.active_limits()
         current_pnl = await self.ledger.managed_pnl(self.prices)
-        if self.trading_date and (session_request is None or reserve):
+        if self.trading_date and (reserve or session_request is None and not wallet_sell):
             await self.ledger.set_trading_date(self.trading_date, current_pnl)
         daily_pnl = await self.ledger.daily_pnl(current_pnl)
         if side == "BUY" and daily_pnl <= -limits.daily_loss_limit:
@@ -214,7 +222,13 @@ class StocksExecutorPolicy:
             str(config.get("managed_source_owner") or "unassigned")
             if executor_type == "order_executor" and side == "SELL" else None
         )
-        if side == "SELL" and source_owner:
+        if wallet_sell:
+            available = await self.ledger.wallet_sell_capacity(symbol, executor_id=exclude_executor_id)
+            if available is None:
+                raise PermissionError("币安可卖股数待核实")
+            if available < amount:
+                raise LedgerLimitExceeded("实际可卖股数不足，策略持仓与挂单预留不可用于本次卖出")
+        elif side == "SELL" and source_owner:
             available = await self.ledger.managed_available(source_owner, symbol)
             if session_request is not None and exclude_executor_id:
                 reserved = await self.ledger.executor_record(exclude_executor_id)

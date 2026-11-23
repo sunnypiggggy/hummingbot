@@ -114,7 +114,14 @@ def rule_receipt(item):
             f"意向 {key} · {terms.get('symbol','—')} · {session_label}"]
     if action in RULE_OPERATIONS:
         text.append("目标编号 "+p["target"])
-    if "first_drop" in terms:
+    if action == "round_close":
+        state = result if result.get("id") else preview
+        chart = state.get("projection") or {}
+        remaining = "待核对" if chart.get("accounting_verified") is False else field(state, "qty")
+        text.append(f"本轮待卖股数 {remaining}")
+        if item["state"] == "READY":
+            text.append("确认后停止补仓，核清本轮挂单，再按合资格盘口限价卖出本轮剩余股数。撤单期间的新成交计入最终股数。")
+    elif "first_drop" in terms:
         text += [f"首个可用卖一锁定后，跌 {terms['first_drop']}% 买 {terms['first_amount']} USDC。",
                  f"此后每跌 {terms['spacing']} 个百分点补 {terms['add_amount']} USDC，最多 {terms['adds']} 次。",
                  ("扣费后净赚 " + str(terms["take_value"]) + " USDC" if terms["take_mode"]=="NET" else
@@ -152,7 +159,10 @@ def rule_receipt(item):
         if action=="session_order":
             buttons.append([("撤销委托余量","d:ruleop:session_cancel:"+key)])
         else:
-            buttons.append([("停止后续买入","d:ruleop:round_stop:"+key)])
+            if not result.get("stop_buys"):
+                buttons.append([("停止后续买入","d:ruleop:round_stop:"+key)])
+            if not result.get("force_close") and result.get("state")!="COMPLETED":
+                buttons.append([("强制平仓","d:ruleop:round_close:"+key)])
             if result.get("state")=="PAUSED" and not result.get("stop_buys"):
                 buttons.append([("恢复观察","d:ruleop:round_resume:"+key)])
     buttons.append([("查询订单状态","d:view:"+key),("返回意向","d:intents")])
