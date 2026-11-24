@@ -1,6 +1,6 @@
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 
@@ -105,7 +105,9 @@ def test_wallet_valuation_excludes_unverified_residual_from_cost_and_unrealized_
 async def test_portfolio_covers_unassigned_wallet_and_uses_the_exact_symbols_fresh_quote():
     ledger = SimpleNamespace(
         capital_usage=AsyncMock(return_value=dict(pending_buy_principal=0, fee_reserve=0)),
-        managed_position_rows=AsyncMock(return_value=[]),
+        managed_position_rows=AsyncMock(return_value=[
+            {"symbol": "SKHY", "owner_id": ":round:r01", "total_base": Decimal("1")},
+        ]),
         whitelist_rows=AsyncMock(return_value=[]),
         wallet_sell_capacity=AsyncMock(return_value=Decimal("2")),
     )
@@ -138,11 +140,14 @@ async def test_portfolio_covers_unassigned_wallet_and_uses_the_exact_symbols_fre
     assert mu["mark_at_ms"] == 1780000000500
     assert mu["market_value"] == Decimal("50")
     assert mu["unrealized_pnl"] is None
-    assert skhyv["manual_sellable"] is None
-    assert skhyv["sell_block_reason"]
+    assert (skhyv["symbol"], skhyv["wallet_symbol"], skhyv["trade_symbol"]) == ("SKHYV", "EQ_SKHYV", "SKHY")
+    assert skhyv["manual_sellable"] == Decimal("2")
+    assert skhyv["strategy_held"] == Decimal("1")
+    assert "sell_block_reason" not in skhyv
+    assert next(item for item in result["catalog"] if item["symbol"] == "SKHY")["buyable"] is False
     assert skhyv["mark_price"] == Decimal("20") and skhyv["mark_symbol"] == "SKHY"
     assert skhyv["market_value"] == Decimal("60")
-    ledger.wallet_sell_capacity.assert_awaited_once_with("MU")
+    assert ledger.wallet_sell_capacity.await_args_list == [call("MU"), call("SKHY")]
 
     account.equity_marks = lambda snapshot: {
         "MU": (Decimal("24"), 1780000000500),
@@ -156,3 +161,21 @@ async def test_portfolio_covers_unassigned_wallet_and_uses_the_exact_symbols_fre
     assert sum(position["market_value"] for position in result["positions"]) == Decimal(result["positions_market_value"])
     assert Decimal(result["equity"]) == result["cash_wallet_total"] + Decimal(result["positions_market_value"])
     assert result["equity_at_ms"] == 1780000000000
+
+    account.current["items"].append(dict(symbol="SKHY", asset="EQ_SKHY", total=Decimal(0), available=Decimal(0)))
+    result = await portfolio(state, 60)
+    assert [p["symbol"] for p in result["positions"]] == ["MU", "SKHYV"]
+    assert result["positions"][1]["manual_sellable"] == Decimal("2")
+
+    account.current["items"][-1].update(total=Decimal("4"), available=Decimal("4"))
+    ledger.wallet_sell_capacity.reset_mock()
+    result = await portfolio(state, 60)
+    legacy, current = result["positions"][1:]
+    assert legacy["manual_sellable"] is None and current["manual_sellable"] is None
+    assert legacy["sell_block_reason"] == current["sell_block_reason"]
+    ledger.wallet_sell_capacity.assert_awaited_once_with("MU")
+
+    policy.mode = "SHADOW"
+    result = await portfolio(state, 60)
+    assert result["positions"][1]["trade_symbol"] is None
+    assert result["positions"][1]["manual_sellable"] is None

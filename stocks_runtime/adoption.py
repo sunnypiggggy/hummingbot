@@ -21,7 +21,15 @@ def decimal_value(value, *, positive=False):
     return number
 
 
-def wallet_evidence(snapshot, symbol, max_age, now=None):
+def _wallet_row_amounts(row):
+    amounts = [decimal_value(row[key]) for key in ("available", "locked", "freeze", "withdrawing")]
+    total = sum(amounts)
+    if "total" in row and decimal_value(row["total"]) != total:
+        raise ValueError("Funding Wallet components do not reconcile")
+    return amounts[0], total
+
+
+def wallet_evidence(snapshot, symbol, max_age, now=None, *, legacy_symbol=None):
     if not snapshot or snapshot.get("source") != SOURCE:
         raise ValueError("A verified Funding Wallet stock balance is required")
     stamp = int(snapshot["observed_at_ms"])
@@ -29,19 +37,23 @@ def wallet_evidence(snapshot, symbol, max_age, now=None):
     if not 0 <= age <= max_age:
         raise ValueError("Funding Wallet balance is stale")
     if "items" in snapshot:
-        matches = [r for r in snapshot["items"] if r.get("asset") == f"EQ_{symbol}"]
-        if len(matches) != 1:
+        assets = {f"EQ_{symbol}"}
+        if legacy_symbol:
+            assets.add(f"EQ_{legacy_symbol}")
+        matches = [row for row in snapshot["items"] if row.get("asset") in assets]
+        if not matches or len({row["asset"] for row in matches}) != len(matches):
             raise ValueError("No unique direct-equity balance for this symbol")
-        row = matches[0]
+        balances = [_wallet_row_amounts(row) for row in matches]
+        funded = [(free, total) for free, total in balances if total]
+        if len(funded) > 1:
+            raise ValueError("Both current and legacy Funding Wallet balances require reconciliation")
+        free, total = funded[0] if funded else balances[0]
     else:
         row = snapshot
         if row.get("symbol", symbol) != symbol or row.get("asset", f"EQ_{symbol}") != f"EQ_{symbol}":
             raise ValueError("Funding Wallet symbol mismatch")
-    amounts = [decimal_value(row[key]) for key in ("available", "locked", "freeze", "withdrawing")]
-    total = sum(amounts)
-    if "total" in row and decimal_value(row["total"]) != total:
-        raise ValueError("Funding Wallet components do not reconcile")
-    return amounts[0], total, stamp
+        free, total = _wallet_row_amounts(row)
+    return free, total, stamp
 
 
 async def initialize_adoptions(connection, schema):

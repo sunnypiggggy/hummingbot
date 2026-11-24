@@ -13,14 +13,13 @@ from stocks_runtime.position_cost import ConfirmedBuy, verify_position_cost
 logger = logging.getLogger(__name__)
 DAY_MS = 86_400_000
 # Nasdaq confirmed SKHYV became SKHY for the same ADR, CUSIP 78392B206.
-# This mapping is used only for reading historical fills and valuing the wallet.
-VALUATION_SYMBOLS = {"SKHYV": "SKHY"}
+LEGACY_EQUITY_LISTINGS = {"SKHYV": "SKHY"}
 # Sandisk's 8-K records the split effective Nov 19, 2026, 16:01 US Eastern.
 SPLITS = {"SNDK": ((int(datetime.fromisoformat("2026-11-19T16:01:00-05:00").timestamp() * 1000), Decimal(8)),)}
 
 
 def account_quote_symbol(symbol):
-    return VALUATION_SYMBOLS.get(symbol, symbol)
+    return LEGACY_EQUITY_LISTINGS.get(symbol, symbol)
 
 
 class WalletPositionCosts:

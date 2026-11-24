@@ -1,4 +1,5 @@
 """Read models and server-side sizing for the Telegram stock desk."""
+from collections import Counter
 from decimal import Decimal, ROUND_DOWN
 
 from stocks_runtime.account_costs import account_quote_symbol
@@ -37,7 +38,7 @@ def truncated(value, step=CENT):
 
 
 def identity(symbol):
-    display_symbol = "SKHY" if symbol == "SKHYV" else symbol
+    display_symbol = account_quote_symbol(symbol)
     listing = ("AMEX:" if display_symbol == "SPY" else "NASDAQ:") + display_symbol
     response = {"symbol": symbol, "name": CATALOG.get(display_symbol, symbol),
                 "kind": "ETF" if display_symbol in {"QQQ", "SPY"} else "STOCK",
@@ -64,9 +65,10 @@ def spendable(snapshot, usage):
     return (max(ZERO, free - reserved) if free is not None else None), reserved
 
 
-def summarize_position(wallet, lots, inventory_known, manual_sellable=None, *, mark=None, basis=None):
+def summarize_position(wallet, lots, inventory_known, manual_sellable=None, *, mark=None, basis=None,
+                       inventory_symbol=None):
     symbol = wallet["symbol"]
-    owned = [lot for lot in lots if lot["symbol"] == symbol]
+    owned = [lot for lot in lots if lot["symbol"] in {symbol, inventory_symbol}]
     shares = decimal(wallet["total"])
     strategy = sum((decimal(lot["total_base"]) for lot in owned if lot["owner_id"].startswith(":round:")), ZERO)
     if basis is not None and (basis.shares <= 0 or basis.shares + basis.unverified_shares != shares):
@@ -121,18 +123,27 @@ async def portfolio(state, seconds, *, include_history=True):
     if snapshot:
         costs = getattr(state, "stocks_account_costs", None)
         account_costs = await costs.current(snapshot) if costs is not None else {}
+        funded_wallets = [row for row in snapshot["items"] if decimal(row["total"]) > ZERO]
+        funded_listings = Counter(account_quote_symbol(row["symbol"]) for row in funded_wallets)
         positions = []
-        for wallet in snapshot["items"]:
+        for wallet in funded_wallets:
             symbol = wallet["symbol"]
-            can_query = inventory_known and symbol in policy.symbols
-            available = await ledger.wallet_sell_capacity(symbol) if can_query else None
             ticker = account_quote_symbol(symbol)
+            trade_symbol = ticker if policy.mode == "LIVE" else symbol
+            listed = trade_symbol in policy.symbols
+            ambiguous = policy.mode == "LIVE" and funded_listings[ticker] > 1
+            can_query = inventory_known and listed and not ambiguous
+            available = await ledger.wallet_sell_capacity(trade_symbol) if can_query else None
             position = summarize_position(
                 wallet, lots, inventory_known, available,
                 mark=valuation_marks.get(ticker) if valuation_marks is not None else position_mark(connector, ticker),
-                basis=account_costs.get(symbol))
-            if symbol not in policy.symbols:
+                basis=account_costs.get(symbol),
+                inventory_symbol=trade_symbol if listed and not ambiguous else None)
+            position["trade_symbol"] = trade_symbol if listed else None
+            if not listed:
                 position["sell_block_reason"] = "币安当前未提供此股票的交易规则"
+            elif ambiguous:
+                position["sell_block_reason"] = "资金钱包存在同一证券的多条持仓，可卖股数待核实"
             positions.append(position)
     return {
         **valuation, "status": "fresh" if snapshot else "unavailable",

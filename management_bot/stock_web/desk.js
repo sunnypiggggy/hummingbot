@@ -121,6 +121,11 @@ function closeSheet(){sheet.close();}
 sheet.addEventListener("close",()=>{sheetVersion++;ticket=null;viewReceipt=null;returnDraft=null;confirmBusy=false;});
 $("close").onclick=closeSheet;
 function walletCode(a){return String(a.wallet_symbol||a.symbol||"—").replace(/^EQ_/,"");}
+function tradeCode(a){return a.trade_symbol===undefined?a.symbol:a.trade_symbol;}
+function positionForTrade(symbol){
+  const positions=(port.positions||[]).filter(p=>validPrice(p.total)&&tradeCode(p)===symbol);
+  return positions.find(p=>p.symbol===symbol)||positions[0];
+}
 function stockId(a){return el("div","",el("strong","identity",walletCode(a)),el("p","muted",a.name||""));}
 function marketPhase(v){return v==="PUBLIC_DATA_ONLY"?"时段未知":label(v);}
 function liveBlock(){
@@ -391,11 +396,12 @@ function renderHoldings(){
   else if(!port.positions?.length)rows.append(el("p","empty","资金钱包暂无美股持仓。"));
   else for(const a of port.positions){
     const identity=stockId(a);
-    if(a.wallet_symbol&&walletCode(a)!==a.symbol)identity.append(hint("交易代码 "+a.symbol));
-    const item=port.catalog?.find(c=>c.symbol===a.symbol)||{};
+    const symbol=tradeCode(a);
+    if(symbol&&a.wallet_symbol&&walletCode(a)!==symbol)identity.append(hint("交易代码 "+symbol));
+    const item=port.catalog?.find(c=>c.symbol===symbol)||{};
     const sellable=finite(a.manual_sellable)?Number(a.manual_sellable):null;
-    const canSell=sellable>0;
-    const sell=btn("卖出",()=>openTicket(a.symbol,"SELL"),"sell",!canSell);
+    const canSell=Boolean(symbol)&&sellable>0;
+    const sell=btn("卖出",()=>openTicket(symbol,"SELL"),"sell",!canSell);
     let sellNote=null;
     if(!canSell){
       const reason=a.sell_block_reason||(sellable===null?"可卖股数待核实":
@@ -413,7 +419,7 @@ function renderHoldings(){
         ...(scopedCost(a)?[["成本核实范围",shares(a.cost_basis_shares)+" 股 · "+shares(a.cost_unverified_shares)+" 股待核实"]]:[]),
         ...(canSell?[["可卖",shares(sellable)+" 股"]]:[])]),
       strategy,research({...item,...a}),el("div","holding-actions",el("div","actions",
-        btn("补仓",()=>openTicket(a.symbol,"BUY"),"buy",item.buyable!==true),sell),sellNote)));
+        btn("补仓",()=>openTicket(symbol,"BUY"),"buy",item.buyable!==true),sell),sellNote)));
   }
   container.append(rows);return container;
 }
@@ -421,7 +427,7 @@ function renderCatalog(){
   const card=el("div","stack");const catalog=port.catalog||[];
   card.append(choice("标的",choices(["全部","个股","ETF"]),tradeFilter,(v)=>{tradeFilter=v;paint();}));
   for(const a of catalog.filter(a=>tradeFilter==="全部"||((a.kind||a.type||"").toUpperCase()==="ETF")=== (tradeFilter==="ETF"))){
-    const held=port.positions?.find(p=>p.symbol===a.symbol);
+    const held=positionForTrade(a.symbol);
     card.append(el("article","catalog-row",row(stockId(a),el("span","badge",a.buyable!==true?"仅观察":a.overnight_supported===true?"支持 24 小时":a.overnight_supported===false?"盘中":"时段待核实")),
       research(a),el("div","actions",btn(held?"补仓":"买入",()=>openTicket(a.symbol,"BUY"),"buy",a.buyable!==true),
       held?btn("卖出",()=>openTicket(a.symbol,"SELL"),"sell",!finite(held.manual_sellable)||Number(held.manual_sellable)<=0):null)));
@@ -445,7 +451,8 @@ async function fetchTicket(){
 }
 function paintTicket(){
   const d=ticket, t=d.snapshot,buy=d.side==="BUY";
-  const a=[...(port.catalog||[]),...(port.positions||[])].find(a=>a.symbol===d.symbol)||{};
+  const held=positionForTrade(d.symbol);
+  const a=port.catalog?.find(a=>a.symbol===d.symbol)||held||{};
   const body=el("div","");
   body.append(choice("交易时段",[{value:"RTH",name:"盘中"},{value:"24H",name:"24 小时",disabled:a.overnight_supported===false}],d.session,v=>{
     d.session=v;if(v==="24H")d.kind="LIMIT";return fetchTicket();
@@ -481,7 +488,6 @@ function paintTicket(){
     if(finite(allocated)&&Number(available)>0){
       const bar=el("progress","");bar.max=Number(available);bar.value=Number(allocated);bar.setAttribute("aria-label",buy?"本次使用资金":"本次卖出股数");body.append(bar);
     }
-    const held=port.positions?.find(p=>p.symbol===d.symbol);
     const costShares=held&&Object.hasOwn(held,"cost_basis_shares")?held.cost_basis_shares:held?.total;
     const averageAfter=buy&&validPrice(held?.average_cost)&&validPrice(costShares)&&validPrice(selected.shares)
       &&finite(selected.principal)&&finite(selected.fee)

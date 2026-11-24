@@ -20,8 +20,9 @@ from stocks_runtime.session_rounds import SessionRounds
 
 
 class LocalVenue:
-    def __init__(self, ledger, wallet):
+    def __init__(self, ledger, wallet, symbol="MU"):
         self.ledger, self.wallet = ledger, wallet
+        self.symbol = symbol
         self.trading_date = "2026-11-23"
         self.bid, self.ask = D("99.95"), D("100")
         self.stale = False
@@ -30,7 +31,7 @@ class LocalVenue:
         self.orders = None
 
     async def session_market(self, symbol, session):
-        assert (symbol, session) == ("MU", "24H")
+        assert (symbol, session) == (self.symbol, "24H")
         now = int(time.time() * 1000)
         self.wallet["observed_at_ms"] = now
         return dict(eligible=True, bid=self.bid, ask=self.ask, step_size=D(".01"), tick_size=D(".01"),
@@ -83,21 +84,21 @@ async def temporary_round_ledger():
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not os.getenv("STOCKS_SESSION_TEST_DSN"), reason="requires a designated loopback PostgreSQL")
-async def test_wallet_sell_reserves_only_verified_shares_and_excludes_strategy_with_partial_cancel():
+@pytest.mark.parametrize(("symbol", "wallet_symbol"), [("MU", "MU"), ("SKHY", "SKHYV")])
+async def test_wallet_sell_reserves_only_verified_shares_and_excludes_strategy_with_partial_cancel(symbol, wallet_symbol):
     async with temporary_round_ledger() as ledger:
         await ledger.set_live_authorized(True)
-        await ledger.ensure_whitelist({"MU"})
         ledger.set_quote_balances(D(500), D(500))
+        holding = dict(symbol=wallet_symbol, asset=f"EQ_{wallet_symbol}", total=D(4), available=D(4),
+                       locked=0, freeze=0, withdrawing=0)
         wallet = dict(source="binance_funding_wallet", observed_at_ms=int(time.time()*1000),
-                      usdc_total=D(500), usdc_available=D(500),
-                      items=[dict(symbol="MU", asset="EQ_MU", total=D(4), available=D(4), locked=0,
-                                  freeze=0, withdrawing=0)])
+                      usdc_total=D(500), usdc_available=D(500), items=[holding])
         ledger.funding_snapshot = wallet
         policy = StocksExecutorPolicy(ledger, "LIVE", True)
-        policy.update_market({"MU"}, {"MU": D(100)})
+        policy.update_market({symbol}, {symbol: D(100)})
         policy.live_account = SimpleNamespace(current=wallet)
         policy.history = SimpleNamespace(ready=True, external_latched=False)
-        venue = LocalVenue(ledger, wallet)
+        venue = LocalVenue(ledger, wallet, symbol)
         app = SimpleNamespace(state=SimpleNamespace(stocks_ledger=ledger, stocks_policy=policy,
             stocks_connector=venue, stocks_economic_authorized=True, stocks_settings=SimpleNamespace(mode="LIVE")))
         venue.orders = SessionOrders(app)
@@ -105,15 +106,29 @@ async def test_wallet_sell_reserves_only_verified_shares_and_excludes_strategy_w
         async with ledger._pool.acquire() as db:
             await db.execute(f"""INSERT INTO {ledger.SCHEMA}.inventory_lots
                 (owner_id,symbol,total_base,available_base,cost_quote)
-                VALUES ('unassigned','MU',0.5,0.5,45),(':round:test-round','MU',1,1,90)""")
-        assert await ledger.wallet_sell_capacity("MU") == 3
-        request = dict(id="wallet-001", symbol="MU", side="SELL", session="24H", shares="1.5", wallet_sell=True)
+                VALUES ('unassigned',$1,0.5,0.5,45),(':round:test-round',$1,1,1,90)""", symbol)
+        if wallet_symbol != symbol:
+            assert await ledger.wallet_sell_capacity(wallet_symbol) is None
+            current = dict(holding, symbol=symbol, asset=f"EQ_{symbol}")
+            wallet["items"].append(current)
+            assert await ledger.wallet_sell_capacity(symbol) is None
+            current.update(total=0, available=0)
+            assert await ledger.wallet_sell_capacity(symbol) == 3
+            wallet["items"].remove(current)
+            async with ledger._pool.acquire() as db:
+                await db.execute(f"""INSERT INTO {ledger.SCHEMA}.inventory_lots
+                    (owner_id,symbol,total_base,available_base,cost_quote)
+                    VALUES (':round:legacy',$1,1,1,90)""", wallet_symbol)
+                assert await ledger._wallet_sell_inventory(db, symbol) is None
+                await db.execute(f"DELETE FROM {ledger.SCHEMA}.inventory_lots WHERE symbol=$1", wallet_symbol)
+        assert await ledger.wallet_sell_capacity(symbol) == 3
+        request = dict(id="wallet-001", symbol=symbol, side="SELL", session="24H", shares="1.5", wallet_sell=True)
         venue.stale = True
         assert (await venue.orders.preview(request))["allowed"]
         assert not venue.posts
         await venue.orders.confirm(request)
-        assert await ledger.wallet_sell_capacity("MU") == D("1.5")
-        assert await ledger.managed_available("unassigned", "MU") == 0
+        assert await ledger.wallet_sell_capacity(symbol) == D("1.5")
+        assert await ledger.managed_available("unassigned", symbol) == 0
         with pytest.raises(LedgerLimitExceeded):
             await venue.orders.confirm(dict(request, id="wallet-002", shares="1.51"))
         with pytest.raises(ValueError):
@@ -128,8 +143,9 @@ async def test_wallet_sell_reserves_only_verified_shares_and_excludes_strategy_w
         assert len(venue.posts) == 1
         assert (await venue.orders.confirm(request))["state"] == "OPEN"
         cid = next(iter(venue.posts))
+        assert venue.posts[cid]["symbol"] == symbol
         await venue.fill(cid, ".8", "80", ".4", "PARTIALLY_FILLED")
-        assert await ledger.wallet_sell_capacity("MU") is None  # Newer execution than wallet.
+        assert await ledger.wallet_sell_capacity(symbol) is None  # Newer execution than wallet.
         await venue.orders.cancel(request["id"])
         assert venue.cancels == [cid]
         await venue.fill(cid, ".8", "80", ".4", "CANCELED")
@@ -138,18 +154,18 @@ async def test_wallet_sell_reserves_only_verified_shares_and_excludes_strategy_w
         wallet["items"][0].update(total=D("3.2"), available=D("3.2"))
         await asyncio.sleep(.005)
         wallet["observed_at_ms"] = int(time.time() * 1000)
-        assert await ledger.wallet_sell_capacity("MU") == D("2.2")
-        assert await ledger.managed_total(":round:test-round", "MU") == 1
-        assert await ledger.managed_total("unassigned", "MU") == 0
-        assert await ledger.managed_available("unassigned", "MU") == 0
+        assert await ledger.wallet_sell_capacity(symbol) == D("2.2")
+        assert await ledger.managed_total(":round:test-round", symbol) == 1
+        assert await ledger.managed_total("unassigned", symbol) == 0
+        assert await ledger.managed_available("unassigned", symbol) == 0
         assert await ledger.realized_pnl() == D(5)
         row = await venue.orders.get(request["id"])
         assert (row["state"], row["cumulative_base"], row["cumulative_fee"]) == ("CANCELED", D(".8"), D(".8"))
         async with ledger._pool.acquire() as db:
             assert await db.fetchval(f"""SELECT fees_quote FROM {ledger.SCHEMA}.inventory_lots
-                WHERE owner_id='unassigned' AND symbol='MU'""") == D(".5")
+                WHERE owner_id='unassigned' AND symbol=$1""", symbol) == D(".5")
         wallet["observed_at_ms"] -= 100000000
-        assert await ledger.wallet_sell_capacity("MU") is None
+        assert await ledger.wallet_sell_capacity(symbol) is None
 
 
 @pytest.mark.asyncio

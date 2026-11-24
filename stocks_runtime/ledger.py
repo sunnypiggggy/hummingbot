@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 from hummingbot.connector.exchange.binance_stocks.binance_stocks_position_provider import EquityPosition
+from stocks_runtime.account_costs import LEGACY_EQUITY_LISTINGS
 from stocks_runtime.executor_config import session_round_owner
 
 
@@ -24,6 +25,7 @@ ACTIVE_INTENT_STATES = {
     "RESERVED", "RUNNING", "EXIT_PENDING", "CLOSING", *SCHEDULED_INTENT_STATES,
 }
 TERMINAL_ORDER_STATES = {"FILLED", "CANCELED", "EXPIRED", "REJECTED", "FAILED"}
+LEGACY_WALLET_SYMBOL = {listing: legacy for legacy, listing in LEGACY_EQUITY_LISTINGS.items()}
 
 
 def _decode_jsonb_fields(row: Any, *fields: str) -> Optional[Dict[str, Any]]:
@@ -552,11 +554,24 @@ class PostgresManagedLedger:
     async def _wallet_sell_inventory(self, db, symbol, executor_id=None):
         from stocks_runtime.adoption import wallet_evidence
 
+        if symbol in LEGACY_EQUITY_LISTINGS:
+            return None
+        # Binance's signed SKHY fills (including settled sells) reconcile with
+        # EQ_SKHYV. Use the current listing for all orders and reservations.
+        legacy = LEGACY_WALLET_SYMBOL.get(symbol)
         try:
-            free, total, observed = wallet_evidence(self.funding_snapshot, symbol, self.freshness_seconds)
+            free, total, observed = wallet_evidence(
+                self.funding_snapshot, symbol, self.freshness_seconds, legacy_symbol=legacy)
         except (ValueError, KeyError, ArithmeticError):
             return None
         s = self.SCHEMA
+        if legacy and await db.fetchval(f"""SELECT
+                EXISTS(SELECT 1 FROM {s}.inventory_lots WHERE symbol=$1 AND total_base>0) OR
+                EXISTS(SELECT 1 FROM {s}.executor_intents WHERE symbol=$1 AND status=ANY($2::text[])) OR
+                EXISTS(SELECT 1 FROM {s}.managed_orders WHERE symbol=$1 AND
+                    (status<>ALL($3::text[]) OR updated_at>=to_timestamp($4::double precision/1000)))""",
+                legacy, list(ACTIVE_INTENT_STATES), list(TERMINAL_ORDER_STATES), observed):
+            return None
         row = await db.fetchrow(f"""SELECT
                 COALESCE(SUM(total_base),0) AS assigned,
                 COALESCE(SUM(available_base) FILTER(WHERE owner_id='unassigned'),0) AS manual,
