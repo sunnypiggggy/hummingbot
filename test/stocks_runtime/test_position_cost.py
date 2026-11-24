@@ -83,27 +83,34 @@ async def test_tied_opposing_executions_cannot_bootstrap_a_moving_average():
 
 
 @pytest.mark.asyncio
-async def test_single_filled_buy_accepts_wallet_extra_digit_only_with_matching_registered_order():
-    rows = [fill("b1", "e1", 100, "0.55580432", "89.1785")]
-    client, details, orders = venue(rows, [("b1", "0.55580432", "49.57", ".17", "BUY")])
+async def test_signed_legacy_residual_stays_unpriced_after_later_verified_buy():
+    rows = [fill("b1", "e1", 100, "0.55580432", "89.1785"), fill("b2", "e2", 200, "0.57312709", "86.628")]
+    client, details, orders = venue(rows, [
+        ("b1", "0.55580432", "49.57", ".17", "BUY"), ("b2", "0.57312709", "49.65", ".17", "BUY"),
+    ])
     details["b1"]["qty"] = orders[0]["qty"] = "0.55580432"
     details["b1"]["clientOrderId"] = orders[0]["clientOrderId"] = "confirmed-limit-buy"
-    shares = Decimal("0.555804321")
-    confirmed = ConfirmedBuy("confirmed-limit-buy", shares)
+    shares = Decimal("1.128931411")
+    reported = Decimal("0.55580432")
+    requested = Decimal("0.555804321")
+    confirmed = ConfirmedBuy("confirmed-limit-buy", requested, reported, "e1")
 
     assert await verify_position_cost(client, "SNDK", shares, 0, 900) is None
     assert await verify_position_cost(
         client, "SNDK", shares, 0, 900, confirmed_buys={"different-order": confirmed},
     ) is None
     assert await verify_position_cost(
-        client, "SNDK", shares, 0, 900, confirmed_buys={"b1": ConfirmedBuy("different-client-id", shares)},
+        client, "SNDK", shares, 0, 900, confirmed_buys={"b1": ConfirmedBuy("different-client-id", requested, reported, "e1")},
+    ) is None
+    assert await verify_position_cost(
+        client, "SNDK", shares, 0, 900, confirmed_buys={"b1": ConfirmedBuy(confirmed.client_order_id, requested, reported, "wrong-id")},
     ) is None
     result = await verify_position_cost(client, "SNDK", shares, 0, 900, confirmed_buys={"b1": confirmed})
-    assert result == PositionCost("SNDK", shares, Decimal("49.74"), Decimal(".17"), 900, 1, 1)
+    assert result == PositionCost("SNDK", Decimal("1.128931410"), Decimal("99.56"), Decimal(".34"),
+                                  900, 2, 2, Decimal(".000000001"))
 
-    outside = Decimal("0.555804331")
     assert await verify_position_cost(
-        client, "SNDK", outside, 0, 900, confirmed_buys={"b1": ConfirmedBuy(confirmed.client_order_id, outside)},
+        client, "SNDK", shares + Decimal(".000000001"), 0, 900, confirmed_buys={"b1": confirmed},
     ) is None
     details["b1"]["status"] = "CANCELED"
     assert await verify_position_cost(

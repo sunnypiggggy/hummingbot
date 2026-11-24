@@ -19,6 +19,8 @@ from stocks_runtime.policy import SAFE_ID, SAFE_TICKER
 log = logging.getLogger(__name__)
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
 OFFSETS = {-5, -3, -2, -1, 0, 1, 2, 3, 5}
+BUY_PRECISION = Decimal("0.00000001")
+MAINTENANCE_REASON = "维护核对中，暂不提交或撤销委托"
 
 
 class WaitingForFractionalSession(ValueError):
@@ -113,6 +115,7 @@ def order_quantity(request, market, price):
     if not market.get("fractional") or whole_session:
         step = common_increment(step, Decimal(1))
     if request["side"] == "BUY":
+        step = common_increment(step, BUY_PRECISION)
         quantity = (principal_for(Decimal(request["quote_budget"])) / price / step
                     ).to_integral_value(rounding=ROUND_DOWN) * step
     else:
@@ -154,6 +157,8 @@ class SessionOrders:
             await db.execute(f"ALTER TABLE {self.table} ADD COLUMN IF NOT EXISTS cancel_retry_at TIMESTAMPTZ")
 
     def _authorized(self):
+        if getattr(self.state, "stocks_reconcile_only", False):
+            raise PermissionError(MAINTENANCE_REASON)
         if self.state.stocks_settings.mode != "LIVE" or not self.state.stocks_economic_authorized:
             raise PermissionError("24H 订单需要通过验证的实盘账户")
 
@@ -200,7 +205,8 @@ class SessionOrders:
                     indicative_ask=m.get("ask") if m.get("eligible") else None, quote_at_ms=m.get("quote_at_ms"),
                     binance_economic_request=False)
 
-    async def _check(self, request, price=None, quantity=None, reservation=None):
+    async def _check(self, request, price=None, quantity=None, reservation=None, *,
+                     prepare_reservation=False, additional_buy_budgets=()):
         account = self.state.stocks_policy.live_account
         if account is None or account.current is None:
             raise LedgerUnavailable("缺少有效资金钱包余额")
@@ -215,13 +221,73 @@ class SessionOrders:
         else:
             gross = Decimal(0)
         return await self.state.stocks_policy.check_session_order(
-            request, gross, quantity, price, reservation=reservation, has_reservation=price is not None)
+            request, gross, quantity, price, reservation=reservation, has_reservation=price is not None,
+            prepare_reservation=prepare_reservation, additional_buy_budgets=additional_buy_budgets)
+
+    async def preview_round_buy_budgets(self, terms):
+        """Compare every fee-inclusive buy budget together against the account limits."""
+        budgets = [Decimal(terms["first_amount"])] + [Decimal(terms["add_amount"])] * terms["adds"]
+        largest = max(budgets)
+        budgets.remove(largest)
+        request = normalized(dict(id=terms["id"], symbol=terms["symbol"], session=terms["session"],
+                                  side="BUY", quote_budget=largest))
+        return await self._check(request, additional_buy_budgets=tuple(budgets))
 
     async def confirm(self, data):
         return await self._confirm(normalized(data))
 
     async def child(self, data, *, round_id, limit_price):
         return await self._confirm(normalized(data, round_id, limit_price))
+
+    def _reservation(self, request, market, started):
+        day = market.get("trading_date")
+        if not day or not market.get("day_close_ms"):
+            raise LedgerUnavailable("无法确定目标交易日")
+        if request["session"] == "24H" and market.get("overnight_supported") is False:
+            raise ValueError("标的不支持 24H 限价")
+        if request.get("target_trading_date", day) != day:
+            raise LedgerConflict("子单的目标交易日已经结束")
+        day = date.fromisoformat(day).isoformat()
+        digest = hashlib.sha256(("session-limit/" + request["id"]).encode()).hexdigest()
+        prefix = self.ledger.order_prefix
+        return dict(client_order_id=prefix + digest[:36-len(prefix)], target_date=day,
+                    confirmed_at_ms=started, day_close_ms=market["day_close_ms"])
+
+    async def stage_round_buys(self, children, *, terms, market, persist, confirmed_at_ms):
+        """Commit the batch and stable round child IDs before attempting each eligible buy."""
+        self._authorized()
+        if (not children or len({child["level"] for child in children}) != len(children)
+                or len({child["id"] for child in children}) != len(children)):
+            raise LedgerConflict("批量买单必须每档使用一个独立子单")
+        if not market.get("eligible") or market.get("tradability") not in {"BUY", "BOTH", "ALL", "BUY_SELL"}:
+            raise LedgerUnavailable("等待合资格买入盘口")
+        observed = market.get("quote_at_ms")
+        if (type(confirmed_at_ms) is not int or confirmed_at_ms <= 0 or type(observed) is not int
+                or observed < max(confirmed_at_ms, market.get("session_open_ms") or 0)):
+            raise LedgerUnavailable("等待策略确认后、合资格时段内的有效盘口")
+        async with self.lock:
+            requests, reservations = [], []
+            for child in children:
+                if child["side"] != "BUY":
+                    raise LedgerConflict("批量预留仅用于单轮策略买入子单")
+                request = normalized(dict(id=child["id"], symbol=terms["symbol"], session=terms["session"],
+                    side="BUY", quote_budget=child["size"], target_trading_date=child["day"]),
+                    terms["id"], child["price"])
+                reservation = self._reservation(request, market, confirmed_at_ms)
+                requests.append(request)
+                old = await self.get(request["id"])
+                if old is not None:
+                    if old["request"] != request:
+                        raise LedgerConflict("同一订单标识已绑定其他参数")
+                    continue
+                reservations.append(await self._check(request, reservation=reservation,
+                                                      prepare_reservation=True))
+            await self.ledger.reserve_round_buy_orders(reservations, persist)
+            for request in requests:
+                try:
+                    await self._process(await self.get(request["id"]))
+                except Exception as exc:
+                    log.warning("Session order %s awaits recovery (%s)", request["id"], type(exc).__name__)
 
     async def _confirm(self, request):
         self._authorized()
@@ -233,19 +299,7 @@ class SessionOrders:
                 return old
             started = int(time.time() * 1000)
             m = await self.snapshot(request["symbol"], request["session"])
-            day = m.get("trading_date")
-            if not day or not m.get("day_close_ms"):
-                raise LedgerUnavailable("无法确定目标交易日")
-            if request["session"] == "24H" and m.get("overnight_supported") is False:
-                raise ValueError("标的不支持 24H 限价")
-            if request.get("target_trading_date", day) != day:
-                raise LedgerConflict("子单的目标交易日已经结束")
-            day = date.fromisoformat(day).isoformat()
-            digest = hashlib.sha256(("session-limit/" + request["id"]).encode()).hexdigest()
-            prefix = self.ledger.order_prefix
-            cid = prefix + digest[:36-len(prefix)]
-            await self._check(request, reservation=dict(client_order_id=cid, target_date=day,
-                                                        confirmed_at_ms=started, day_close_ms=m["day_close_ms"]))
+            await self._check(request, reservation=self._reservation(request, m, started))
             row = await self.get(request["id"])
             if row is None:
                 raise LedgerConflict("订单标识已被其他执行器占用")
@@ -257,7 +311,7 @@ class SessionOrders:
     async def get(self, key):
         async with self.ledger._pool.acquire() as db:
             row = await db.fetchrow(f"""SELECT s.*,o.client_order_id AS registered_id,o.exchange_order_id,
-                o.status AS venue_status,o.cumulative_base,o.cumulative_quote,o.cumulative_fee
+                o.status AS venue_status,o.cumulative_base,o.cumulative_quote,o.cumulative_fee,o.verified_terminal_base
                 FROM {self.table} s LEFT JOIN {self.ledger.SCHEMA}.managed_orders o
                 ON s.client_order_id=o.client_order_id WHERE s.id=$1""", key)
         if not row:
@@ -269,8 +323,12 @@ class SessionOrders:
         verified = bool(result["exchange_order_id"] and
                         result["venue_status"] in TERMINAL | {"NEW", "ACCEPTED", "PARTIALLY_FILLED"})
         if verified and result["venue_status"] == "FILLED":
-            verified = (result["quantity"] is not None and result["cumulative_base"] == result["quantity"]
-                        and result["cumulative_base"] > 0)
+            requested = result["quantity"]
+            accepted = result["verified_terminal_base"]
+            if accepted is None:
+                accepted = requested
+            verified = (requested is not None and 0 < accepted <= requested
+                        and result["cumulative_base"] == accepted)
         result["accounting_verified"] = verified or locally_unsent
         if not verified:
             for field in ("cumulative_base", "cumulative_quote", "cumulative_fee"):
@@ -287,16 +345,17 @@ class SessionOrders:
     async def _status(self, key, state, reason=None):
         async with self.ledger._pool.acquire() as db:
             await db.execute(f"""UPDATE {self.table} SET state=$2,reason=$3,updated_at=now()
-                WHERE id=$1 AND (state,reason) IS DISTINCT FROM ($2::text,$3::text)""", key, state, reason)
+                WHERE id=$1 AND state<>ALL($4::text[])
+                  AND (state,reason) IS DISTINCT FROM ($2::text,$3::text)""", key, state, reason, sorted(TERMINAL))
 
     async def _finish(self, row, status, reason=None):
         await self.ledger.finish_session_order(row["id"], status, reason)
 
-    async def request_round_cancellations(self, key, db):
+    async def request_round_cancellations(self, key, db, *, buy_only=False):
         """Called under the session worker lock and the round close transaction."""
         await db.execute(f"""UPDATE {self.table} SET cancel_requested=TRUE,updated_at=now()
-            WHERE request->>'round_id'=$1 AND state<>ALL($2::text[]) AND NOT cancel_requested""",
-            key, sorted(TERMINAL))
+            WHERE request->>'round_id'=$1 AND state<>ALL($2::text[]) AND NOT cancel_requested
+              AND (NOT $3::boolean OR request->>'side'='BUY')""", key, sorted(TERMINAL), buy_only)
 
     async def cancel(self, key):
         self._authorized()
@@ -316,6 +375,8 @@ class SessionOrders:
             await self._status(row["id"], "UNKNOWN", "交易所终态与累计数量不一致，等待核对")
         elif status in TERMINAL and row["exchange_order_id"]:
             await self._finish(row, status)
+        elif getattr(self.state, "stocks_reconcile_only", False):
+            return
         elif (row["cancel_requested"] or time.time()*1000 >= row["day_close_ms"]) and row["exchange_order_id"]:
             await self._status(row["id"], "CANCEL_PENDING", "正在核对撤单与最终成交")
             if not row["cancel_sent"]:
@@ -354,6 +415,18 @@ class SessionOrders:
                 WHERE executor_id=$1""", row["id"], quantity)
         return await self.get(row["id"])
 
+    async def _awaiting_round_buy_ack(self, row):
+        round_id = row["request"].get("round_id")
+        if row["side"] != "BUY" or not round_id:
+            return False
+        async with self.ledger._pool.acquire() as db:
+            return await db.fetchval(f"""SELECT EXISTS (
+                SELECT 1 FROM {self.table} s
+                JOIN {self.ledger.SCHEMA}.managed_orders o USING (client_order_id)
+                WHERE s.id<>$1 AND s.request->>'round_id'=$2 AND s.request->>'side'='BUY'
+                  AND s.state IN ('SUBMITTING','UNKNOWN')
+                  AND o.exchange_order_id IS NULL)""", row["id"], round_id)
+
     async def _process(self, row, m=None):
         key = row["id"]
         if row["state"] in TERMINAL:
@@ -361,11 +434,17 @@ class SessionOrders:
         if row["registered_id"]:
             await self._registered(row)
             return
+        if getattr(self.state, "stocks_reconcile_only", False):
+            return
         if row["cancel_requested"]:
             await self._finish(row, "CANCELED", "已撤销未送出的委托")
             return
         if time.time() * 1000 >= row["day_close_ms"]:
             await self._finish(row, "EXPIRED", "目标交易日已结束")
+            return
+        if await self._awaiting_round_buy_ack(row):
+            await self._status(key, "LOCKED" if row["locked_price"] is not None else "WAITING_QUOTE",
+                               "等待同轮原委托回执")
             return
         if m is None:
             m = await self.snapshot(row["symbol"], row["request"]["session"])
@@ -451,7 +530,8 @@ class SessionOrders:
                     quote_at_ms=row["quote_at_ms"])
 
     async def tick(self):
-        self._authorized()
+        if not getattr(self.state, "stocks_reconcile_only", False):
+            self._authorized()
         async with self.lock:
             async with self.ledger._pool.acquire() as db:
                 rows = await db.fetch(f"""SELECT id FROM {self.table} WHERE state<>ALL($1::text[])

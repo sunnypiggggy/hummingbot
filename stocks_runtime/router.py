@@ -215,6 +215,8 @@ async def health(request: Request) -> Dict[str, Any]:
     ledger = request.app.state.stocks_ledger
     connector = getattr(request.app.state, "stocks_connector", None)
     settings = request.app.state.stocks_settings
+    reconcile_only = bool(getattr(request.app.state, "stocks_reconcile_only", False))
+    live_authorized = settings.mode == "LIVE" and settings.live_authorized
     ledger_fresh = await ledger.is_fresh()
     connector_ready = bool(connector and connector.ready)
     market_phase = connector.market_phase if connector else "UNKNOWN"
@@ -222,7 +224,8 @@ async def health(request: Request) -> Dict[str, Any]:
     payload = {
         "status": "healthy" if ledger_fresh and connector_ready and market_phase != "UNKNOWN" else "degraded",
         "runtime_mode": settings.mode,
-        "live_authorized": settings.mode == "LIVE" and settings.live_authorized,
+        "live_authorized": live_authorized,
+        "reconcile_only": reconcile_only,
         "disclaimer_confirmed": settings.disclaimer_confirmed,
         "connector_ready": connector_ready,
         "connector_status": dict(connector.status_dict) if connector else {},
@@ -232,7 +235,7 @@ async def health(request: Request) -> Dict[str, Any]:
         "market_trading_date": market_metadata.get("trading_date"),
         "position_source": "paper_ledger" if settings.mode == "PAPER" else "managed_ledger_non_authoritative",
         "external_positions_unknown": settings.mode != "PAPER",
-        "economic_requests_enabled": settings.mode == "LIVE" and settings.live_authorized,
+        "economic_requests_enabled": False,
         "scenario_mode": settings.scenario_mode,
         "database_capacity": latest_database_capacity(getattr(request.app.state, "stocks_database_capacity", None)),
     }
@@ -252,16 +255,36 @@ async def health(request: Request) -> Dict[str, Any]:
     else:
         account = getattr(request.app.state, "stocks_live_account", None)
         history = getattr(request.app.state, "stocks_history", None)
-        eligible = getattr(request.app.state, "stocks_economic_authorized", False)
+        eligible = live_authorized and not reconcile_only and bool(
+            getattr(request.app.state, "stocks_economic_authorized", False)
+        )
         positions_fresh = bool(account and account.current)
         reconciled = bool(history and history.ready)
-        external_activity = bool((await ledger.summary()).get("external_activity_latched"))
+        ledger_state = await ledger.summary()
+        external_activity = bool(
+            ledger_state.get("external_activity_latched") or getattr(history, "external_latched", False)
+        )
+        reason = None
+        if reconcile_only:
+            reason = "reconcile_only"
+        elif not eligible:
+            reason = "live_permission_disabled"
+        elif external_activity:
+            reason = "external_activity"
+        elif not reconciled:
+            reason = "order_reconciliation"
+        elif not positions_fresh:
+            reason = "wallet_unavailable"
+        permissions = {action: {"allowed": reason is None, "reason": reason}
+                       for action in ("new_buy", "ordinary_sell")}
         payload.update(
             account_positions_status="fresh" if positions_fresh else "unavailable",
             history_reconciliation=history.status if history else "UNKNOWN",
             history_completed_at_ms=history.last_complete_ms if history else None,
+            account_history_ready=reconciled,
             economic_requests_enabled=eligible,
-            new_risk_enabled=bool(eligible and reconciled and positions_fresh and not external_activity),
+            new_risk_enabled=permissions["new_buy"]["allowed"],
+            trade_permissions=permissions,
             external_activity_latched=external_activity,
         )
         if not (positions_fresh and reconciled):

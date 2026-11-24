@@ -1,8 +1,11 @@
 """Private-chat navigation and receipts for the shared Stock trading desk."""
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
-from management_bot.stock_desk import ACTIONS, RULES, RULE_OPERATIONS, STATES, order_input, rows
+from management_bot.stock_desk import (
+    ACTIONS, ROUND_BUY_DISPATCH, RULES, RULE_OPERATIONS, STATES, number, order_input, rows,
+)
 
 
 def intent_page(item):
@@ -110,6 +113,7 @@ def rule_receipt(item):
     terms = preview.get("request", preview.get("terms", preview)) if action in RULE_OPERATIONS else p
     key = item["id"]
     session_label = "盘中" if terms.get("session") == "RTH" else "24 小时"
+    parallel = terms.get("buy_dispatch") == "PARALLEL_LIMITS"
     text = [f"{item['mode']} · {ACTIONS[action]} · {STATES[item['state']]}",
             f"意向 {key} · {terms.get('symbol','—')} · {session_label}"]
     if action in RULE_OPERATIONS:
@@ -122,16 +126,23 @@ def rule_receipt(item):
         if item["state"] == "READY":
             text.append("确认后停止补仓，核清本轮挂单，再按合资格盘口限价卖出本轮剩余股数。撤单期间的新成交计入最终股数。")
     elif "first_drop" in terms:
-        text += [f"首个可用卖一锁定后，跌 {terms['first_drop']}% 买 {terms['first_amount']} USDC。",
-                 f"此后每跌 {terms['spacing']} 个百分点补 {terms['add_amount']} USDC，最多 {terms['adds']} 次。",
-                 ("扣费后净赚 " + str(terms["take_value"]) + " USDC" if terms["take_mode"]=="NET" else
-                  "较本轮含费均价上涨 "+str(terms["take_value"])+"%")+" 时卖出本轮股数。跨日沿用基准。"]
+        if parallel:
+            budget = int(terms["first_amount"]) + int(terms["adds"]) * int(terms["add_amount"])
+            text += [f"买入方式 {ROUND_BUY_DISPATCH['PARALLEL_LIMITS']} · 整组预留上限 {budget} USDC（含费）",
+                     f"首买限价低于基准 {terms['first_drop']}% · 预算 {terms['first_amount']} USDC。",
+                     f"补仓限价每档再低 {terms['spacing']} 个百分点 · 每档 {terms['add_amount']} USDC · 共 {terms['adds']} 档。"]
+        else:
+            text += [f"首个可用卖一锁定后，跌 {terms['first_drop']}% 买 {terms['first_amount']} USDC。",
+                     f"此后每跌 {terms['spacing']} 个百分点补 {terms['add_amount']} USDC，最多 {terms['adds']} 次。"]
+        text.append(("扣费后净赚 " + str(terms["take_value"]) + " USDC" if terms["take_mode"]=="NET" else
+                     "较本轮含费均价上涨 "+str(terms["take_value"])+"%")+" 时卖出本轮股数。跨日沿用基准。")
     elif "side" in terms:
         buy=terms["side"]=="BUY"
         text += [("买入 · 含费预算 "+str(terms.get("quote_budget"))+" USDC" if buy else "卖出 "+str(terms.get("shares"))+" 股"),
                  f"首个可用{'卖一' if buy else '买一'} × (1 {int(terms.get('offset_pct',0)):+d}%) · 当交易日有效"]
     if item["state"]=="READY":
-        text += ["确认后开市查价并依规则提交，缺少有效盘口时等待。",
+        text += ["确认后锁定首个合资格卖一。资金及交易规则核对通过后，合资格买入限价单按整组排队。"
+                 if parallel and action == "session_round" else "确认后开市查价并依规则提交，缺少有效盘口时等待。",
                  "确认截止 "+local_time(item["expires"]*1000)]
     indicative = preview.get("indicative_bid" if terms.get("side") == "SELL" else "indicative_ask")
     if indicative is not None and item["state"] in {"READY","PREVIEW_ONLY"}:
@@ -146,6 +157,20 @@ def rule_receipt(item):
                      ("exchange_order_id","币安委托"),("cumulative_base","累计成交股数"),("cumulative_fee","实际费用")):
         if result.get(k) is not None:
             text.append(f"{label} {result[k]}")
+    projection = result.get("projection") or {}
+    if projection.get("accounting_verified") is True and projection.get("buy_cost") is not None:
+        text.append(f"本轮含费买入 {projection['buy_cost']} USDC")
+        try:
+            bought = sum(
+                (number(level.get("filled_qty"), "成交股数") for level in projection.get("levels", [])
+                 if level.get("basis") == "ACTUAL"),
+                Decimal(0),
+            )
+            if bought:
+                cost = number(projection["buy_cost"], "含费成本")
+                text.append(f"本轮买入均价 {cost / bought:.2f} USDC/股")
+        except ValueError:
+            pass
     if result.get("reason"):
         text.append(str(result["reason"])[:300])
     for child in (result.get("children") or [])[-3:]:
@@ -192,20 +217,23 @@ def rule_editor(bot, data, user_id, chat_id, message_id):
     action=session["flow"]
     values={"session":["RTH","24H"],"side":["BUY","SELL"],"offset_pct":[-5,-3,-2,-1,0,1,2,3,5],
             "first_drop":[1,2,3,5],"first_amount":[50,100,200,300],"spacing":[1,2,3,5],
-            "adds":[0,1,2,3],"add_amount":[50,100,200,300],"take_mode":["NET","PERCENT"]}
+            "adds":[0,1,2,3],"add_amount":[50,100,200,300],"take_mode":["NET","PERCENT"],
+            "buy_dispatch":list(ROUND_BUY_DISPATCH)}
     defaults={"session":"24H","side":"BUY","amount":"100","offset_pct":"0","first_drop":"2","first_amount":"100",
-              "spacing":"3","adds":"2","add_amount":"50","take_mode":"NET","take_value":"10"}
+              "spacing":"3","adds":"2","add_amount":"50","take_mode":"NET","take_value":"10",
+              "buy_dispatch":"PARALLEL_LIMITS"}
     form={**defaults,**session["payload"]}
     values["amount"]=[50,100,200,300] if form["side"]=="BUY" else [0.25,0.5,1,2]
     values["take_value"]=[5,10,20,50] if form["take_mode"]=="NET" else [1,2,3,5]
     labels={"session":"时段","side":"方向","amount":"含费预算" if form["side"]=="BUY" else "卖出股数","offset_pct":"偏移 %",
             "first_drop":"首跌 %","first_amount":"首买 USDC","spacing":"档距","adds":"补仓次数",
-            "add_amount":"每档 USDC","take_mode":"止盈方式","take_value":"目标"}
-    keys=("session","side","amount","offset_pct") if action=="session_order" else ("session","first_drop","first_amount","spacing","adds","add_amount","take_mode","take_value")
+            "add_amount":"每档 USDC","take_mode":"止盈方式","take_value":"目标","buy_dispatch":"买入方式"}
+    display={**ROUND_BUY_DISPATCH,"NET":"净赚 USDC","PERCENT":"均价涨幅 %","RTH":"盘中","24H":"24 小时"}
+    keys=("session","side","amount","offset_pct") if action=="session_order" else ("session","buy_dispatch","first_drop","first_amount","spacing","adds","add_amount","take_mode","take_value")
     if name=="symbol" and value in bot._enabled_symbols():
         form["symbol"]=value
     elif name=="edit" and value in keys:
-        return labels[value], [[(str(v),f"d:rf:{sid}:{value}:{v}") for v in values[value][i:i+3]]
+        return labels[value], [[(display.get(v,str(v)),f"d:rf:{sid}:{value}:{v}") for v in values[value][i:i+3]]
                             for i in range(0,len(values[value]),3)]
     elif name in keys and value in [str(v) for v in values[name]]:
         form[name]=value
@@ -221,7 +249,7 @@ def rule_editor(bot, data, user_id, chat_id, message_id):
     else:
         raise ValueError("选择无效，请重新打开")
     bot.store.update_session(sid,payload=form)
-    buttons=[(labels[k]+" "+{"NET":"净赚 USDC","PERCENT":"均价涨幅 %","RTH":"盘中","24H":"24 小时"}.get(form[k],form[k]),f"d:rf:{sid}:edit:{k}") for k in keys]
+    buttons=[(labels[k]+" "+display.get(form[k],form[k]),f"d:rf:{sid}:edit:{k}") for k in keys]
     return (form["symbol"]+" · "+ACTIONS[action],
             [buttons[i:i+2] for i in range(0,len(buttons),2)]+[[("预检","d:rf:"+sid+":preview:-"),("返回","m:stock")]])
 

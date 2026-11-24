@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from hummingbot.connector.exchange.binance_stocks.binance_stocks_fills import cumulative_fill
+from stocks_runtime.ledger import TerminalBuyProof
 
 
 TERMINAL = {"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
@@ -71,8 +72,11 @@ class HistoryReconciler:
     async def _managed_orders(self):
         async with self.ledger._pool.acquire() as db:
             orders = await db.fetch(f"""
-                SELECT client_order_id,exchange_order_id,symbol,side,status
-                FROM {self.ledger.SCHEMA}.managed_orders
+                SELECT o.client_order_id,o.exchange_order_id,o.symbol,o.side,o.status,
+                    o.requested_base,o.verified_terminal_base,o.order_type,i.executor_type,
+                    i.config->>'round_id' AS round_id
+                FROM {self.ledger.SCHEMA}.managed_orders o
+                JOIN {self.ledger.SCHEMA}.executor_intents i USING(executor_id)
             """)
         by_client = {row["client_order_id"]: row for row in orders}
         by_exchange = {}
@@ -127,6 +131,75 @@ class HistoryReconciler:
             raise ValueError("equity order ownership is unresolved")
         return None
 
+    @staticmethod
+    def _execution(trade, symbol, side, start, end):
+        ts = trade["executionAt"]
+        quantity, price = Decimal(str(trade["qty"])), Decimal(str(trade["price"]))
+        execution_id = trade["executionId"]
+        if (not isinstance(execution_id, str) or not execution_id
+                or type(ts) is not int or not start <= ts <= end
+                or trade.get("symbol") != symbol or not symbol
+                or trade.get("side") != side or side not in {"BUY", "SELL"}
+                or not quantity.is_finite() or quantity <= 0 or not price.is_finite() or price <= 0):
+            raise ValueError("inconsistent equity execution evidence")
+        return execution_id, ts, quantity, price
+
+    async def _terminal_buy_proof(self, client, known, detail, totals, window_evidence, start, end):
+        """Verify the entire symbol history before accepting the reported eight-decimal fill."""
+        symbol, order_id = known["symbol"], known["exchange_order_id"]
+        markets = await client.exchange_info()
+        if isinstance(markets, dict):
+            markets = markets.get("symbols")
+        matches = [row for row in markets if isinstance(row, dict) and row.get("symbol") == symbol]
+        listing_at = matches[0].get("listingTime") if len(matches) == 1 else None
+        wallet = await client.funding_snapshot()
+        observed_at = wallet["observed_at_ms"]
+        if type(listing_at) is not int or not 0 < listing_at <= observed_at:
+            raise ValueError("missing listing date for terminal buy verification")
+        trades, orders, open_orders = await asyncio.gather(
+            client.history_window("trade", listing_at, observed_at, symbol),
+            client.history_window("order", listing_at, observed_at, symbol),
+            client.open_orders(symbol),
+        )
+        if len(trades) != 1 or len(orders) != 1 or open_orders:
+            raise ValueError("terminal buy verification requires a sole completed equity order")
+        order, trade = orders[0], trades[0]
+        base, quote, fee = totals
+        for receipt in (detail, order):
+            if (receipt.get("orderId") != order_id or receipt.get("clientOrderId") != known["client_order_id"]
+                    or receipt.get("symbol") != symbol or receipt.get("side") != "BUY"
+                    or receipt.get("status") != "FILLED" or receipt.get("orderType") != "LIMIT"
+                    or receipt.get("quote") != "USDC" or Decimal(receipt["qty"]) != base
+                    or (Decimal(receipt["filledQty"]), Decimal(receipt["filledTotal"]),
+                        Decimal(receipt["fee"])) != totals):
+                raise ValueError("inconsistent signed terminal buy receipts")
+        limit_price = Decimal(detail["limitPrice"])
+        if (detail.get("session") != order.get("session") or detail.get("session") not in {"24H", "RTH"}
+                or not limit_price.is_finite() or limit_price <= 0 or Decimal(order["limitPrice"]) != limit_price):
+            raise ValueError("inconsistent signed terminal limit parameters")
+        execution_id, ts, quantity, price = self._execution(trade, symbol, "BUY", listing_at, observed_at)
+        detail_trades = detail.get("trades")
+        if (trade.get("orderId") != order_id or trade.get("quote") != "USDC" or trade.get("orderType") != "LIMIT"
+                or quantity != base or price > limit_price or not isinstance(detail_trades, list)
+                or len(detail_trades) != 1
+                or (detail_trades[0].get("executionId"), detail_trades[0].get("executionAt"),
+                    Decimal(detail_trades[0]["qty"]), Decimal(detail_trades[0]["price"])) !=
+                   (execution_id, ts, quantity, price)
+                or Decimal(trade["total"]) != quote or quote <= 0
+                or quote not in {quantity * price, (quantity * price).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)}):
+            raise ValueError("inconsistent signed terminal buy executions")
+        proof = TerminalBuyProof(
+            execution_id=execution_id, exchange_order_id=order_id, client_order_id=known["client_order_id"],
+            symbol=symbol, execution_at_ms=ts, base=base, price=price, quote=quote, fee=fee,
+            listing_at_ms=listing_at, wallet=wallet, limit_price=limit_price, session=detail["session"],
+        )
+        overlapping = [row for row in window_evidence if row[0] == execution_id or row[1] == order_id
+                       or row[2] == symbol]
+        expected = [proof.history_row()] if start <= ts <= end else []
+        if overlapping != expected:
+            raise ValueError("signed terminal buy conflicts with the reconciliation window")
+        return proof
+
     async def _refresh(self, client):
         now = int(time.time() * 1000)
         if now < self.last_complete_ms:
@@ -148,6 +221,7 @@ class HistoryReconciler:
         order_ids.update(row["orderId"] for row in orders if row["orderId"] in by_exchange)
         order_ids.update(oid for oid, row in by_exchange.items() if row["status"] not in TERMINAL)
         ownership = {}
+        managed = []
         for order_id in order_ids:
             if order_id not in details:
                 details[order_id] = await client.order_detail(order_id=order_id)
@@ -157,25 +231,31 @@ class HistoryReconciler:
                 status = detail.get("status")
                 if status not in ORDER_STATES:
                     raise ValueError("unrecognized managed equity order status")
-                base, quote, fee = cumulative_fill(detail)
-                await self.ledger.record_cumulative_fill(
-                    client_order_id=known["client_order_id"], exchange_order_id=order_id,
-                    cumulative_base=base, cumulative_quote=quote, cumulative_fee=fee, status=status,
-                )
+                managed.append((order_id, detail, known, status, cumulative_fill(detail)))
             ownership[order_id] = "managed" if known else "external"
         evidence = []
         for trade in trades:
             order_id = trade["orderId"]
             detail = details[order_id]
-            ts = trade["executionAt"]
-            quantity, price = Decimal(str(trade["qty"])), Decimal(str(trade["price"]))
-            if (type(ts) is not int or not start <= ts <= end
-                    or trade.get("symbol") != detail.get("symbol") or not trade.get("symbol")
-                    or trade.get("side") != detail.get("side") or trade.get("side") not in {"BUY", "SELL"}
-                    or not quantity.is_finite() or quantity <= 0 or not price.is_finite() or price <= 0):
-                raise ValueError("inconsistent equity execution evidence")
-            evidence.append((trade["executionId"], order_id, trade["symbol"], trade["side"],
+            execution_id, ts, quantity, price = self._execution(
+                trade, detail.get("symbol"), detail.get("side"), start, end)
+            evidence.append((execution_id, order_id, trade["symbol"], trade["side"],
                              ts, quantity, price, ownership[order_id]))
+        for order_id, detail, known, status, totals in managed:
+            base, quote, fee = totals
+            arguments = {}
+            if (status == "FILLED" and known.get("executor_type") == "session_limit"
+                    and known.get("order_type") == "LIMIT" and known.get("round_id")
+                    and known["side"] == "BUY" and known["exchange_order_id"] == order_id
+                    and known["status"] not in TERMINAL and known["verified_terminal_base"] is None
+                    and TerminalBuyProof.matches_shortfall(known["requested_base"], base)):
+                arguments["terminal_buy_proof"] = await self._terminal_buy_proof(
+                    client, known, detail, totals, evidence, start, end)
+            await self.ledger.record_cumulative_fill(
+                client_order_id=known["client_order_id"], exchange_order_id=order_id,
+                cumulative_base=base, cumulative_quote=quote, cumulative_fee=fee, status=status,
+                **arguments,
+            )
         return await self._commit(evidence, end, now)
 
     async def _commit(self, evidence, end, now):

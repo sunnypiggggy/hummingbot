@@ -11,6 +11,26 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 security = HTTPBasic()
 
+_READ_ONLY_POSTS = frozenset({
+    "/executors/search",
+    "/stocks/adoptions/preview",
+    "/stocks/executors/preview",
+    "/stocks/order-executors/preview",
+    "/stocks/position-executors/preview",
+    "/stocks/session-orders/preview",
+    "/stocks/session-rounds/preview",
+})
+
+
+async def require_reconciliation_read_only(request: Request, call_next):
+    if (
+        getattr(request.app.state, "stocks_reconcile_only", False)
+        and request.method not in {"GET", "HEAD", "OPTIONS"}
+        and not (request.method == "POST" and request.url.path in _READ_ONLY_POSTS)
+    ):
+        return JSONResponse(status_code=409, content={"detail": "成交账本维护中，暂不提交或撤销委托"})
+    return await call_next(request)
+
 
 async def require_session_live_confirmation(request: Request, call_next):
     """Apply the live-mode confirmation before any ordinary or strategy mutation."""

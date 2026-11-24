@@ -60,24 +60,31 @@ class WalletPositionCosts:
         schema = ledger.SCHEMA
         async with ledger._pool.acquire() as db:
             rows = await db.fetch(f"""SELECT o.exchange_order_id, min(o.client_order_id) AS client_order_id,
-                    min(o.requested_base) AS quantity
+                    min(o.requested_base) AS quantity, min(o.verified_terminal_base) AS verified_quantity,
+                    min(a.payload->>'execution_id') AS execution_id
                 FROM {schema}.managed_orders o
                 JOIN {schema}.session_orders s
                   ON s.client_order_id=o.client_order_id AND s.id=o.executor_id
+                JOIN {schema}.audit_events a ON a.event_id='session-terminal-proof:' || o.client_order_id
+                  AND a.event_type='SESSION_TERMINAL_BUY_VERIFIED'
+                  AND a.payload->>'exchange_order_id'=o.exchange_order_id
                 WHERE o.symbol=$1 AND o.side='BUY' AND o.order_type='LIMIT'
                   AND s.request->>'symbol'=$1 AND s.request->>'side'='BUY'
                   AND s.quantity=o.requested_base AND s.quantity>0
+                  AND o.status='FILLED' AND s.state='FILLED'
+                  AND o.verified_terminal_base=o.cumulative_base
                   AND o.exchange_order_id IS NOT NULL AND o.exchange_order_id<>''
-                  AND o.client_order_id<>''
+                  AND o.client_order_id<>'' AND a.payload->>'execution_id'<>''
                 GROUP BY o.exchange_order_id HAVING count(*)=1""", symbol)
-        return {row["exchange_order_id"]: ConfirmedBuy(row["client_order_id"], row["quantity"])
+        return {row["exchange_order_id"]: ConfirmedBuy(
+                    row["client_order_id"], row["quantity"], row["verified_quantity"], row["execution_id"])
                 for row in rows}
 
     @staticmethod
     def _matches(wallet, basis, trades, age, now):
         symbol = wallet["symbol"]
         return (
-            basis is not None and basis.shares == wallet["total"]
+            basis is not None and basis.shares + basis.unverified_shares == wallet["total"]
             and basis.observed_through_ms <= now <= basis.observed_through_ms + age
             and max(trades.get(symbol, 0), trades.get(account_quote_symbol(symbol), 0)) <= basis.observed_through_ms
         )

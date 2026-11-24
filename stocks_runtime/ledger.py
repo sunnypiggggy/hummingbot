@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from datetime import datetime
@@ -49,6 +50,35 @@ class LedgerLimits:
     max_managed_exposure: Decimal = Decimal("2000")
     daily_loss_limit: Decimal = Decimal("200")
     max_symbol_exposure: Decimal = Decimal("1000")
+
+
+@dataclass(frozen=True)
+class TerminalBuyProof:
+    """Signed evidence for a legacy strategy buy reported to eight decimals."""
+
+    execution_id: str
+    exchange_order_id: str
+    client_order_id: str
+    symbol: str
+    execution_at_ms: int
+    base: Decimal
+    price: Decimal
+    quote: Decimal
+    fee: Decimal
+    listing_at_ms: int
+    wallet: dict
+    limit_price: Decimal
+    session: str
+
+    @staticmethod
+    def matches_shortfall(requested: Decimal, reported: Decimal) -> bool:
+        return (requested.is_finite() and reported.is_finite() and reported > 0
+                and reported.as_tuple().exponent == -8
+                and requested - reported == Decimal("0.000000001"))
+
+    def history_row(self):
+        return (self.execution_id, self.exchange_order_id, self.symbol, "BUY",
+                self.execution_at_ms, self.base, self.price, "managed")
 
 
 class LedgerConflict(RuntimeError):
@@ -168,6 +198,9 @@ class PostgresManagedLedger:
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
                 """
+            )
+            await connection.execute(
+                f"ALTER TABLE {self.SCHEMA}.managed_orders ADD COLUMN IF NOT EXISTS verified_terminal_base NUMERIC"
             )
             await connection.execute(
                 f"""
@@ -412,8 +445,8 @@ class PostgresManagedLedger:
             )
         return result.endswith("1")
 
-    async def active_limits(self) -> LedgerLimits:
-        async with self._pool.acquire() as connection:
+    async def active_limits(self, _connection=None) -> LedgerLimits:
+        async with (self._pool.acquire() if _connection is None else nullcontext(_connection)) as connection:
             row = await connection.fetchrow(
                 f"SELECT max_order_notional,max_symbol_exposure,max_managed_exposure,daily_loss_limit "
                 f"FROM {self.SCHEMA}.operator_limits WHERE singleton=TRUE"
@@ -607,16 +640,17 @@ class PostgresManagedLedger:
         symbol_position_mtm: Decimal = Decimal("0"),
         max_symbol_limit: Optional[Decimal] = None,
         session_order: Optional[Dict[str, Any]] = None,
+        _connection=None,
     ) -> Dict[str, Any]:
         side = side.upper()
         estimated_notional = Decimal(estimated_notional)
         fee_reserve = Decimal(fee_reserve)
-        limits = await self.active_limits()
+        limits = await self.active_limits(_connection)
         if estimated_notional > limits.max_order_notional:
             raise LedgerLimitExceeded(
                 f"order notional {estimated_notional} exceeds {limits.max_order_notional} USDC"
             )
-        async with self._pool.acquire() as connection:
+        async with (self._pool.acquire() if _connection is None else nullcontext(_connection)) as connection:
             async with connection.transaction():
                 await connection.execute("SELECT pg_advisory_xact_lock($1)", self.TX_LOCK_ID)
                 existing = await connection.fetchrow(
@@ -802,6 +836,20 @@ class PostgresManagedLedger:
             "status": "QUEUED" if schedule is not None else "RESERVED",
             **({"schedule_id": str(schedule["schedule_id"])} if schedule is not None else {}),
         }
+
+    async def reserve_round_buy_orders(self, reservations, persist):
+        """Reserve every new child and the round manifest before any exchange submission."""
+        async with self._pool.acquire() as db, db.transaction():
+            await db.execute("SELECT pg_advisory_xact_lock($1)", self.TX_LOCK_ID)
+            for reservation in reservations:
+                if (reservation["side"] != "BUY" or reservation["executor_type"] != "session_limit"
+                        or not reservation["config"].get("round_id") or not reservation.get("session_order")):
+                    raise LedgerConflict("批量预留仅用于单轮策略买入子单")
+                await self.reserve_intent(**reservation, _connection=db)
+                if not await db.fetchval(f"SELECT EXISTS (SELECT 1 FROM {self.SCHEMA}.session_orders WHERE id=$1)",
+                                         reservation["executor_id"]):
+                    raise LedgerConflict("策略子单编号已被其他执行器使用")
+            await persist(db)
 
     async def set_live_authorized(self, authorized: bool) -> None:
         async with self._pool.acquire() as connection:
@@ -990,26 +1038,29 @@ class PostgresManagedLedger:
         """Release the remainder and publish the terminal DAY state in the same transaction."""
         async with self._pool.acquire() as db, db.transaction():
             await db.execute("SELECT pg_advisory_xact_lock($1)", self.TX_LOCK_ID)
-            row = await db.fetchrow(f"""SELECT s.client_order_id,s.state,o.status AS venue_status,
-                o.exchange_order_id FROM {self.SCHEMA}.session_orders s
-                LEFT JOIN {self.SCHEMA}.managed_orders o USING(client_order_id) WHERE s.id=$1 FOR UPDATE OF s""", key)
-            if row is None or row["state"] in TERMINAL_ORDER_STATES:
-                return
-            if row["venue_status"] is not None and (
-                row["venue_status"] != status or not row["exchange_order_id"]
-            ):
-                raise LedgerConflict("订单已登记，必须先核实交易所终态")
-            if status not in {"CANCELED", "REJECTED", "FILLED", "EXPIRED"}:
-                raise LedgerConflict("未知终态")
-            if row["venue_status"] is None and status == "FILLED":
-                raise LedgerConflict("没有可核对的成交")
-            intent = await db.fetchrow(f"SELECT * FROM {self.SCHEMA}.executor_intents WHERE executor_id=$1 FOR UPDATE", key)
-            if not intent or intent["executor_type"] != "session_limit":
-                raise LedgerConflict("缺少原订单预留")
-            if intent["status"] in ACTIVE_INTENT_STATES:
-                await self._finish_intent(db, intent, status)
-            await db.execute(f"UPDATE {self.SCHEMA}.session_orders SET state=$2,reason=$3,updated_at=now() WHERE id=$1",
-                             key, status, reason)
+            await self._finish_session_order(db, key, status, reason)
+
+    async def _finish_session_order(self, db, key, status, reason=None):
+        row = await db.fetchrow(f"""SELECT s.client_order_id,s.state,o.status AS venue_status,
+            o.exchange_order_id FROM {self.SCHEMA}.session_orders s
+            LEFT JOIN {self.SCHEMA}.managed_orders o USING(client_order_id) WHERE s.id=$1 FOR UPDATE OF s""", key)
+        if row is None or row["state"] in TERMINAL_ORDER_STATES:
+            return
+        if row["venue_status"] is not None and (
+            row["venue_status"] != status or not row["exchange_order_id"]
+        ):
+            raise LedgerConflict("订单已登记，必须先核实交易所终态")
+        if status not in {"CANCELED", "REJECTED", "FILLED", "EXPIRED"}:
+            raise LedgerConflict("未知终态")
+        if row["venue_status"] is None and status == "FILLED":
+            raise LedgerConflict("没有可核对的成交")
+        intent = await db.fetchrow(f"SELECT * FROM {self.SCHEMA}.executor_intents WHERE executor_id=$1 FOR UPDATE", key)
+        if not intent or intent["executor_type"] != "session_limit":
+            raise LedgerConflict("缺少原订单预留")
+        if intent["status"] in ACTIVE_INTENT_STATES:
+            await self._finish_intent(db, intent, status)
+        await db.execute(f"UPDATE {self.SCHEMA}.session_orders SET state=$2,reason=$3,updated_at=now() WHERE id=$1",
+                         key, status, reason)
 
     async def restore_unsent_session_order(self, key, cid, proof):
         """Undo only the provisional registration of a managed DAY order proven never dispatched."""
@@ -1448,6 +1499,7 @@ class PostgresManagedLedger:
         cumulative_quote: Decimal,
         cumulative_fee: Decimal,
         status: str,
+        terminal_buy_proof: Optional[TerminalBuyProof] = None,
     ) -> None:
         async with self._pool.acquire() as connection:
             async with connection.transaction():
@@ -1463,6 +1515,12 @@ class PostgresManagedLedger:
                 status = str(status).upper()
                 if status == "CANCELLED":
                     status = "CANCELED"
+                verified_base = order.get("verified_terminal_base")
+                if verified_base is not None and status in TERMINAL_ORDER_STATES:
+                    if (status != "FILLED" or cumulative_base != verified_base
+                            or cumulative_quote != order["cumulative_quote"]
+                            or cumulative_fee != order["cumulative_fee"]):
+                        raise LedgerConflict("交易所终态与已核实的策略成交不一致")
                 delta_base = Decimal(cumulative_base) - Decimal(order["cumulative_base"])
                 delta_quote = Decimal(cumulative_quote) - Decimal(order["cumulative_quote"])
                 delta_fee = Decimal(cumulative_fee) - Decimal(order["cumulative_fee"])
@@ -1488,9 +1546,16 @@ class PostgresManagedLedger:
                     f"SELECT * FROM {self.SCHEMA}.executor_intents WHERE executor_id=$1",
                     order["executor_id"],
                 )
+                if terminal_buy_proof is not None:
+                    await self._persist_terminal_buy_proof(
+                        connection, order, intent, terminal_buy_proof, exchange_order_id,
+                        (cumulative_base, cumulative_quote, cumulative_fee), status,
+                    )
+                    verified_base = terminal_buy_proof.base
+                terminal_base = order["requested_base"] if verified_base is None else verified_base
                 if intent["executor_type"] == "session_limit" and (
                     Decimal(cumulative_base) > order["requested_base"]
-                    or (status == "FILLED" and Decimal(cumulative_base) != order["requested_base"])
+                    or (status == "FILLED" and Decimal(cumulative_base) != terminal_base)
                     or (Decimal(cumulative_base) > 0 and Decimal(cumulative_quote) <= 0)
                 ):
                     raise LedgerConflict("24H 固定股数委托的成交金额或终态数量无法核对")
@@ -1590,7 +1655,9 @@ class PostgresManagedLedger:
                     Decimal(cumulative_fee),
                     status,
                 )
-                if (intent.get("release_requested") and intent["status"] in ACTIVE_INTENT_STATES
+                if terminal_buy_proof is not None:
+                    await self._finish_session_order(connection, intent["executor_id"], "FILLED")
+                elif (intent.get("release_requested") and intent["status"] in ACTIVE_INTENT_STATES
                         and status in TERMINAL_ORDER_STATES):
                     pending = await connection.fetchval(f"""SELECT EXISTS(SELECT 1 FROM {self.SCHEMA}.managed_orders
                       WHERE executor_id=$1 AND status<>ALL($2::text[]))""", intent["executor_id"], list(TERMINAL_ORDER_STATES))
@@ -1599,6 +1666,67 @@ class PostgresManagedLedger:
                 if self.SCHEMA == "binance_stocks" and delta_base > 0:
                     await connection.execute(f"""UPDATE {self.SCHEMA}.managed_orders SET first_fill_at=now()
                       WHERE client_order_id=$1 AND first_fill_at IS NULL""", client_order_id)
+
+    async def _persist_terminal_buy_proof(self, db, order, intent, proof, exchange_order_id, totals, status):
+        from stocks_runtime.adoption import wallet_evidence
+
+        requested = order["requested_base"]
+        if (status != "FILLED" or intent["executor_type"] != "session_limit"
+                or intent["status"] not in ACTIVE_INTENT_STATES or intent["side"] != "BUY"
+                or order["side"] != "BUY" or order["order_type"] != "LIMIT"
+                or order["status"] in TERMINAL_ORDER_STATES or order["verified_terminal_base"] is not None
+                or any(order[name] != 0 for name in ("cumulative_base", "cumulative_quote", "cumulative_fee"))
+                or order["requested_base"] != intent["requested_base"]
+                or order["client_order_id"] != proof.client_order_id
+                or order["exchange_order_id"] != proof.exchange_order_id or exchange_order_id != proof.exchange_order_id
+                or intent["symbol"] != order["symbol"] or order["symbol"] != proof.symbol
+                or totals != (proof.base, proof.quote, proof.fee)
+                or not proof.matches_shortfall(requested, proof.base)):
+            raise LedgerConflict("无法验证旧策略买单的成交终态")
+        schema = self.SCHEMA
+        row = await db.fetchrow(f"""SELECT state,request,quantity,confirmed_at_ms,client_order_id,locked_price
+            FROM {schema}.session_orders WHERE id=$1 FOR UPDATE""", intent["executor_id"])
+        config = _decode_jsonb_fields(intent, "config")["config"]
+        if (not row or row["state"] not in {"SUBMITTING", "UNKNOWN", "OPEN", "PARTIALLY_FILLED"}
+                or row["quantity"] != requested or row["client_order_id"] != proof.client_order_id
+                or row["locked_price"] != proof.limit_price or config.get("session") != proof.session
+                or _decode_jsonb_fields(row, "request")["request"] != config or not config.get("round_id")):
+            raise LedgerConflict("缺少同一策略原单与预留的核实依据")
+        free, total, observed_ms = wallet_evidence(proof.wallet, proof.symbol, self.freshness_seconds)
+        if (free != requested or total != requested
+                or not max(row["confirmed_at_ms"], proof.listing_at_ms) <= proof.execution_at_ms <= observed_ms):
+            raise LedgerConflict("资金钱包与旧策略买单记录不一致")
+        if await db.fetchval(f"""SELECT
+            EXISTS(SELECT 1 FROM {schema}.managed_orders WHERE symbol=$1 AND client_order_id<>$2)
+            OR EXISTS(SELECT 1 FROM {schema}.inventory_lots WHERE symbol=$1 AND total_base<>0)""",
+            proof.symbol, proof.client_order_id):
+            raise LedgerConflict("策略标的存在其他委托或库存，需逐笔核对")
+        evidence = proof.history_row()
+        stored = await db.fetchrow(f"""
+            INSERT INTO {schema}.equity_history_executions AS e
+            (execution_id,order_id,symbol,side,executed_at,quantity,price,ownership)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+            ON CONFLICT(execution_id) DO UPDATE SET execution_id=e.execution_id
+            RETURNING execution_id,order_id,symbol,side,executed_at,quantity,price,ownership
+        """, *evidence)
+        if tuple(stored.values()) != evidence:
+            raise LedgerConflict("成交编号与现存成交记录冲突")
+        await db.execute(f"""UPDATE {schema}.managed_orders SET verified_terminal_base=$2
+            WHERE client_order_id=$1""", proof.client_order_id, proof.base)
+        audit = {
+            "executor_id": intent["executor_id"], "client_order_id": proof.client_order_id,
+            "exchange_order_id": proof.exchange_order_id, "execution_id": proof.execution_id,
+            "symbol": proof.symbol, "owner_id": self._buy_lot_owner(intent), "side": "BUY",
+            "requested_base": str(requested), "verified_base": str(proof.base),
+            "execution_price": str(proof.price), "cumulative_quote": str(proof.quote),
+            "cumulative_fee": str(proof.fee), "wallet_free": str(free), "wallet_total": str(total),
+            "wallet_observed_ms": observed_ms, "unassigned_base": str(total - proof.base),
+            "execution_at_ms": proof.execution_at_ms, "history_start_ms": proof.listing_at_ms,
+            "limit_price": str(proof.limit_price), "session": proof.session,
+        }
+        await db.execute(f"""INSERT INTO {schema}.audit_events(event_id,event_type,severity,payload)
+            VALUES($1,'SESSION_TERMINAL_BUY_VERIFIED','INFO',$2::jsonb)""",
+            "session-terminal-proof:" + proof.client_order_id, json.dumps(audit))
 
     @staticmethod
     def _buy_lot_owner(intent):

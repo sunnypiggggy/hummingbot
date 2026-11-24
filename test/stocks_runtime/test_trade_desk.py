@@ -86,6 +86,21 @@ def test_wallet_cost_and_strategy_stock_are_distinct_from_manually_sellable_shar
     assert summarize_position(wallet, lots, False)["manual_sellable"] is None
 
 
+def test_wallet_valuation_excludes_unverified_residual_from_cost_and_unrealized_return():
+    quantity, residual, mark = Decimal("1.12893141"), Decimal(".000000001"), Decimal("89.50")
+    total_cost = Decimal("99.56")
+    wallet = dict(symbol="ANT", asset="EQ_ANT", total=quantity + residual, available=quantity + residual)
+    basis = PositionCost("ANT", quantity, total_cost, Decimal(".34"), 1780000000000, 2, 2, residual)
+    result = summarize_position(wallet, [], True, mark=(mark, 1780000000000), basis=basis)
+    pnl = mark * quantity - total_cost
+    assert result["average_cost"] == total_cost / quantity
+    assert result["market_value"] == mark * (quantity + residual)
+    assert result["cost_basis_shares"] == quantity and result["cost_unverified_shares"] == residual
+    assert result["unrealized_pnl"] == pnl and result["unrealized_pnl_pct"] == 100 * pnl / total_cost
+    wallet["total"] += residual
+    assert summarize_position(wallet, [], True, mark=(mark, 1780000000000), basis=basis)["average_cost"] is None
+
+
 @pytest.mark.asyncio
 async def test_portfolio_covers_unassigned_wallet_and_uses_the_exact_symbols_fresh_quote():
     ledger = SimpleNamespace(
@@ -96,13 +111,14 @@ async def test_portfolio_covers_unassigned_wallet_and_uses_the_exact_symbols_fre
     )
     account = SimpleNamespace(
         current=dict(
-            observed_at_ms=1780000000000, usdc_available=Decimal("10"),
+            observed_at_ms=1780000000000, usdc_available=Decimal("10"), usdc_total=Decimal("12"),
             items=[
                 dict(symbol="MU", asset="EQ_MU", total=Decimal("2"), available=Decimal("2")),
                 dict(symbol="SKHYV", asset="EQ_SKHYV", total=Decimal("3"), available=Decimal("3")),
             ],
         ),
         performance=AsyncMock(return_value={}),
+        equity_marks=lambda snapshot: None,
     )
     policy = SimpleNamespace(mode="LIVE", live_authorized=True, prices={}, symbols={"MU", "SKHY"},
                              new_risk_ready=lambda: True, history=SimpleNamespace(ready=True, external_latched=False))
@@ -127,3 +143,16 @@ async def test_portfolio_covers_unassigned_wallet_and_uses_the_exact_symbols_fre
     assert skhyv["mark_price"] == Decimal("20") and skhyv["mark_symbol"] == "SKHY"
     assert skhyv["market_value"] == Decimal("60")
     ledger.wallet_sell_capacity.assert_awaited_once_with("MU")
+
+    account.equity_marks = lambda snapshot: {
+        "MU": (Decimal("24"), 1780000000500),
+        "SKHY": (Decimal("21"), 1780000000000),
+    }
+    account.performance.return_value = dict(
+        equity="123", positions_market_value="111", status="fresh", observed_at_ms=1780000000000
+    )
+    result = await portfolio(state, 60)
+    assert result["cash_wallet_total"] == Decimal("12")
+    assert sum(position["market_value"] for position in result["positions"]) == Decimal(result["positions_market_value"])
+    assert Decimal(result["equity"]) == result["cash_wallet_total"] + Decimal(result["positions_market_value"])
+    assert result["equity_at_ms"] == 1780000000000

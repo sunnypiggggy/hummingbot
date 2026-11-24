@@ -42,10 +42,18 @@ STATES = {
 SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,14}\Z")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 RULES = {"session_order", "session_round"}
+ROUND_BUY_DISPATCH = {"ON_TRIGGER": "逐档触发", "PARALLEL_LIMITS": "全档限价预挂"}
 RULE_OPERATIONS = {
     "round_stop": ("session_round", "stop"), "round_resume": ("session_round", "resume"),
     "round_close": ("session_round", "close"),
     "session_cancel": ("session_order", "cancel"),
+}
+TRADE_PERMISSION_ERRORS = {
+    "reconcile_only": "当前正在进行只读对账，实盘提交暂缓",
+    "live_permission_disabled": "Runtime 实盘授权未开启或未通过核实",
+    "external_activity": "有账户成交归属待核实，新增买入和普通卖出暂缓",
+    "order_reconciliation": "成交待核对，暂缓新增买入和普通卖出",
+    "wallet_unavailable": "资金钱包待核实，新增买入和普通卖出暂缓",
 }
 
 
@@ -79,16 +87,26 @@ def trading_permission(settings, health, action, payload):
         if health.get("economic_requests_enabled") or health.get("live_authorized"):
             raise PermissionError("模拟盘权限状态异常")
     elif mode == "LIVE":
-        if not (
-            settings.stocks_live_trading_enabled
-            and health.get("economic_requests_enabled")
-            and health.get("live_authorized")
-        ):
-            raise PermissionError("Telegram 或 Runtime 实盘授权未开启")
-        if (action in {"position", "session_round", "round_resume"} or action in {"order","session_order"} and payload.get("side") == "BUY") and health.get(
-            "new_risk_enabled"
-        ) is False:
-            raise PermissionError("Runtime 当前禁止新增买入风险")
+        if health.get("reconcile_only"):
+            raise PermissionError(TRADE_PERMISSION_ERRORS["reconcile_only"])
+        if not settings.stocks_live_trading_enabled:
+            raise PermissionError("Telegram 实盘提交权限关闭")
+        if not (health.get("economic_requests_enabled") and health.get("live_authorized")):
+            raise PermissionError(TRADE_PERMISSION_ERRORS["live_permission_disabled"])
+        permission = None
+        if action in {"position", "session_round", "round_resume", "adopt"}:
+            permission = "new_buy"
+        elif action in {"order", "session_order"}:
+            if payload.get("side") == "BUY":
+                permission = "new_buy"
+            elif payload.get("wallet_sell") is True:
+                permission = "ordinary_sell"
+        if permission:
+            gate = (health.get("trade_permissions") or {}).get(permission)
+            if gate is None and health.get("new_risk_enabled") is not True:
+                raise PermissionError("实盘成交对账或资金钱包状态待核实")
+            if gate is not None and gate.get("allowed") is not True:
+                raise PermissionError(TRADE_PERMISSION_ERRORS.get(gate.get("reason"), "实盘交易状态待核实"))
     else:
         raise PermissionError("Runtime 模式不可交易")
 
@@ -601,6 +619,11 @@ def order_input(client, action, form):
             for field in ("first_drop","first_amount","spacing","adds","add_amount","take_value"):
                 p[field] = int(str(form[field]))
             p["take_mode"] = form["take_mode"]
+            if "buy_dispatch" in form:
+                dispatch = form["buy_dispatch"]
+                if not isinstance(dispatch, str) or dispatch not in ROUND_BUY_DISPATCH:
+                    raise ValueError("单轮策略买入方式无效")
+                p["buy_dispatch"] = dispatch
         else:
             side = form.get("side")
             offset = int(str(form["offset_pct"]))

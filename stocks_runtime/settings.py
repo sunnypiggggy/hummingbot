@@ -47,6 +47,7 @@ class StocksRuntimeSettings:
     paper_market_timeout_seconds: float
     paper_quote_max_age_seconds: float
     paper_equity_snapshot_seconds: float
+    reconcile_only: bool = False
 
     @classmethod
     def from_env(cls) -> "StocksRuntimeSettings":
@@ -58,6 +59,9 @@ class StocksRuntimeSettings:
         live_authorized = os.getenv("BINANCE_STOCKS_LIVE_AUTHORIZED", "false").lower() == "true"
         if mode != "LIVE" and live_authorized:
             raise ValueError("live authorization cannot be enabled outside LIVE mode")
+        reconcile_only = os.getenv("BINANCE_STOCKS_RECONCILE_ONLY", "false").strip().lower()
+        if reconcile_only not in {"true", "false"} or (reconcile_only == "true" and mode != "LIVE"):
+            raise ValueError("BINANCE_STOCKS_RECONCILE_ONLY must be true or false and requires LIVE when enabled")
         scenario_mode = os.getenv("BINANCE_STOCKS_SCENARIO_MODE", "false").lower() == "true"
         rest_url = os.getenv("BINANCE_STOCKS_REST_URL", "https://api.binance.com").rstrip("/")
         ws_url = os.getenv("BINANCE_STOCKS_WS_URL", "wss://nbstream.binance.com/equity").rstrip("/")
@@ -95,6 +99,7 @@ class StocksRuntimeSettings:
             paper_equity_snapshot_seconds=float(
                 os.getenv("BINANCE_STOCKS_PAPER_EQUITY_SNAPSHOT_SECONDS", "60")
             ),
+            reconcile_only=reconcile_only == "true",
         )
 
     def read_credentials(self) -> Dict[str, Any]:

@@ -32,7 +32,9 @@ class Venue:
         )
         self.records, self.posts, self.cancels = {}, [], []
         self.low_cash = False
-        self.state = SimpleNamespace(stocks_policy=SimpleNamespace(history=SimpleNamespace(ready=True)))
+        self.state = SimpleNamespace(stocks_economic_authorized=True, stocks_policy=SimpleNamespace(
+            history=SimpleNamespace(ready=True)))
+        self.state.stocks_policy.new_risk_ready = lambda: self.state.stocks_policy.history.ready
 
     async def snapshot(self, symbol, session="24H"):
         assert symbol == "MU"
@@ -178,11 +180,88 @@ async def test_take_profit_waits_for_final_cancel_and_fee_before_selling():
     await rounds.evaluate(terms, p)
     assert p["state"] == "RECONCILING" and len(venue.posts) == 1
     venue.records[key].update(accounting_verified=True, cumulative_base=".7", cumulative_quote="68.6")
+    rounds.ledger.managed_total = AsyncMock(return_value=Decimal(".7"))
     recovered = deepcopy(p)
     for _ in range(3):
         await rounds.evaluate(terms, recovered)
     assert venue.posts[1]["shares"] == "0.7"
     assert recovered["target_price"] == "103.43"
+
+
+@pytest.mark.asyncio
+async def test_recovered_ant_receipt_uses_actual_inventory_and_ladder_without_eligible_book():
+    rounds, venue, terms, p = scenario()
+    terms.update(symbol="ANT", first_drop=1, first_amount=50, take_value=3)
+    venue.snapshot = AsyncMock(side_effect=lambda *_: dict(venue.book))
+    venue.book.update(ask="90.24", bid="90.16")
+    await rounds.evaluate(terms, p)
+    venue.book.update(quote_at_ms=1001, ask="89.32", bid="89.23")
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    key = venue.posts[0]["id"]
+    original_quantity = ".555804321"
+    accepted_quantity = ".55580432"
+    venue.records[key].update(state="UNKNOWN", quantity=original_quantity)
+    await rounds.evaluate(terms, p)
+    assert p["state"] == "RECONCILING"
+
+    venue.state.stocks_reconcile_only = True
+    venue.snapshot.side_effect = TimeoutError()
+    venue.records[key].update(state="FILLED", verified_terminal_base=accepted_quantity,
+                              cumulative_base=accepted_quantity, cumulative_quote="49.57", cumulative_fee=".17")
+    rounds.ledger.managed_total = AsyncMock(return_value=Decimal(original_quantity))
+    await rounds.evaluate(terms, p)
+    assert p["state"] == "RECONCILING"
+    rounds.ledger.managed_total.return_value = Decimal(accepted_quantity)
+    await rounds.evaluate(terms, p)
+    assert (p["state"], p["reason"], p["buy_cost"], p["target_price"]) == (
+        "WAITING", "等待合资格盘口", "49.74", "92.18",
+    )
+    assert p["children"][0]["quantity"] == original_quantity
+    assert p["children"][0]["verified_terminal_base"] == accepted_quantity
+    chart = projection(terms, p, rounds.books[("ANT", "24H")])
+    assert chart["accounting_verified"] and chart["qty"] == "0.55580432" and chart["buy_fees"] == "0.17"
+    assert (chart["break_even"], chart["target"], chart["bid"], chart["ask"]) == ("90.13", "92.18", None, None)
+    assert chart["levels"][0]["status"] == "FILLED"
+    assert chart["next"] == {"index": 1, "price": "86.63", "budget": "50"}
+    assert p["next_buy_price"] == "86.63" and p["next_budget"] == "50.00"
+    venue.state.stocks_reconcile_only = False
+    await rounds.evaluate(terms, p)
+    assert p["state"] == "WAITING" and p["reason"] == "等待合资格盘口" and len(venue.posts) == 1
+
+    # Even when the authorized take profit is already met during maintenance,
+    # the worker must not latch a trigger, prepare, submit, or cancel a child.
+    venue.state.stocks_reconcile_only = True
+    venue.snapshot.side_effect = lambda *_: dict(venue.book)
+    venue.book.update(eligible=True, ask="96", bid="95", quote_at_ms=p["last_buy_quote_ms"] + 1)
+    await rounds.evaluate(terms, p)
+    assert not p["exiting"] and len(p["children"]) == len(venue.posts) == 1 and not venue.cancels
+    venue.state.stocks_reconcile_only = False
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    assert len(venue.posts) == 2 and venue.posts[-1]["shares"] == "0.55580432"
+
+
+@pytest.mark.asyncio
+async def test_round_keeps_its_buy_intent_during_transient_history_refresh():
+    rounds, venue, terms, p = scenario()
+    await rounds.evaluate(terms, p)
+    venue.book.update(ask="97", bid="96", quote_at_ms=1001)
+    history = venue.state.stocks_policy.history
+    history.ready = False
+    await rounds.evaluate(terms, p)
+    assert p["state"] == "WAITING" and not p["children"]
+    history.ready = True
+    await rounds.evaluate(terms, p)
+    child = p["children"][0]
+    history.ready = False
+    await rounds.evaluate(terms, p)
+    assert child["state"] == "PREPARED" and not venue.posts
+    history.ready = True
+    await rounds.evaluate(terms, p)
+    await rounds.evaluate(terms, p)
+    assert [posted["id"] for posted in venue.posts] == [child["id"]]
 
 
 def test_projection_uses_actual_buys_prior_sales_and_only_incremental_fee_on_active_exit(monkeypatch):
@@ -243,6 +322,10 @@ async def test_force_waits_for_buy_cancel_final_and_permitted_fresh_bid(monkeypa
     assert p["state"] == "RECONCILING" and len(venue.posts) == 1
     buy["state"] = "PARTIALLY_FILLED"
     venue.book["eligible"] = False
+    venue.state.stocks_reconcile_only = True
+    await rounds.evaluate(terms, p)
+    assert not venue.cancels and len(p["children"]) == 1
+    venue.state.stocks_reconcile_only = False
     await rounds.evaluate(terms, p)
     assert venue.cancels == [venue.posts[0]["id"]] and len(p["children"]) == 1
     buy.update(state="CANCELED", accounting_verified=False, cumulative_base=".6", cumulative_quote="58.8")

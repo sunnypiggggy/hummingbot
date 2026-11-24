@@ -3,6 +3,7 @@ from decimal import Decimal, ROUND_DOWN
 
 from stocks_runtime.account_costs import account_quote_symbol
 from stocks_runtime.executor_config import equity_fee_reserve
+from stocks_runtime.live_account import position_mark
 from stocks_runtime.policy import SAFE_TICKER
 from stocks_runtime.session_orders import (
     OFFSETS, common_increment, order_price, order_quantity, principal_for,
@@ -63,29 +64,18 @@ def spendable(snapshot, usage):
     return (max(ZERO, free - reserved) if free is not None else None), reserved
 
 
-def position_mark(connector, symbol):
-    if connector is None:
-        return None
-    book = connector.latest_quote(symbol)
-    if book is None:
-        return None
-    # Use the same observation timestamp as the connector's freshness check.
-    timestamp = connector._last_quote_timestamp.get(symbol)
-    if timestamp is None:
-        return None
-    return book[0], int(timestamp * 1000)
-
-
 def summarize_position(wallet, lots, inventory_known, manual_sellable=None, *, mark=None, basis=None):
     symbol = wallet["symbol"]
     owned = [lot for lot in lots if lot["symbol"] == symbol]
     shares = decimal(wallet["total"])
     strategy = sum((decimal(lot["total_base"]) for lot in owned if lot["owner_id"].startswith(":round:")), ZERO)
+    if basis is not None and (basis.shares <= 0 or basis.shares + basis.unverified_shares != shares):
+        basis = None
     known_cost = basis.total_cost if basis is not None else None
-    cost = known_cost / shares if known_cost is not None and shares > 0 else None
+    cost = known_cost / basis.shares if basis is not None else None
     mark_price, mark_at_ms = mark if mark is not None else (None, None)
     market_value = mark_price * shares if mark_price is not None else None
-    pnl = market_value - known_cost if market_value is not None and cost is not None else None
+    pnl = mark_price * basis.shares - known_cost if mark_price is not None and basis is not None else None
     return {
         **identity(symbol), **wallet, "wallet_symbol": wallet["asset"],
         "manual_sellable": manual_sellable,
@@ -96,6 +86,8 @@ def summarize_position(wallet, lots, inventory_known, manual_sellable=None, *, m
         "cost_source": "BINANCE_FILLS" if basis is not None else None,
         "cost_at_ms": basis.observed_through_ms if basis is not None else None,
         "cost_buy_fees": basis.purchase_fees if basis is not None else None,
+        "cost_basis_shares": basis.shares if basis is not None else None,
+        "cost_unverified_shares": basis.unverified_shares if basis is not None else None,
         "market_value": market_value, "unrealized_pnl": pnl,
         "unrealized_pnl_pct": pnl / known_cost * 100 if pnl is not None else None,
     }
@@ -123,6 +115,8 @@ async def portfolio(state, seconds, *, include_history=True):
              if symbol in by_symbol else None)
         for symbol in CATALOG if symbol in policy.symbols
     ]
+    valuation_marks = account.equity_marks(snapshot) if account else None
+    valuation = await account.performance(seconds, include_history=include_history, snapshot=snapshot) if account else {}
     positions = None
     if snapshot:
         costs = getattr(state, "stocks_account_costs", None)
@@ -132,15 +126,19 @@ async def portfolio(state, seconds, *, include_history=True):
             symbol = wallet["symbol"]
             can_query = inventory_known and symbol in policy.symbols
             available = await ledger.wallet_sell_capacity(symbol) if can_query else None
+            ticker = account_quote_symbol(symbol)
             position = summarize_position(
                 wallet, lots, inventory_known, available,
-                mark=position_mark(connector, account_quote_symbol(symbol)), basis=account_costs.get(symbol))
+                mark=valuation_marks.get(ticker) if valuation_marks is not None else position_mark(connector, ticker),
+                basis=account_costs.get(symbol))
             if symbol not in policy.symbols:
                 position["sell_block_reason"] = "币安当前未提供此股票的交易规则"
             positions.append(position)
-    valuation = await account.performance(seconds, include_history=include_history) if account else {}
     return {
         **valuation, "status": "fresh" if snapshot else "unavailable",
+        "equity_status": valuation.get("status", "unavailable"),
+        "equity_at_ms": valuation.get("observed_at_ms"),
+        "cash_wallet_total": snapshot["usdc_total"] if snapshot else None,
         "cash_available": spend, "cash_wallet_available": funding(snapshot), "cash_reserved": reserved,
         "observed_at_ms": snapshot["observed_at_ms"] if snapshot else None,
         "positions": positions,

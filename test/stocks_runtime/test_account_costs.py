@@ -57,11 +57,12 @@ async def test_signed_cost_remains_available_during_reconciliation_and_rechecks_
     now = 1_795_434_500_000
     monkeypatch.setattr("stocks_runtime.account_costs.time.time_ns", lambda: now * 1_000_000)
     shares = Decimal(".555804321")
+    verified = Decimal(".55580432")
 
     async def fetch(sql, *_):
         if "o.exchange_order_id" in sql:
             return [{"exchange_order_id": "registered-ant-order", "client_order_id": "local-ant-order",
-                     "quantity": shares}]
+                     "quantity": shares, "verified_quantity": verified, "execution_id": "signed-execution"}]
         return []
 
     @asynccontextmanager
@@ -75,15 +76,15 @@ async def test_signed_cost_remains_available_during_reconciliation_and_rechecks_
     costs = WalletPositionCosts(account, SimpleNamespace(ready=False), [])
     wallet = {"symbol": "ANT", "total": shares}
     snapshot = {"items": [wallet], "observed_at_ms": now - 5_000}
-    basis = PositionCost("ANT", shares, Decimal("49.74"), Decimal(".17"),
-                         snapshot["observed_at_ms"], 1, 1)
+    basis = PositionCost("ANT", verified, Decimal("49.74"), Decimal(".17"),
+                         snapshot["observed_at_ms"], 1, 1, Decimal(".000000001"))
     verify = AsyncMock(side_effect=[None, basis])
     monkeypatch.setattr("stocks_runtime.account_costs.verify_position_cost", verify)
 
     await costs.refresh(snapshot)
     assert verify.await_count == 2
     assert verify.await_args.kwargs["confirmed_buys"] == {
-        "registered-ant-order": ConfirmedBuy("local-ant-order", shares),
+        "registered-ant-order": ConfirmedBuy("local-ant-order", shares, verified, "signed-execution"),
     }
     assert await costs.current(snapshot) == {"ANT": basis}
     account.client.history_window.assert_not_awaited()

@@ -11,7 +11,7 @@ from stocks_runtime.ledger import LedgerConflict, LedgerLimitExceeded
 from stocks_runtime.router import (
     LimitsUpdate, OrderExecutorRequest, PositionExecutorRequest,
     _create_managed_executor, _preview_managed_executor,
-    create_order_executor, create_position_executor, preview_order_executor, preview_position_executor,
+    create_order_executor, create_position_executor, health, preview_order_executor, preview_position_executor,
 )
 
 
@@ -83,6 +83,42 @@ def _typed_request_context(mode="PAPER", phase="MARKET_OPEN"):
 
 
 class RouterSemanticsTests(IsolatedAsyncioTestCase):
+    async def test_live_health_uses_current_readiness_for_trade_permissions(self):
+        request = _request()
+        state = request.app.state
+        state.stocks_settings = SimpleNamespace(mode="LIVE", live_authorized=True, disclaimer_confirmed=True,
+                                                scenario_mode=False)
+        state.stocks_ledger = SimpleNamespace(is_fresh=AsyncMock(return_value=True), summary=AsyncMock(return_value={}))
+        state.stocks_connector = SimpleNamespace(ready=True, market_phase="MARKET_OPEN", market_state_metadata={},
+                                                 status_dict={})
+        state.stocks_live_account = SimpleNamespace(current={"items": []})
+        state.stocks_history = SimpleNamespace(ready=False, status="READY", last_complete_ms=1, external_latched=False)
+        state.stocks_economic_authorized = True
+
+        stale = await health(request)
+        self.assertEqual(stale["history_reconciliation"], "READY")
+        self.assertFalse(stale["account_history_ready"])
+        self.assertTrue(stale["economic_requests_enabled"])
+        self.assertFalse(stale["new_risk_enabled"])
+        for permission in stale["trade_permissions"].values():
+            self.assertEqual(permission, {"allowed": False, "reason": "order_reconciliation"})
+
+        state.stocks_history.ready = True
+        self.assertTrue((await health(request))["account_history_ready"])
+        self.assertEqual((await health(request))["trade_permissions"]["ordinary_sell"], {"allowed": True, "reason": None})
+
+        state.stocks_live_account.current = None
+        self.assertEqual((await health(request))["trade_permissions"]["new_buy"]["reason"], "wallet_unavailable")
+
+        state.stocks_ledger.summary.return_value = {"external_activity_latched": True}
+        self.assertEqual((await health(request))["trade_permissions"]["ordinary_sell"]["reason"], "external_activity")
+
+        state.stocks_reconcile_only = True
+        maintenance = await health(request)
+        self.assertTrue(maintenance["reconcile_only"])
+        self.assertFalse(maintenance["economic_requests_enabled"])
+        self.assertEqual(maintenance["trade_permissions"]["new_buy"]["reason"], "reconcile_only")
+
     async def test_typed_preview_and_create_preserve_config_and_execution_scope(self):
         for mode in ("PAPER", "SHADOW", "LIVE"):
             for payload, create, preview, config in _typed_requests():

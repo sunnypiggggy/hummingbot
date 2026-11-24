@@ -41,7 +41,7 @@ from stocks_runtime.live_account import LiveStocksAccount  # noqa: E402
 from stocks_runtime.account_costs import WalletPositionCosts, account_quote_symbol  # noqa: E402
 from stocks_runtime.live_buy_catalog import LIVE_BUY_ADDITIONS, eligible_live_buy_additions  # noqa: E402
 from stocks_runtime.reconciliation import HistoryReconciler  # noqa: E402
-from stocks_runtime.auth import auth_user, require_session_live_confirmation  # noqa: E402
+from stocks_runtime.auth import auth_user, require_reconciliation_read_only, require_session_live_confirmation  # noqa: E402
 from stocks_runtime.async_orders import AsyncStocksOrderScheduler  # noqa: E402
 from stocks_runtime.session_orders import SessionOrders  # noqa: E402
 from stocks_runtime.session_rounds import SessionRounds, router as session_round_router  # noqa: E402
@@ -193,6 +193,11 @@ async def _refresh_runtime(app, stop: asyncio.Event) -> None:
             app.state.stocks_price_symbols = list(refresh.symbols)
             app.state.stocks_price_errors = dict(refresh.errors)
             connector = getattr(app.state, "stocks_connector", None)
+            if client.api_key and app.state.stocks_settings.mode != "PAPER":
+                try:
+                    await app.state.stocks_live_account.record_equity(connector)
+                except Exception as exc:
+                    logger.warning("Stocks equity snapshot failed (%s)", type(exc).__name__)
             if connector is not None and app.state.stocks_settings.mode != "PAPER":
                 await connector._update_balances()
             trading_date = (
@@ -201,10 +206,10 @@ async def _refresh_runtime(app, stop: asyncio.Event) -> None:
             policy.update_market(symbols, prices, trading_date)
             if client.api_key and app.state.stocks_settings.mode != "PAPER":
                 await _detect_external_activity(app)
-                await _synchronize_position_inventory(app)
-                if app.state.stocks_history.ready:
-                    await reconcile_adoptions(app)
-                await app.state.stocks_live_account.record_equity(prices)
+                if not app.state.stocks_reconcile_only:
+                    await _synchronize_position_inventory(app)
+                    if app.state.stocks_history.ready:
+                        await reconcile_adoptions(app)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -307,7 +312,8 @@ async def _synchronize_market_state(app, *, bootstrap: bool = False) -> None:
 
 async def _detect_external_activity(app) -> None:
     """Reconcile the signed account history and protect existing managed exposure."""
-    if not await app.state.stocks_history.refresh(app.state.stocks_read_client):
+    new_external_activity = await app.state.stocks_history.refresh(app.state.stocks_read_client)
+    if not new_external_activity or app.state.stocks_reconcile_only:
         return
     for executor_id, executor in list(app.state.executor_service._active_executors.items()):
         metadata = app.state.executor_service._executor_metadata.get(executor_id, {})
@@ -498,6 +504,7 @@ async def _restore_paper_executors(app) -> int:
 @asynccontextmanager
 async def stocks_lifespan(runtime_app):
     settings = StocksRuntimeSettings.from_env()
+    runtime_app.state.stocks_reconcile_only = settings.reconcile_only
     if settings.scenario_mode:
         from hummingbot.connector.exchange.binance_stocks import binance_stocks_constants as stocks_constants
         stocks_constants.REST_URL = settings.rest_url
@@ -594,7 +601,9 @@ async def stocks_lifespan(runtime_app):
         runtime_app.state.stocks_activation_ms = int(time.time() * 1000)
         runtime_app.state.stocks_price_symbols = []
         runtime_app.state.stocks_price_errors = {}
-        runtime_app.state.stocks_policy = StocksExecutorPolicy(ledger, settings.mode, settings.live_authorized)
+        runtime_app.state.stocks_policy = StocksExecutorPolicy(
+            ledger, settings.mode, settings.live_authorized and not settings.reconcile_only,
+        )
         if not paper_mode:
             live_account = LiveStocksAccount(ledger, client)
             await live_account.initialize()
@@ -655,18 +664,19 @@ async def stocks_lifespan(runtime_app):
             await accounts.add_credentials(settings.account_name, "binance_stocks", credentials)
             connector = await accounts.get_connector_instance(settings.account_name, "binance_stocks")
             if not paper_mode:
-                economic_authorized = False
+                account_authorized = False
                 if settings.mode == "LIVE" and settings.live_authorized and settings.disclaimer_confirmed:
                     permissions = await client.api_restrictions()
-                    economic_authorized = (
+                    account_authorized = (
                         permissions.get("enableReading") is True
                         and permissions.get("enableSpotAndMarginTrading") is True
                         and permissions.get("ipRestrict") is True
                         and permissions.get("enableWithdrawals") is False
                     )
-                    if not economic_authorized:
+                    if not account_authorized:
                         logger.warning("Binance Stocks LIVE credential permissions do not pass verification")
-                connector.set_account_authorized(economic_authorized)
+                economic_authorized = account_authorized and not settings.reconcile_only
+                connector.set_account_authorized(account_authorized)
                 connector.set_economic_authorized(economic_authorized)
                 connector.set_new_risk_gate(runtime_app.state.stocks_policy.new_risk_ready)
                 runtime_app.state.stocks_economic_authorized = economic_authorized
@@ -695,11 +705,13 @@ async def stocks_lifespan(runtime_app):
             await _restore_paper_executors(runtime_app)
         # Live recovery uses the Stocks ledger and exchange order identities.
         # Generic startup recovery may cancel or recreate unverified orders.
-        executor_service.start()
+        if not settings.reconcile_only:
+            executor_service.start()
         tasks.append(asyncio.create_task(_refresh_runtime(runtime_app, stop)))
         if not paper_mode and client.api_key:
             tasks.append(asyncio.create_task(runtime_app.state.stocks_account_costs.run(stop)))
-        tasks.append(asyncio.create_task(runtime_app.state.stocks_async_scheduler.run(stop)))
+        if not settings.reconcile_only:
+            tasks.append(asyncio.create_task(runtime_app.state.stocks_async_scheduler.run(stop)))
         if settings.mode == "LIVE":
             tasks.append(asyncio.create_task(session_orders.run(stop)))
             tasks.append(asyncio.create_task(rounds.run(stop)))
@@ -774,3 +786,7 @@ async def restrict_runtime_surface(request: Request, call_next):
         if path.startswith("/stocks/scheduled-executors/") and path.endswith("/cancel") and expected and expected != mode:
             return JSONResponse(status_code=409, content={"detail": "交易模式已变化，请重新预检"})
     return await call_next(request)
+
+
+# Run before the individual route/mode checks so callers see the maintenance reason.
+app.middleware("http")(require_reconciliation_read_only)

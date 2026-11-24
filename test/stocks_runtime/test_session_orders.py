@@ -59,6 +59,19 @@ def test_exact_quantity_rounding_preserves_price_protection_and_budget():
     assert priced_terms(sell, regular)[2] == D(".25")
 
 
+def test_calculated_buy_uses_common_eight_decimal_increment_without_rounding_sells():
+    market = dict(quote(), step_size=D(".000000003"), min_qty=D(".000000003"))
+    price = D("89.33")
+    order = normalized(dict(buy("order-buy"), quote_budget="50"))
+    amount = order_quantity(order, market, price)
+    assert amount == D(".55580430")
+    assert amount % D(".000000003") == amount % D(".00000001") == 0
+    assert amount * price + equity_fee_reserve(amount * price) <= 50
+    assert (amount + D(".00000003")) * price + equity_fee_reserve(amount * price) > 50
+    sell = normalized(dict(id="order-sell", symbol="MU", session="24H", side="SELL", shares=".555804321"))
+    assert order_quantity(sell, market, price) == D(".555804321")
+
+
 def test_session_authorization_on_real_http_routes():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -166,6 +179,12 @@ async def test_persistent_session_orders():
         await service.tick()
         assert not posts and (await service.get(request["id"]))["state"] == "WAITING_QUOTE"
         market.update(quote_at_ms=int(time.time()*1000), min_price=105)
+        state.stocks_reconcile_only = True
+        await service.tick()
+        assert not posts and (await service.get(request["id"]))["state"] == "WAITING_QUOTE"
+        with pytest.raises(PermissionError, match="维护核对"):
+            await service.cancel(request["id"])
+        state.stocks_reconcile_only = False
         await service.tick()
         locked = await service.get(request["id"])
         assert locked["state"] == "LOCKED" and locked["locked_price"] == D("99.05")
@@ -185,11 +204,21 @@ async def test_persistent_session_orders():
         with pytest.raises(LedgerConflict):
             await fill(cid, "mock-001", ".1", "9.8", ".35", "FILLED")
         await fill(cid, "mock-001", ".3", "29.4", ".35", "PARTIALLY_FILLED")
+        state.stocks_reconcile_only = True
+        await service.tick()
+        assert not cancels and len(posts) == 1
+        state.stocks_reconcile_only = False
         await service.tick()
         assert len(cancels) == 1 and (await service.get(request["id"]))["state"] == "CANCEL_PENDING"
         await fill(cid, "mock-001", ".3", "29.4", ".35", "CANCELED")
+        state.stocks_reconcile_only = True
+        state.stocks_economic_authorized = False
         await service.tick()
+        await service._status(request["id"], "UNKNOWN", "延迟到达的旧状态")
         assert (await service.get(request["id"]))["state"] == "CANCELED"
+        assert len(cancels) == len(posts) == 1
+        state.stocks_reconcile_only = False
+        state.stocks_economic_authorized = True
         assert await ledger.managed_total("unassigned", "MU") == D(".3")
         usage = await ledger.capital_usage(policy.prices)
         assert usage["pending_buy_principal"] == usage["fee_reserve"] == 0

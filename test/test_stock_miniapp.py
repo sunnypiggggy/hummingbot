@@ -5,16 +5,17 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
 from management_bot.clients import ServiceError
-from management_bot.stock_chat import intent_page
+from management_bot.stock_chat import intent_page, rule_editor
 from management_bot.stock_desk import StockDesk, order_input
 from management_bot.stock_miniapp import MiniApp
+from management_bot.storage import BotStore
 
 
 class FakeRuntime:
@@ -28,7 +29,7 @@ class FakeRuntime:
 
     def health(self):
         live = self.mode == "LIVE"
-        return dict(runtime_mode=self.mode, economic_requests_enabled=live, live_authorized=live)
+        return dict(runtime_mode=self.mode, economic_requests_enabled=live, live_authorized=live, new_risk_enabled=live)
 
     @contextmanager
     def expect_mode(self, mode):
@@ -135,8 +136,39 @@ def test_mobile_market_preset_binds_runtime_budget_to_one_confirmation(system):
     assert client.executed[0]["amount"] == "9.965"
 
 
-@pytest.mark.parametrize("kind", ["session_order", "session_round"])
-def test_24h_rule_uses_same_confirmation_and_get_after_lost_reply(system, kind):
+def test_wallet_sell_status_blocks_confirmation_until_wallet_is_verified(system):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    permission = {"allowed": False, "reason": "wallet_unavailable"}
+    client.health = lambda: dict(
+        runtime_mode="LIVE", economic_requests_enabled=True, live_authorized=True,
+        trade_permissions={"ordinary_sell": permission},
+    )
+    client.desk_read = lambda *_args, **_kwargs: {
+        "wallet_sell": True, "options": [{"key": "25%", "enabled": True, "amount": "1.5"}],
+    }
+    form = dict(action="desk_order", mode="LIVE", symbol="MU", side="SELL", session="RTH", kind="MARKET",
+                preset="25%")
+    code, preview = http(app, "api/preview", form, token)
+    assert code == 200 and preview["payload"]["wallet_sell"] is True
+    assert http(app, "api/status", token=token)[1]["trade_permissions"]["ordinary_sell"] == permission
+    code, result = http(app, "api/confirm", {"id": preview["id"]}, token)
+    assert code == 403 and "资金钱包待核实" in result["error"] and not client.executed
+    assert desk.get(cfg.admin_user_id, preview["id"])["state"] == "READY"
+
+    permission.update(allowed=True, reason=None)
+    assert http(app, "api/status", token=token)[1]["trade_permissions"]["ordinary_sell"]["allowed"] is True
+    assert http(app, "api/confirm", {"id": preview["id"]}, token)[1]["state"] == "ACCEPTED"
+    assert len(client.executed) == 1
+
+
+@pytest.mark.parametrize("kind,buy_dispatch", [
+    ("session_order", None),
+    ("session_round", None),
+    ("session_round", "ON_TRIGGER"),
+    ("session_round", "PARALLEL_LIMITS"),
+])
+def test_24h_rule_uses_same_confirmation_and_get_after_lost_reply(system, kind, buy_dispatch):
     cfg, client, desk, app = system
     token = login(cfg, app)
     stored = {}
@@ -145,6 +177,7 @@ def test_24h_rule_uses_same_confirmation_and_get_after_lost_reply(system, kind):
     def endpoint(action, operation, value, **kwargs):
         assert action == kind
         if operation == "preview":
+            assert value.get("buy_dispatch") == buy_dispatch
             return {"allowed": True, "locked_price": None}
         if operation == "confirm":
             posts.append(dict(value))
@@ -159,17 +192,66 @@ def test_24h_rule_uses_same_confirmation_and_get_after_lost_reply(system, kind):
     client.session_rule = endpoint
     form = (dict(amount="100", offset_pct=-2, side="BUY") if kind == "session_order" else
             dict(first_drop=2, first_amount=100, spacing=3, adds=2, add_amount=50, take_mode="NET", take_value=10))
+    if buy_dispatch is not None:
+        form["buy_dispatch"] = buy_dispatch
     code, ticket = http(app, "api/preview", dict(action=kind, symbol="MU", mode="LIVE", **form), token)
     assert code == 200 and ticket["id"] == ticket["payload"]["id"] and not posts
+    if buy_dispatch is None:
+        assert "buy_dispatch" not in ticket["payload"]
     key = ticket["id"]
-    assert "确认后" in intent_page(ticket)[0]
+    receipt, _ = intent_page(ticket)
+    assert "确认后" in receipt
+    if buy_dispatch == "PARALLEL_LIMITS":
+        assert "整组预留上限 200 USDC（含费）" in receipt and "限价单按整组排队" in receipt
+        assert http(app, "api/confirm", {"id":key,"buy_dispatch":"ON_TRIGGER"}, token)[0] == 404
+        assert not posts
+    else:
+        assert "整组预留" not in receipt
     assert desk.confirm(client, cfg, 7, key)["state"] == "UNKNOWN"
     assert http(app, "api/confirm", {"id":key}, token)[1]["state"] == "QUEUED"
     stored.update(state="OPEN" if kind=="session_order" else "BUYING", anchor=100)
     assert http(app, "api/intents/"+key, token=token)[1]["state"] == "ACCEPTED"
     stored.update(state="UNKNOWN" if kind=="session_order" else "RECONCILING")
     assert desk.reconcile(client, 7, key)["state"] == "UNKNOWN"
-    assert len(posts) == 1 and set(reads) == {key}
+    assert posts == [ticket["payload"]] and set(reads) == {key}
+
+
+def test_invalid_round_buy_dispatch_does_not_send_runtime_preflight(system):
+    cfg, client, _, app = system
+    token = login(cfg, app)
+    client.session_rule = lambda *args: pytest.fail("invalid dispatch reached Runtime")
+    form = dict(action="session_round", mode="LIVE", symbol="MU", session="24H",
+                first_drop=2, first_amount=100, spacing=3, adds=2, add_amount=50,
+                take_mode="NET", take_value=10, buy_dispatch="UNSUPPORTED")
+    code, body = http(app, "api/preview", form, token)
+    assert code == 400 and "买入方式无效" in body["error"]
+
+
+def test_private_chat_can_select_full_ladder_before_preview(system, tmp_path):
+    _, client, desk, _ = system
+    calls = []
+
+    def endpoint(action, operation, value):
+        calls.append((action, operation, dict(value)))
+        return {"allowed": True, "total_budget": 200}
+
+    client.session_rule = endpoint
+    store = BotStore(tmp_path / "chat.sqlite")
+    bot = SimpleNamespace(store=store, stocks=client, stock_desk=desk, _enabled_symbols=lambda: ["MU"])
+    with closing(store.db):
+        _, symbols = rule_editor(bot, "d:rule:session_round", 7, 7, 8)
+        _, editor = rule_editor(bot, symbols[0][0][1], 7, 7, 8)
+        action = next(callback for row in editor for label, callback in row if label.startswith("买入方式"))
+        _, choices = rule_editor(bot, action, 7, 7, 8)
+        action = next(callback for row in choices for label, callback in row if label == "全档限价预挂")
+        _, editor = rule_editor(bot, action, 7, 7, 8)
+        assert not calls
+        preview = next(callback for row in editor for label, callback in row if label == "预检")
+        receipt, _ = rule_editor(bot, preview, 7, 7, 8)
+    assert len(calls) == 1
+    assert calls[0][:2] == ("session_round", "preview")
+    assert calls[0][2]["buy_dispatch"] == "PARALLEL_LIMITS"
+    assert "整组预留上限 200 USDC" in receipt
 
 
 @pytest.fixture
@@ -395,7 +477,7 @@ def test_paper_pause_isolated_from_readonly_shadow_and_live_permission(system):
     client.mode = "LIVE"
     live = desk.prepare(client, 7, "order", p)
     cfg.stocks_live_trading_enabled = False
-    with pytest.raises(PermissionError, match="未开启"):
+    with pytest.raises(PermissionError, match="Telegram 实盘提交权限关闭"):
         desk.confirm(client, cfg, 7, live["id"])
     cfg.stocks_live_trading_enabled = True
     assert desk.confirm(client, cfg, 7, live["id"])["state"] == "ACCEPTED"

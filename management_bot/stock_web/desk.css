@@ -38,3 +38,49 @@
 .intent-controls{display:flex;justify-content:space-between;align-items:start;gap:8px}
 .intent-controls .intent-ids{min-width:0;flex:1}
 .intent-controls .intent-ids summary{min-height:36px;padding-top:10px}
+.equity-figure{margin:8px 0 10px}
+.equity-series{display:grid;grid-template-columns:minmax(0,1fr) max-content;gap:8px;align-items:stretch}
+.equity-scale{display:flex;flex-direction:column;justify-content:space-between;padding:2px 0}
+.equity-time{display:flex;justify-content:space-between;gap:8px}
+.equity-series small,.equity-time small{font-size:10px}
+.equity-plot circle{fill:#6bb2a0;stroke:none}
+.equity-plot .midpoint{stroke:#e8c988}
+.equity-plot circle.midpoint{fill:#e8c988;stroke:none}
+.flight-chart{--flight-axis-width:38px;margin:8px 0 10px;color:#1a3f3d}
+.flight-chart figcaption,.flight-key{display:flex;justify-content:space-between;align-items:center;gap:5px;flex-wrap:wrap}
+.flight-chart figcaption{margin-bottom:4px}
+.flight-key{margin-bottom:5px;color:#4e6860;font-size:11px}
+.flight-layout{display:grid;grid-template-columns:var(--flight-axis-width) minmax(0,1fr)}
+.flight-axis{position:relative;margin-right:4px;font-variant-numeric:tabular-nums}
+.flight-axis span{position:absolute;right:0;transform:translateY(-50%);font:10px/1 system-ui,sans-serif;color:#48625b}
+.flight-field{height:clamp(165px,37vw,224px);position:relative;isolation:isolate;overflow:hidden;border:1px solid #cfdfd7;border-radius:9px;background:
+  radial-gradient(ellipse 37px 7px at 13% 36%,#ffffffe0 79%,#fff0 100%),
+  radial-gradient(ellipse 46px 8px at 78% 58%,#ffffffc0 79%,#fff0 100%),
+  linear-gradient(#dceef3,#edf6ed 78%,#dcebdc)}
+.flight-field::after{content:"";position:absolute;inset:auto 0 0;height:22%;z-index:-1;background:#8bbfa84d;clip-path:polygon(0 62%,16% 15%,31% 64%,47% 29%,61% 66%,77% 8%,100% 49%,100% 100%,0 100%)}
+.flight-gridline,.flight-guide{position:absolute;inset-inline:0;border-top:1px solid #93b4a364;pointer-events:none}
+.flight-guide{border-top:1px dashed #1e777488}
+.flight-columns,.flight-headings{display:grid;grid-template-columns:repeat(var(--flight-count),minmax(0,1fr))}
+.flight-columns{position:relative;height:100%;z-index:1}
+.flight-column{position:relative;--gate:#dc8190;--shine:#f2adb5;--shade:#be596a}
+.flight-column[data-hue="1"]{--gate:#e9a66e;--shine:#f5cba5;--shade:#bc814d}
+.flight-column[data-hue="2"]{--gate:#e5c263;--shine:#f0d894;--shade:#b59e4e}
+.flight-column[data-hue="3"]{--gate:#8bb779;--shine:#b3d4a6;--shade:#679758}
+.flight-column[data-hue="4"]{--gate:#6bb6b6;--shine:#9fd3cd;--shade:#4b9296}
+.flight-column[data-hue="5"]{--gate:#78a4cf;--shine:#a3c9ed;--shade:#5280ad}
+.flight-column[data-hue="6"]{--gate:#a391cf;--shine:#cbbdeb;--shade:#806eae}
+.flight-column.is-current{border-inline:1px dashed #32796b5c;background:#fff4}
+.flight-upper,.flight-lower{position:absolute;left:20%;width:60%;border:1px solid var(--shade);box-shadow:inset 0 0 0 1px #fff4;background:linear-gradient(90deg,var(--shine),var(--gate) 22%,var(--gate) 82%,var(--shade))}
+.flight-upper{top:-1px;height:calc(var(--edge) + 1px);border-radius:0 0 4px 4px}
+.flight-lower{top:var(--edge);bottom:-1px;border-radius:4px 4px 0 0}
+.flight-upper span,.flight-lower span{display:block;position:absolute;inset-inline:-10%;border:1px solid var(--shade);border-radius:4px;padding:1px 0;text-align:center;white-space:nowrap;font:700 11px/1.2 system-ui,sans-serif;color:#1c3536;background:linear-gradient(#fff5,#fff0),var(--gate);font-variant-numeric:tabular-nums}
+.flight-upper span{bottom:0}.flight-lower span{top:0}
+.flight-column.is-estimated .flight-upper span{border-style:dashed}
+.flight-headings{margin:4px 0 0 var(--flight-axis-width);text-align:center}
+.flight-headings div{display:grid;gap:0;padding:3px 0;border-radius:5px;min-width:0}
+.flight-headings strong,.flight-headings small{font-size:10px;white-space:nowrap}
+.flight-headings .is-current{background:#daeee5;color:#005c50}
+.flight-bird{position:absolute;width:35px;z-index:2;pointer-events:none;transform:translate(-50%,-50%);filter:drop-shadow(0 2px 0 #16433c3d)}
+.flight-bird svg{display:block;width:100%;height:auto}
+.projection-curve{border-top:1px solid var(--line);margin-top:7px}
+@media(max-width:430px){.flight-chart{--flight-axis-width:32px}.flight-axis span{font-size:9px}.flight-upper span,.flight-lower span{font-size:10px}.flight-bird{width:30px}}

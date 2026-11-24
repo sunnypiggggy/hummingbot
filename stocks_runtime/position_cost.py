@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 
 
 _ZERO = Decimal(0)
 _CENT = Decimal(".01")
+_WALLET_STEP = Decimal(".000000001")
 
 
 @dataclass(frozen=True)
@@ -21,12 +22,15 @@ class PositionCost:
     observed_through_ms: int
     executions: int
     orders: int
+    unverified_shares: Decimal = _ZERO
 
 
 @dataclass(frozen=True)
 class ConfirmedBuy:
     client_order_id: str
     quantity: Decimal
+    verified_quantity: Decimal
+    execution_id: str
 
 
 @dataclass(frozen=True)
@@ -81,17 +85,16 @@ async def verify_position_cost(
         return None
 
 
-def _matches_single_confirmed_buy(order, detail, reported, wallet_shares, confirmed):
-    """Reconcile a final wallet digit only when the registered buy agrees exactly."""
-    display_step = Decimal("0.00000001")
-    wallet_step = Decimal("0.000000001")
+def _matches_confirmed_shortfall(order, detail, fill, confirmed):
+    """Match this signed execution to the persisted terminal correction."""
     return (
         detail["side"] == "BUY" and detail["status"] == order.get("status") == "FILLED"
         and confirmed.client_order_id == detail.get("clientOrderId") == order.get("clientOrderId")
-        and confirmed.quantity == wallet_shares and wallet_shares % wallet_step == 0
-        and reported.as_tuple().exponent == -8 and reported < wallet_shares
-        and wallet_shares.quantize(display_step, rounding=ROUND_DOWN) == reported
-        and _amount(order.get("qty")) == _amount(detail.get("qty")) == reported
+        and confirmed.execution_id == fill.identifier
+        and confirmed.verified_quantity == fill.quantity
+        and confirmed.quantity - fill.quantity == _WALLET_STEP
+        and fill.quantity.as_tuple().exponent == -8
+        and _amount(order.get("qty")) == _amount(detail.get("qty")) == fill.quantity
     )
 
 
@@ -121,7 +124,7 @@ async def _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, 
         return None
 
     timeline = []
-    wallet_quantity_verified = False
+    evidenced_residual = _ZERO
     for order_id, order in orders.items():
         booked = fills_by_order[order_id]
         detail = await client.order_detail(order_id=order_id)
@@ -143,12 +146,9 @@ async def _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, 
                 or (order.get("fee") is not None and _amount(order["fee"]) != fee)
                 or (order.get("quote") is not None and order["quote"] != "USDC")):
             return None
-        # Display only. Use the wallet quantity for a sole completed BUY when
-        # the exchange's reported precision and the registered intent corroborate it.
-        if len(orders) == 1 and len(fills) == 1 and not splits and order_id in confirmed_buys:
-            wallet_quantity_verified = _matches_single_confirmed_buy(
-                order, detail, fill_quantity, shares, confirmed_buys[order_id],
-            )
+        if (len(fills) == 1 and not splits and order_id in confirmed_buys
+                and _matches_confirmed_shortfall(order, detail, fills[0], confirmed_buys[order_id])):
+            evidenced_residual += _WALLET_STEP
         total_principal, total_fee = principal, fee
         ordered_fills = sorted(fills, key=lambda fill: (fill.time_ms, fill.identifier))
         for fill in ordered_fills[:-1]:
@@ -184,7 +184,8 @@ async def _verified_total(client, symbol, shares, start_ms, end_ms, trade_rows, 
             purchase_principal *= balance
             purchase_fees *= balance
             remaining -= quantity
-    if remaining != shares and not wallet_quantity_verified:
+    residual = shares - remaining
+    if remaining <= 0 or residual not in {_ZERO, evidenced_residual}:
         return None
-    return PositionCost(symbol, shares, purchase_principal + purchase_fees, purchase_fees,
-                        end_ms, len(seen), len(orders))
+    return PositionCost(symbol, remaining, purchase_principal + purchase_fees, purchase_fees,
+                        end_ms, len(seen), len(orders), residual)

@@ -87,6 +87,8 @@ class StocksExecutorPolicy:
         session_request: Optional[Dict[str, Any]] = None,
         session_principal: Optional[Decimal] = None,
         session_order: Optional[Dict[str, Any]] = None,
+        prepare_reservation: bool = False,
+        additional_buy_budgets: tuple[Decimal, ...] = (),
     ) -> Dict[str, Any]:
         config = dict(executor_config)
         executor_id = str(config.get("id", ""))
@@ -158,7 +160,7 @@ class StocksExecutorPolicy:
                     raise ValueError(f"{field} supports LIMIT or MARKET only")
         limits = await self.ledger.active_limits()
         current_pnl = await self.ledger.managed_pnl(self.prices)
-        if self.trading_date and (reserve or session_request is None and not wallet_sell):
+        if self.trading_date and (reserve or prepare_reservation or session_request is None and not wallet_sell):
             await self.ledger.set_trading_date(self.trading_date, current_pnl)
         daily_pnl = await self.ledger.daily_pnl(current_pnl)
         if side == "BUY" and daily_pnl <= -limits.daily_loss_limit:
@@ -184,16 +186,19 @@ class StocksExecutorPolicy:
         if market_budget is not None:
             fee_reserve = market_budget - estimated_notional
         usage = await self.ledger.capital_usage(self.prices, exclude_executor_id=exclude_executor_id)
+        extra_principal = sum(map(principal_for, additional_buy_budgets), Decimal(0))
+        buy_principal = estimated_notional + extra_principal
+        buy_fees = fee_reserve + sum(additional_buy_budgets, Decimal(0)) - extra_principal
         if (session_request is not None or market_budget is not None) and side == "BUY":
             available = Decimal(usage["quote_available"]) - usage["pending_buy_principal"] - usage["fee_reserve"]
-            if available < estimated_notional + fee_reserve:
+            if available < buy_principal + buy_fees:
                 raise PolicyViolation("资金不足", "可用现金不足以覆盖本金与费用",
-                                      requested=str(estimated_notional + fee_reserve), available=str(max(0, available)))
+                                      requested=str(buy_principal + buy_fees), available=str(max(0, available)))
         exposure = Decimal(usage["principal_and_mtm"])
-        if side == "BUY" and exposure + estimated_notional > limits.max_managed_exposure:
+        if side == "BUY" and exposure + buy_principal > limits.max_managed_exposure:
             raise PolicyViolation(
                 "超过总本金限额", "持仓MTM与未成交BUY本金合计将超过总运行限额",
-                requested=str(estimated_notional), current=str(exposure),
+                requested=str(buy_principal), current=str(exposure),
                 available=str(max(Decimal("0"), limits.max_managed_exposure - exposure)),
                 limit=str(limits.max_managed_exposure),
             )
@@ -202,18 +207,18 @@ class StocksExecutorPolicy:
             Decimal(str(whitelist.get("max_position_notional"))) if whitelist else limits.max_symbol_exposure,
         )
         symbol_exposure = Decimal(usage["by_symbol"].get(symbol, 0))
-        if side == "BUY" and symbol_exposure + estimated_notional > symbol_limit:
+        if side == "BUY" and symbol_exposure + buy_principal > symbol_limit:
             raise PolicyViolation(
                 "超过单股票本金限额", f"{symbol}持仓MTM与未成交BUY本金将超过单股票限额",
-                requested=str(estimated_notional), current=str(symbol_exposure),
+                requested=str(buy_principal), current=str(symbol_exposure),
                 available=str(max(Decimal("0"), symbol_limit - symbol_exposure)), limit=str(symbol_limit),
             )
-        capital_with_fees = exposure + estimated_notional + Decimal(usage["fee_reserve"]) + fee_reserve
+        capital_with_fees = exposure + buy_principal + Decimal(usage["fee_reserve"]) + buy_fees
         trusted_equity = Decimal(usage["quote_total"])
         if side == "BUY" and capital_with_fees > trusted_equity:
             raise PolicyViolation(
                 "资金不足", "总风险本金与费用预留超过可信PAPER权益",
-                requested=str(estimated_notional + fee_reserve),
+                requested=str(buy_principal + buy_fees),
                 current=str(exposure + Decimal(usage["fee_reserve"])),
                 available=str(max(Decimal("0"), trusted_equity - exposure - Decimal(usage["fee_reserve"]))),
                 limit=str(trusted_equity),
@@ -260,7 +265,7 @@ class StocksExecutorPolicy:
             "trusted_equity": str(usage["quote_total"]),
             "preflight_only": not reserve,
         }
-        if not reserve:
+        if not reserve and not prepare_reservation:
             return {"allowed": True, "executor_id": executor_id, **common}
         reserve_args = dict(
             executor_id=executor_id,
@@ -280,12 +285,15 @@ class StocksExecutorPolicy:
             reserve_args["schedule"] = schedule
         if session_order is not None:
             reserve_args["session_order"] = session_order
+        if prepare_reservation:
+            return reserve_args
         result = await self.ledger.reserve_intent(**reserve_args)
         result.update({"allowed": True, **common})
         return result
 
     async def check_session_order(self, request, principal, quantity, price=None, *,
-                                  reservation=None, has_reservation=False):
+                                  reservation=None, has_reservation=False, prepare_reservation=False,
+                                  additional_buy_budgets=()):
         """Value a confirmed budget before a share count exists; use the same account limits at send."""
         owner = request.get("source_owner")
         if request["side"] == "SELL" and request.get("round_id"):
@@ -294,7 +302,8 @@ class StocksExecutorPolicy:
                       trading_pair=request["symbol"] + "-USDC", side=request["side"], execution_strategy="LIMIT",
                       amount=quantity, price=price, managed_source_owner=owner)
         return await self._validate(
-            config, "stocks_managed", "session-limit", reserve=reservation is not None,
+            config, "stocks_managed", "session-limit", reserve=reservation is not None and not prepare_reservation,
             exclude_executor_id=request["id"] if has_reservation else None,
             session_request=request, session_principal=principal, session_order=reservation,
+            prepare_reservation=prepare_reservation, additional_buy_budgets=additional_buy_budgets,
         )

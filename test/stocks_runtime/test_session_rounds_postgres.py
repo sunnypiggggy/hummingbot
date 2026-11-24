@@ -314,7 +314,8 @@ async def test_partial_round_recovery_across_days_keeps_manual_stock_and_actual_
 @pytest.mark.asyncio
 @pytest.mark.skipif(not os.getenv("STOCKS_SESSION_TEST_DSN"), reason="requires a designated loopback PostgreSQL")
 @pytest.mark.parametrize("session,phase,hour", [("24H","OVERNIGHT",1), ("RTH","MARKET_OPEN",15)])
-async def test_confirmed_round_posts_one_signed_day_order_to_loopback(monkeypatch,session,phase,hour):
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_confirmed_round_posts_signed_day_orders_to_loopback(monkeypatch,session,phase,hour,parallel):
     from bidict import bidict
     from hummingbot.connector.exchange.binance_stocks import binance_stocks_constants as constants
     from hummingbot.connector.exchange.binance_stocks.binance_stocks_exchange import BinanceStocksExchange
@@ -380,10 +381,26 @@ async def test_confirmed_round_posts_one_signed_day_order_to_loopback(monkeypatc
             key = "local-http-round"
             terms = dict(id=key, symbol="AAPL", session=session, first_drop=1, first_amount=100,
                          adds=0, add_amount=50, spacing=1, take_mode="NET", take_value=5)
+            if parallel:
+                terms.update(buy_dispatch="PARALLEL_LIMITS", adds=2, spacing=3)
             assert (await rounds.confirm(terms))["anchor"] is None
             ms += 6000  # The official REST BBO can predate the request start by five seconds.
             await rounds._step(key)
             assert D((await rounds.get(key))["anchor"]) == 200
+            if parallel:
+                wires = list(server.orders.values())
+                round_state = await rounds.get(key)
+                queued = [await orders.get(child["id"]) for child in round_state["children"]]
+                assert server.place_requests == len(wires) == 3, (
+                    round_state["reason"], [(o["state"], o["reason"]) for o in queued],
+                )
+                assert [D(wire["price"]) for wire in wires] == [198, 192, 186]
+                assert all(wire["tradingSession"]==session and wire["timeInForce"]=="DAY"
+                           and wire["orderStatus"]=="NEW" and wire["filledQuantity"]=="0" for wire in wires)
+                assert len((await rounds.confirm(terms))["children"]) == 3
+                await orders.tick()
+                assert server.place_requests == 3
+                return
             chart = (await rounds.get(key))["projection"]
             assert (chart["bid"], chart["ask"]) == ("199.9", "200")
             assert chart["levels"][0]["basis"] == "ESTIMATE" and chart["break_even"] is None
