@@ -26,7 +26,8 @@ def bot(item=None):
     b = object.__new__(TradingManagementBot)
     b.stocks = Mock()
     b.stocks.scheduled_detail.return_value = item or order()
-    b.stocks.health.return_value = {"runtime_mode": "PAPER"}
+    b.stocks.health.return_value = {"runtime_mode": "LIVE", "economic_requests_enabled": True,
+                                  "live_authorized": True, "new_risk_enabled": True}
     b._stock_quote_context = Mock(side_effect=RuntimeError("offline"))
     b.store = Mock()
     return b
@@ -37,7 +38,7 @@ def test_saved_limit_barriers_survive_quote_failure():
     text, rows = b._stock_scheduled_detail(order()["schedule_id"])
     assert "103 USDC" in text and "98 USDC" in text
     assert "最长持仓：7 天" in text and "委托价：100 USDC" in text
-    assert "PAPER" in text and "行情查询失败" in text
+    assert "LIVE" in text and "行情查询失败" in text
     assert len(text) < 4096
     b.stocks.refresh_scheduled.assert_not_called()
     b.stocks.cancel_scheduled.assert_not_called()
@@ -82,7 +83,7 @@ def test_same_stock_pagination_binds_full_ids():
 
 def test_cancel_preview_no_write_and_activation_race_no_false_success(tmp_path):
     b = bot()
-    b.settings = SimpleNamespace(admin_user_id=7,stocks_paper_trading_enabled=True,stocks_paper_paused=False)
+    b.settings = SimpleNamespace(admin_user_id=7, stocks_live_trading_enabled=True)
     b.stock_desk = StockDesk(tmp_path / "desk.db")
     b.stocks.expect_mode = None
     sid = order()["schedule_id"]
@@ -106,7 +107,7 @@ def test_terminal_old_button_does_not_cancel_again():
 
 def test_real_http_409_queries_active_executor(tmp_path):
     b = bot()
-    b.settings = SimpleNamespace(admin_user_id=7,stocks_paper_trading_enabled=True,stocks_paper_paused=False)
+    b.settings = SimpleNamespace(admin_user_id=7, stocks_live_trading_enabled=True)
     b.stock_desk = StockDesk(tmp_path / "desk.db")
     b.stocks.expect_mode = None
     active = {**order(), "status": "ACTIVE"}

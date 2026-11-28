@@ -12,12 +12,16 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from management_bot.clients import ServiceError
 
 
+TAKE_PROFIT_ENABLE = "session_round_early_take_profit"
+TAKE_PROFIT_CANCEL = "session_round_cancel_take_profit"
 ACTIONS = {
     "session_order": "首报价限价单",
     "session_round": "单轮策略",
     "round_stop": "停止本轮新增买入",
     "round_resume": "恢复本轮观察",
     "round_close": "强制平仓",
+    TAKE_PROFIT_ENABLE: "启用或恢复止盈挂单",
+    TAKE_PROFIT_CANCEL: "撤销止盈余量",
     "session_cancel": "撤销 24 小时委托余量",
     "order": "单笔委托",
     "position": "创建策略仓位",
@@ -43,9 +47,12 @@ SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,14}\Z")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 RULES = {"session_order", "session_round"}
 ROUND_BUY_DISPATCH = {"ON_TRIGGER": "逐档触发", "PARALLEL_LIMITS": "全档限价预挂"}
+ROUND_TAKE_PROFIT_TIMING = {"ON_TOUCH": "达到目标后挂单", "AFTER_BUYS": "买入结束后提前挂单"}
 RULE_OPERATIONS = {
     "round_stop": ("session_round", "stop"), "round_resume": ("session_round", "resume"),
     "round_close": ("session_round", "close"),
+    TAKE_PROFIT_ENABLE: ("session_round", "early-take-profit"),
+    TAKE_PROFIT_CANCEL: ("session_round", "early-take-profit/cancel"),
     "session_cancel": ("session_order", "cancel"),
 }
 TRADE_PERMISSION_ERRORS = {
@@ -78,37 +85,28 @@ def rows(value):
 
 
 def trading_permission(settings, health, action, payload):
-    mode = health.get("runtime_mode")
-    if mode == "PAPER":
-        if settings.stocks_paper_paused:
-            raise PermissionError("Stock PAPER 已暂停")
-        if not settings.stocks_paper_trading_enabled:
-            raise PermissionError("Telegram Paper下单开关已关闭")
-        if health.get("economic_requests_enabled") or health.get("live_authorized"):
-            raise PermissionError("模拟盘权限状态异常")
-    elif mode == "LIVE":
-        if health.get("reconcile_only"):
-            raise PermissionError(TRADE_PERMISSION_ERRORS["reconcile_only"])
-        if not settings.stocks_live_trading_enabled:
-            raise PermissionError("Telegram 实盘提交权限关闭")
-        if not (health.get("economic_requests_enabled") and health.get("live_authorized")):
-            raise PermissionError(TRADE_PERMISSION_ERRORS["live_permission_disabled"])
-        permission = None
-        if action in {"position", "session_round", "round_resume", "adopt"}:
-            permission = "new_buy"
-        elif action in {"order", "session_order"}:
-            if payload.get("side") == "BUY":
-                permission = "new_buy"
-            elif payload.get("wallet_sell") is True:
-                permission = "ordinary_sell"
-        if permission:
-            gate = (health.get("trade_permissions") or {}).get(permission)
-            if gate is None and health.get("new_risk_enabled") is not True:
-                raise PermissionError("实盘成交对账或资金钱包状态待核实")
-            if gate is not None and gate.get("allowed") is not True:
-                raise PermissionError(TRADE_PERMISSION_ERRORS.get(gate.get("reason"), "实盘交易状态待核实"))
-    else:
+    if health.get("runtime_mode") != "LIVE":
         raise PermissionError("Runtime 模式不可交易")
+    if health.get("reconcile_only"):
+        raise PermissionError(TRADE_PERMISSION_ERRORS["reconcile_only"])
+    if not settings.stocks_live_trading_enabled:
+        raise PermissionError("Telegram 实盘提交权限关闭")
+    if not (health.get("economic_requests_enabled") and health.get("live_authorized")):
+        raise PermissionError(TRADE_PERMISSION_ERRORS["live_permission_disabled"])
+    permission = None
+    if action in {"position", "session_round", "round_resume", "adopt"}:
+        permission = "new_buy"
+    elif action in {"order", "session_order"}:
+        if payload.get("side") == "BUY":
+            permission = "new_buy"
+        elif payload.get("wallet_sell") is True:
+            permission = "ordinary_sell"
+    if permission:
+        gate = (health.get("trade_permissions") or {}).get(permission)
+        if gate is None and health.get("new_risk_enabled") is not True:
+            raise PermissionError("实盘成交对账或资金钱包状态待核实")
+        if gate is not None and gate.get("allowed") is not True:
+            raise PermissionError(TRADE_PERMISSION_ERRORS.get(gate.get("reason"), "实盘交易状态待核实"))
 
 
 def receipt_state(action, value, fallback="ACCEPTED"):
@@ -278,20 +276,21 @@ class StockDesk:
         data["fills"] = receipt_fills(data["result"])
         if data["state"] == "READY" and time.time() >= data["expires"]:
             data["state"] = "EXPIRED"
-        data["can_confirm"] = data["state"] == "READY" and data["mode"] in {"LIVE", "PAPER"}
+        data["can_confirm"] = data["state"] == "READY" and data["mode"] == "LIVE"
         return data
 
     def recent(self, owner):
         with closing(self.connect()) as db:
             ids = db.execute(
-                "SELECT id FROM stock_intents WHERE owner=? ORDER BY created DESC LIMIT 50", (owner,)
+                "SELECT id FROM stock_intents WHERE owner=? AND mode IN ('LIVE','SHADOW') ORDER BY created DESC LIMIT 50",
+                (owner,),
             ).fetchall()
         return [self.get(owner, row["id"]) for row in ids]
 
     def discard(self, owner, key):
         with closing(self.connect()) as db:
             db.execute(
-                "UPDATE stock_intents SET state='CANCELED' WHERE owner=? AND id=? AND state='READY'",
+                "UPDATE stock_intents SET state='CANCELED' WHERE owner=? AND id=? AND state='READY' AND mode='LIVE'",
                 (owner, key),
             )
         return self.get(owner, key)
@@ -300,15 +299,13 @@ class StockDesk:
         if action not in ACTIONS:
             raise ValueError("不支持此操作")
         runtime_mode = client.health().get("runtime_mode")
-        if runtime_mode not in {"LIVE", "PAPER", "SHADOW"} or mode is not None and mode != runtime_mode:
+        if runtime_mode not in {"LIVE", "SHADOW"} or mode is not None and mode != runtime_mode:
             raise ValueError("Runtime 模式变化，请重新预检")
         if runtime_mode == "SHADOW" and action not in {"order", "position", "adopt"} | RULES:
             raise ValueError("SHADOW 只允许新委托或纳管预检")
         key = key or secrets.token_urlsafe(12)
         payload = dict(payload)
         if action in RULES:
-            if runtime_mode not in {"SHADOW","LIVE"}:
-                raise ValueError("24 小时首报价规则需要 LIVE 或 SHADOW")
             payload["id"] = key
             preview = client.session_rule(action, "preview", payload)
             if preview.get("allowed") is not True or preview.get("runtime_mode",runtime_mode) != runtime_mode:
@@ -321,9 +318,30 @@ class StockDesk:
             original = self.get(owner, target)
             if original["action"] != base or original["mode"] != runtime_mode:
                 raise ValueError("原意向或交易模式不匹配")
-            preview = client.session_rule(base,"get",target)
-            if preview.get("id") != target:
-                raise ValueError("原意向待核对")
+            if action in {TAKE_PROFIT_ENABLE, TAKE_PROFIT_CANCEL} and runtime_mode != "LIVE":
+                raise ValueError("止盈挂单管理仅适用于 LIVE")
+            if action == TAKE_PROFIT_ENABLE:
+                preview = client.session_rule(base, "early-take-profit/preview", target)
+                if preview.get("allowed") is not True:
+                    raise ValueError(preview.get("reason") or "止盈挂单预检未通过")
+                evidence = preview.get("evidence")
+                if (not isinstance(evidence, str) or not evidence or preview.get("id", target) != target
+                        or preview.get("runtime_mode", runtime_mode) != runtime_mode):
+                    raise ValueError("该轮止盈授权证据待核对")
+                payload["evidence"] = evidence
+            else:
+                preview = client.session_rule(base, "get", target)
+                if preview.get("id") != target:
+                    raise ValueError("原意向待核对")
+            if action == TAKE_PROFIT_CANCEL:
+                projection = preview.get("projection") or {}
+                order = projection.get("take_profit_order") or {}
+                child_id = order.get("id")
+                if (preview.get("force_close") or projection.get("take_profit_paused")
+                        or order.get("state") not in {"OPEN", "PARTIALLY_FILLED"}
+                        or not isinstance(child_id, str) or not IDENTIFIER.fullmatch(child_id)):
+                    raise ValueError("尚无可撤销的止盈委托，请先核对原单")
+                payload["child_id"] = child_id
             if action == "round_close" and (preview.get("force_close") or preview.get("state") == "COMPLETED"):
                 raise ValueError("本轮已在平仓或已结束，请查询原编号")
         elif action in {"order", "position", "adopt"}:
@@ -365,8 +383,7 @@ class StockDesk:
                 if action in {"reduce", "close"}:
                     if record.get("executor_type") != "position_executor":
                         raise ValueError("减仓或平仓需要本系统管理的仓位")
-                    snapshot = client.positions()
-                    lots = snapshot.get("lots") if runtime_mode == "PAPER" else snapshot.get("items")
+                    lots = client.positions().get("items")
                     if not isinstance(lots, list):
                         raise ValueError("未取得该批次可卖股数，请刷新后重试")
                     batch = [lot for lot in lots if lot.get("owner_id") == target]
@@ -421,6 +438,8 @@ class StockDesk:
         intent = self.get(owner, key)
         if intent["mode"] == "SHADOW":
             raise PermissionError("SHADOW 只读预检不可确认；实盘需重新预检")
+        if intent["mode"] != "LIVE":
+            raise PermissionError("该历史交易模式不可确认")
         if intent["state"] == "EXPIRED":
             raise ValueError("预检已过期，请重新预检")
         if intent["state"] != "READY":
@@ -445,7 +464,9 @@ class StockDesk:
                     result = client.session_rule(action, "confirm", p)
                 elif action in RULE_OPERATIONS:
                     base, command = RULE_OPERATIONS[action]
-                    result = client.session_rule(base, command, target, operation_id=key)
+                    control = ({"evidence": p["evidence"]} if action == TAKE_PROFIT_ENABLE else
+                               {"child_id": p["child_id"]} if action == TAKE_PROFIT_CANCEL else {})
+                    result = client.session_rule(base, command, target, operation_id=key, **control)
                 elif action in {"order", "position", "adopt"}:
                     method = {"order": "create_order", "position": "create_position", "adopt": "adopt"}[
                         action
@@ -463,7 +484,7 @@ class StockDesk:
                     not isinstance(result,dict) or result.get("id") != (target or key)):
                 state, result = "UNKNOWN", {"reason":"等待核实原编号回执"}
             elif action in RULE_OPERATIONS:
-                state = rule_operation_status(action, result, key)
+                state = rule_operation_status(action, result, key, p)
             if not isinstance(result, dict):
                 result = {"reason": "Runtime 回执格式待核对"}
         except Exception as exc:
@@ -501,7 +522,8 @@ class StockDesk:
             changed = db.execute(
                 "UPDATE stock_intents SET state=?, result=? WHERE owner=? AND id=? "
                 "AND state NOT IN ('FILLED','CANCELED','EXPIRED','REJECTED') "
-                "AND (action IN ('session_order','session_round','round_stop','round_resume','round_close','session_cancel') OR "
+                "AND (action IN ('session_order','session_round','round_stop','round_resume','round_close','session_cancel',"
+                "'session_round_early_take_profit','session_round_cancel_take_profit') OR "
                 "(NOT (state='PARTIAL' AND ? IN ('UNKNOWN','QUEUED','ACCEPTED')) "
                 "AND NOT (state='ACCEPTED' AND ? IN ('UNKNOWN','QUEUED'))))",
                 (state, json.dumps(result), owner, key, state, state),
@@ -528,7 +550,7 @@ class StockDesk:
     def reconcile(self, client, owner, key):
         intent = self.get(owner, key)
         action, p, old = intent["action"], intent["payload"], intent["state"]
-        if old in {"PREVIEW_ONLY", "READY", "EXPIRED", "REJECTED", "FILLED", "CANCELED"}:
+        if intent["mode"] != "LIVE" or old in {"PREVIEW_ONLY", "READY", "EXPIRED", "REJECTED", "FILLED", "CANCELED"}:
             return intent
         if client.health().get("runtime_mode") != intent["mode"]:
             return intent
@@ -579,14 +601,14 @@ class StockDesk:
                 action, result, old if action in {"pause", "close", "cancel_schedule"} else "ACCEPTED"
             )
             if action in RULE_OPERATIONS:
-                state = rule_operation_status(action,result,key)
+                state = rule_operation_status(action, result, key, p)
         except (ServiceError, ValueError):
             return intent
         self._save(owner, key, state, result)
         return self.get(owner, key)
 
 
-def rule_operation_status(action, result, key):
+def rule_operation_status(action, result, key, payload):
     if action == "session_cancel":
         if result.get("state") in {"EXPIRED","FILLED"}:
             return "REJECTED"
@@ -602,6 +624,14 @@ def rule_operation_status(action, result, key):
             if forced and forced[-1].get("state") == "PARTIALLY_FILLED":
                 return "PARTIAL"
         return state
+    if action == TAKE_PROFIT_CANCEL:
+        if result.get("operations", {}).get(key) != RULE_OPERATIONS[action][1]:
+            return "UNKNOWN"
+        child = next((c for c in result.get("children", []) if c.get("id") == payload["child_id"]), None)
+        state = child.get("state") if child else None
+        if state in {"CANCELED", "FILLED", "EXPIRED"}:
+            return state
+        return "UNKNOWN" if result.get("state") == "RECONCILING" else "ACCEPTED"
     return "FILLED" if result.get("operations",{}).get(key) == RULE_OPERATIONS[action][1] else "UNKNOWN"
 
 
@@ -619,6 +649,10 @@ def order_input(client, action, form):
             for field in ("first_drop","first_amount","spacing","adds","add_amount","take_value"):
                 p[field] = int(str(form[field]))
             p["take_mode"] = form["take_mode"]
+            timing = form.get("take_profit_timing", "AFTER_BUYS")
+            if not isinstance(timing, str) or timing not in ROUND_TAKE_PROFIT_TIMING:
+                raise ValueError("止盈挂单时机无效")
+            p["take_profit_timing"] = timing
             if "buy_dispatch" in form:
                 dispatch = form["buy_dispatch"]
                 if not isinstance(dispatch, str) or dispatch not in ROUND_BUY_DISPATCH:

@@ -1,5 +1,7 @@
 # Stock PAPER 存储重设计与暂停规则
 
+历史记录。下文的模拟盘运行和恢复流程适用于旧版。当前支持的模式见 [Stock Runtime](BINANCE_STOCKS_RUNTIME.md)。
+
 本次按用户要求废弃旧模拟账本，保留可恢复备份，暂停 Stock PAPER。Grid、DCA 实盘以及 Hummingbot API 数据库不在清理范围。新版本必须完成隔离验证并获得恢复授权后才运行；删库、构建成功都不代表已恢复模拟交易。
 
 ## 数据库重建边界

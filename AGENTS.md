@@ -20,7 +20,7 @@
 | DCA 策略与控制器 | [DCA controller](controllers/market_making/dman_maker_v3_macro.py)、[DCA Guard](live_guard/dca_live_guard.py) | [DCA 止损与恢复](docs/DCA_STOP_LOSS_AND_SELL_TREND_RECOVERY.md) |
 | 风控、退出、统一库存 | [Grid Guard](live_guard/grid_live_guard.py)、[库存账本](live_guard/account_inventory.py)、[恢复状态机](scripts/risk_recovery.py) | [机制总表](release_packages/ethbtc-forced-exit/documentation/RISK_MECHANISMS.md)、[库存归属](release_packages/ethbtc-forced-exit/documentation/ACCOUNT_INVENTORY.md) |
 | v22 周模型、合同与发布 | [周模型](scripts/xgboost_long_risk_gate_v22.py)、[发布管理](scripts/v22_weekly_release_manager.py)、[消费合同](scripts/ethbtc_forced_exit_contract.py) | [周模型说明](release_packages/ethbtc-forced-exit/documentation/V22_WEEKLY_MODEL.md)、[原子切换](release_packages/ethbtc-forced-exit/documentation/V22_ZERO_DOWNTIME_CUTOVER.md) |
-| Stock Runtime、PAPER 与订单 | [stocks_runtime/](stocks_runtime/)，重点为 router、ledger、async_orders | [Runtime](docs/BINANCE_STOCKS_RUNTIME.md)、[PAPER](docs/BINANCE_STOCKS_PAPER_TRADING.md) |
+| Stock Runtime 与订单 | [stocks_runtime/](stocks_runtime/)，重点为 router、ledger、async_orders | [Runtime](docs/BINANCE_STOCKS_RUNTIME.md) |
 | Telegram 私聊管理 | [management_bot/](management_bot/) | [管理 Bot](docs/TRADING_MANAGEMENT_BOT_V3.md) |
 | 频道报告、统一交易状态 | [报告服务](live_guard/dca_live_report.py)、[通知](live_guard/telegram_notifications.py)、[状态口径](live_guard/trading_status.py) | [通知说明](release_packages/ethbtc-forced-exit/documentation/TELEGRAM_NOTIFICATIONS.md) |
 | Telegram 参数、模型证据与周曲线 | [参数发布](live_guard/management_parameters.py)、[信号历史](live_guard/model_probability_history.py)、[PNG绘图](management_bot/probability_chart.py) | [管理 Bot](docs/TRADING_MANAGEMENT_BOT_V3.md) |
@@ -49,7 +49,7 @@
 - 出售数量以归属账本及最新成交、余额、订单核对为依据，禁止按账户总余额清仓或借其他机器人的库存补缺口。跨交易对撤单、组合退出、并发租约及重试幂等均需验证。
 - 模型授权、当前签名周、PAPER/LIVE、普通交易门和保护性退出权限分别检查。一个机制恢复不能覆盖其他阻塞；模型缺失或失效不能擅自回退旧模型。具体故障宽限、锁存和恢复规则见[韧性策略](release_packages/ethbtc-forced-exit/documentation/RESILIENCE_POLICY.md)与[退出恢复](release_packages/ethbtc-forced-exit/documentation/FORCED_EXIT_AND_RECOVERY.md)。
 - 保持[禁止 BNB 抵扣手续费规则](release_packages/ethbtc-forced-exit/documentation/NO_BNB_FEE_POLICY.md)。费用比例、过滤器、限额取相应权威来源，不从截图或历史报告推断。
-- Stock 的行情、白名单、资金、成交和风控最终校验由 Runtime 承担。PAPER 撮合应验证真实经济请求为零；不得为测试开启实盘或重置已有 Paper run。
+- Stock 的行情、白名单、资金、成交和风控最终校验由 Runtime 承担。`SHADOW` 用于查询和预检，提交与撤销须有 `LIVE` 授权。隔离测试只使用模拟交易所。
 - 用户授权废弃PAPER账本时，先暂停Stock并验证私有备份；禁止删除共用PostgreSQL或API数据库。新存储与暂停规则见[Stock PAPER重设计](docs/STOCK_PAPER_REDESIGN.md)，缺库不自动建库，重设计验收不等于恢复交易授权。
 
 ## Telegram 与报告约定
@@ -86,7 +86,7 @@ python -m pytest test/test_grid_live_safety.py test/test_grid_live_runtime_risk.
 python -m pytest test/test_xgboost_long_risk_gate_v22_weekly.py test/test_v22_weekly_release_manager.py test/test_v22_runtime_generation.py -q
 
 # Stock 配置、PAPER 撮合与异步计划
-python -m pytest test/stocks_runtime/test_executor_config.py test/stocks_runtime/test_paper_broker.py test/stocks_runtime/test_async_orders.py -q
+python -m pytest test/stocks_runtime/test_executor_config.py test/stocks_runtime/test_policy.py test/stocks_runtime/test_async_orders.py -q
 
 git diff --check
 ```

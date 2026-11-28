@@ -49,7 +49,7 @@ def publish(root, value, now):
             "event_id": hashlib.sha256(f"stock-capacity:{episode}:{value['level']}".encode()).hexdigest(),
             "occurred_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
             "source": "binance-stocks-runtime", "strategy": "stocks", "bot": "binance-stocks-runtime",
-            "pair": f"Stock {value.get('mode', 'PAPER')}", "mechanism": "runtime_error",
+            "pair": f"Stock {value.get('mode', 'UNKNOWN')}", "mechanism": "runtime_error",
             "transition": "ERROR_RECOVERED" if recovered else "ERROR_OCCURRED",
             "reason": "Stock数据库容量恢复正常" if recovered else "Stock数据库容量达到治理或告警阈值",
             "severity": "critical" if value["level"] == "critical" else "warning",
@@ -69,7 +69,6 @@ def publish(root, value, now):
 
 
 async def run(app, stop):
-    broker = app.state.stocks_paper_broker
     ledger = app.state.stocks_ledger
     while not stop.is_set():
         try:
@@ -77,15 +76,12 @@ async def run(app, stop):
                 async with connection.transaction():
                     await connection.execute("SET LOCAL lock_timeout='2s'")
                     await connection.execute("SET LOCAL statement_timeout='15s'")
-                    if broker is not None:
-                        value = await broker.quote_store.maintenance(connection)
-                    else:
-                        await connection.execute(
-                            f"DELETE FROM {ledger.SCHEMA}.account_equity_snapshots "
-                            "WHERE sample_ms < $1", int((time.time() - 370 * 86400) * 1000)
-                        )
-                        size = await connection.fetchval("SELECT pg_database_size(current_database())")
-                        value = capacity(size)
+                    await connection.execute(
+                        f"DELETE FROM {ledger.SCHEMA}.account_equity_snapshots "
+                        "WHERE sample_ms < $1", int((time.time() - 370 * 86400) * 1000)
+                    )
+                    size = await connection.fetchval("SELECT pg_database_size(current_database())")
+                    value = capacity(size)
             value["mode"] = app.state.stocks_settings.mode
             app.state.stocks_database_capacity = publish(
                 os.getenv("STOCK_DATABASE_CAPACITY_ROOT", "/hummingbot-api/logs"), value, time.time())

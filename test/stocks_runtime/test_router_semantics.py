@@ -11,7 +11,8 @@ from stocks_runtime.ledger import LedgerConflict, LedgerLimitExceeded
 from stocks_runtime.router import (
     LimitsUpdate, OrderExecutorRequest, PositionExecutorRequest,
     _create_managed_executor, _preview_managed_executor,
-    create_order_executor, create_position_executor, health, preview_order_executor, preview_position_executor,
+    cancel_executor, close_executor, create_order_executor, create_position_executor, health,
+    preview_order_executor, preview_position_executor, router,
 )
 
 
@@ -28,7 +29,7 @@ class _Policy:
 def _request(policy=None, ledger=None):
     state = SimpleNamespace(
         stocks_policy=policy or _Policy(),
-        stocks_settings=SimpleNamespace(mode="PAPER"),
+        stocks_settings=SimpleNamespace(mode="SHADOW"),
         stocks_ledger=ledger,
         executor_service=SimpleNamespace(),
     )
@@ -68,7 +69,7 @@ def _typed_requests():
     )
 
 
-def _typed_request_context(mode="PAPER", phase="MARKET_OPEN"):
+def _typed_request_context(mode="LIVE", phase="MARKET_OPEN"):
     request = _request()
     state = request.app.state
     state.stocks_settings.mode = mode
@@ -83,6 +84,11 @@ def _typed_request_context(mode="PAPER", phase="MARKET_OPEN"):
 
 
 class RouterSemanticsTests(IsolatedAsyncioTestCase):
+    def test_stock_router_omits_simulation_endpoints(self):
+        paths = {route.path for route in router.routes}
+        self.assertFalse(any(path.startswith(("/stocks/paper/", "/stocks/scenario/")) for path in paths))
+        self.assertTrue({"/stocks/account-summary", "/stocks/open-orders", "/stocks/executors/preview"} <= paths)
+
     async def test_live_health_uses_current_readiness_for_trade_permissions(self):
         request = _request()
         state = request.app.state
@@ -120,7 +126,7 @@ class RouterSemanticsTests(IsolatedAsyncioTestCase):
         self.assertEqual(maintenance["trade_permissions"]["new_buy"]["reason"], "reconcile_only")
 
     async def test_typed_preview_and_create_preserve_config_and_execution_scope(self):
-        for mode in ("PAPER", "SHADOW", "LIVE"):
+        for mode in ("SHADOW", "LIVE"):
             for payload, create, preview, config in _typed_requests():
                 with self.subTest(mode=mode, executor_type=config["type"]):
                     request = _typed_request_context(mode)
@@ -147,28 +153,41 @@ class RouterSemanticsTests(IsolatedAsyncioTestCase):
                     state.stocks_async_scheduler.enqueue.assert_not_awaited()
 
     async def test_closed_session_preview_does_not_queue_and_create_preserves_schedule_payload(self):
-        for mode in ("PAPER", "LIVE"):
-            for original, create, preview, config in _typed_requests():
-                with self.subTest(mode=mode, executor_type=config["type"]):
-                    payload = original.model_copy(update={"activation_policy": "QUEUE_IF_CLOSED"})
-                    request = _typed_request_context(mode, "MARKET_CLOSED")
-                    state = request.app.state
-                    await preview(payload, request)
-                    state.stocks_async_scheduler.enqueue.assert_not_awaited()
-                    state.stocks_ledger.executor_record.assert_not_awaited()
-                    state.executor_service.create_executor.assert_not_awaited()
+        for original, create, preview, config in _typed_requests():
+            with self.subTest(executor_type=config["type"]):
+                payload = original.model_copy(update={"activation_policy": "QUEUE_IF_CLOSED"})
+                request = _typed_request_context(phase="MARKET_CLOSED")
+                state = request.app.state
+                await preview(payload, request)
+                state.stocks_async_scheduler.enqueue.assert_not_awaited()
+                state.stocks_ledger.executor_record.assert_not_awaited()
+                state.executor_service.create_executor.assert_not_awaited()
 
-                    result = await create(payload, request)
-                    self.assertEqual("QUEUED", result["disposition"])
-                    self.assertEqual("schedule-aapl", result["schedule_id"])
-                    self.assertEqual(mode.lower(), result["execution_scope"])
-                    self.assertIs(False if mode == "PAPER" else None, result["binance_economic_request"])
-                    state.stocks_async_scheduler.enqueue.assert_awaited_once_with(
-                        executor_config=config, request_payload=payload.model_dump(mode="json"),
-                        controller_id=payload.controller_id, quote_budget=None,
-                    )
-                    state.stocks_ledger.executor_record.assert_not_awaited()
-                    state.executor_service.create_executor.assert_not_awaited()
+                result = await create(payload, request)
+                self.assertEqual("QUEUED", result["disposition"])
+                self.assertEqual("schedule-aapl", result["schedule_id"])
+                self.assertEqual("live", result["execution_scope"])
+                self.assertIsNone(result["binance_economic_request"])
+                state.stocks_async_scheduler.enqueue.assert_awaited_once_with(
+                    executor_config=config, request_payload=payload.model_dump(mode="json"),
+                    controller_id=payload.controller_id, quote_budget=None,
+                )
+                state.stocks_ledger.executor_record.assert_not_awaited()
+                state.executor_service.create_executor.assert_not_awaited()
+
+    async def test_shadow_does_not_cancel_or_close_an_existing_executor(self):
+        request = _request()
+        service = request.app.state.executor_service
+        service.get_executor = AsyncMock(return_value={
+            "account_name": "stocks_managed", "connector_name": "binance_stocks",
+        })
+        service.stop_executor = AsyncMock()
+        for route in (cancel_executor, close_executor):
+            with self.subTest(route=route.__name__):
+                with self.assertRaises(HTTPException) as raised:
+                    await route("existing-executor", request)
+                self.assertEqual(409, raised.exception.status_code)
+        service.stop_executor.assert_not_awaited()
 
     async def test_typed_queue_failures_preserve_http_status_and_details(self):
         for original, create, _preview, config in _typed_requests():

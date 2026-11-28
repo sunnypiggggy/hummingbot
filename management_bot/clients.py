@@ -97,11 +97,20 @@ class StocksClient(JsonClient):
         prefix = "/stocks/desk/" if route in {"portfolio", "ticket"} else "/stocks/"
         return self.request("GET", prefix + route + ("?" + urlencode(params) if params else ""))
 
-    def session_rule(self, action, operation, value, *, operation_id=None):
+    def session_rule(self, action, operation, value, *, operation_id=None, evidence=None, child_id=None):
         route = {"session_order": "session-orders", "session_round": "session-rounds"}[action]
         path = "/stocks/" + route
         if operation == "get":
             return self.request("GET", path + "/" + quote(value, safe=""))
+        if action == "session_round" and operation in {
+            "early-take-profit/preview", "early-take-profit", "early-take-profit/cancel",
+        }:
+            control = {}
+            if operation == "early-take-profit":
+                control = {"id": operation_id, "evidence": evidence}
+            elif operation == "early-take-profit/cancel":
+                control = {"id": operation_id, "child_id": child_id}
+            return self.request("POST", path + "/" + quote(value, safe="") + "/" + operation, control)
         if operation in {"stop", "resume", "close", "cancel"}:
             control = {"id": operation_id} if operation != "cancel" else {}
             return self.request("POST", path + "/" + quote(value, safe="") + "/" + operation, control)
@@ -144,14 +153,6 @@ class StocksClient(JsonClient):
 
     def account(self) -> dict:
         return self.request("GET", "/stocks/account-summary")
-
-    def paper_summary(self) -> dict:
-        value = self.request("GET", "/stocks/paper/summary")
-        return value if isinstance(value, dict) else {}
-
-    def paper_trades(self, limit: int = 20) -> list[dict]:
-        value = self.request("GET", f"/stocks/paper/trades?limit={max(1, min(limit, 100))}")
-        return list(value.get("items", [])) if isinstance(value, dict) else []
 
     def positions(self) -> dict:
         return self.request("GET", "/stocks/managed-positions")

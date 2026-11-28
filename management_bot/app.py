@@ -357,35 +357,7 @@ class TradingManagementBot:
                         f"  7d {window('seven_day_mtm_quote')}｜"
                         f"累计 {amount(profit.get('all_time_mtm_quote'), quote)}"
                     )
-        lines.extend(("", "🧪 Stock PAPER"))
-        try:
-            if self.settings.stocks_paper_paused:
-                raise ServiceError("PAPER已暂停，旧收益不接入新账本；恢复后从新起点计算。")
-            paper = self.stocks.paper_summary()
-            if not paper.get("valuation_complete") or not paper.get("reconciliation", {}).get("ok"):
-                lines.append("• 收益数据无法对账，暂不展示收益数值。")
-            else:
-                windows = paper.get("windows", {})
-                def paper_window(name: str) -> str:
-                    window = windows.get(name, {})
-                    suffix = "" if window.get("window_complete") else "（运行期不足）"
-                    return f"{amount(window.get('pnl'), 'USDC')}{suffix}"
-                account = paper.get("account", {})
-                lines.append(
-                    f"• 4h {paper_window('4h')}｜24h {paper_window('24h')}\n"
-                    f"  7d {paper_window('7d')}｜累计 {paper_window('all')}\n"
-                    f"  权益 {amount(account.get('equity'), 'USDC').lstrip('+')}｜"
-                    f"峰值 {amount(account.get('peak_equity'), 'USDC').lstrip('+')}｜"
-                    f"回撤 {Decimal(str(account.get('drawdown_pct', 0))):.4f}%"
-                )
-        except Exception as exc:
-            if self.settings.stocks_paper_paused:
-                lines.append("• 已暂停，暂无新账本收益；不会显示旧收益或补零。")
-            else:
-                lines.append(f"• 数据不可用：{_safe_text(exc, 160)}")
-        lines.append(
-            "\n口径：Grid/DCA为机器人归属MTM；Stock为独立PAPER模拟账户，币种不合并。"
-        )
+        lines.append("\n口径：Grid/DCA 使用各机器人归属的 MTM，按各自币种统计。")
         return "\n".join(lines)
 
     def _risk(self) -> str:
@@ -775,80 +747,51 @@ class TradingManagementBot:
     def _dca_menu(self) -> tuple[str, list[list[tuple[str, str]]]]:
         return trading_view.page(self.settings.reports_root, 'dca', reason_cn=_reason_cn)
 
-    def _stock_paper_pause_applies(self, health=None) -> bool:
-        if not self.settings.stocks_paper_paused:
-            return False
-        try:
-            state = self.stocks.health() if health is None else health
-            return not isinstance(state, dict) or state.get("runtime_mode") not in {"LIVE", "SHADOW"}
-        except ServiceError:
-            return True
-
     def _stock_menu(self) -> tuple[str, list[list[tuple[str, str]]]]:
         try:
             health = self.stocks.health()
         except ServiceError:
             health = {}
-        if self._stock_paper_pause_applies(health):
+        if not isinstance(health, dict):
+            health = {}
+        mode = str(health.get("runtime_mode", "UNKNOWN")).upper()
+        if mode not in {"LIVE", "SHADOW"}:
             return (
-                "🧪 Stock PAPER\n\n状态：已暂停交易\n"
-                "模拟下单与旧向导均已停用。\n"
-                "收益不接入旧账本；新版本验收并获得恢复授权后再开始。\n"
-                "Grid/DCA实盘不受影响。",
+                "📈 Stock 管理\n\nRuntime 交易状态不可用。",
                 [[("🔄 刷新", "m:stock"), ("🏠 主菜单", "m:home")]],
             )
-        mode = "UNKNOWN"
-        try:
-            mode = str(health.get("runtime_mode", "-")).upper()
-            if mode == "PAPER":
-                status = self._paper_status(self.stocks.paper_summary()).lstrip("✅🔴🟦🟠 ")
-            else:
-                status = f"Runtime {health.get('status', 'unknown')} / {mode}"
-        except Exception as exc:
-            status = f"不可用（{type(exc).__name__}）"
+        status = f"Runtime {health.get('status', 'unknown')} / {mode}"
+        order_nav = ([("单笔订单预检", "s:new:order"), ("仓位交易预检", "s:new:position")] if mode == "SHADOW"
+                     else [("🧾 单笔订单", "s:new:order"), ("📈 仓位交易", "s:new:position")])
         rows = [
-            [("🧾 单笔订单", "s:new:order"), ("📈 仓位交易", "s:new:position")],
+            order_nav,
+            [("首报价限价单", "d:rule:session_order"), ("单轮策略", "d:rule:session_round")],
+            [("币安账户持仓", "d:b:account:0"), ("已纳管批次", "d:b:managed:0")],
+            [("未结委托", "d:b:open:0"), ("订单历史", "d:b:orders:0"), ("逐笔成交", "d:b:trades:0")],
+            [("账户权益", "d:b:24h:0"), ("股票行情", "d:quote")],
             [("⏰ 待开市订单", "s:scheduled")],
-            [("💰 Paper 收益", "s:paper_profit"), ("📊 Paper 持仓", "s:paper_positions")],
-            [("🧾 Paper 成交", "s:paper_trades"), ("🔄 刷新", "m:stock")],
             [("📋 白名单", "s:whitelist"), ("📏 交易限制", "s:limits")],
             [("Executor管理", "s:positions")],
-            [("🏠 主菜单", "m:home")],
+            [("交易意向与回执", "d:intents")],
+            [("🔄 刷新", "m:stock"), ("🏠 主菜单", "m:home")],
         ]
-        paper_switch = "已开启" if self.settings.stocks_paper_trading_enabled else "已关闭"
         maintenance_switch = "已开放" if self.settings.mutations_enabled else "已关闭"
         live_authorized = bool(health.get("live_authorized"))
         economic_requests = bool(health.get("economic_requests_enabled"))
         live_switch = "已授权" if (mode == "LIVE" and live_authorized and economic_requests
                                   and self.settings.stocks_live_trading_enabled) else "未授权"
-        if mode in {"LIVE", "SHADOW"}:
-            rows = [row for row in rows if not any("Paper" in label for label, _ in row)]
-            if mode == "SHADOW":
-                rows[0] = [("单笔订单预检", "s:new:order"), ("仓位交易预检", "s:new:position")]
-            rows[1:1] = [
-                [("首报价限价单","d:rule:session_order"),("单轮策略","d:rule:session_round")],
-                [("币安账户持仓","d:b:account:0"),("已纳管批次","d:b:managed:0")],
-                [("未结委托","d:b:open:0"),("订单历史","d:b:orders:0"),("逐笔成交","d:b:trades:0")],
-                [("账户权益","d:b:24h:0"), ("股票行情","d:quote")],
-            ]
-        rows.insert(-1,[("交易意向与回执","d:intents")])
         if self.miniapp:
             rows.insert(0,[("打开美股交易台", self.miniapp.launch(self.settings.admin_user_id))])
         connector = "正常" if health.get("connector_ready") else "未就绪"
         market_phase = str(health.get("market_phase", "UNKNOWN"))
         economic_count = health.get("economic_http_request_count", "-")
-        live_evidence = ""
-        if mode in {"LIVE", "SHADOW"}:
-            positions = "已更新" if health.get("account_positions_status") == "fresh" else "不可用"
-            buy = "允许" if live_switch == "已授权" and health.get("new_risk_enabled") is True else "受限"
-            live_evidence = (f"账户持仓：{positions}｜成交对账：{health.get('history_reconciliation','未知')}"
-                             f"｜新增买入：{buy}\n")
+        positions = "已更新" if health.get("account_positions_status") == "fresh" else "不可用"
+        buy = "允许" if live_switch == "已授权" and health.get("new_risk_enabled") is True else "受限"
         return (
             f"📈 Stock 管理\n\n状态：{status}\n"
             f"配置维护：{maintenance_switch}\n"
-            f"PAPER创建/撤销/平仓/减仓：{paper_switch}\n"
             f"LIVE交易：{live_switch}\n"
-            f"{live_evidence}"
+            f"账户持仓：{positions}｜成交对账：{health.get('history_reconciliation', '未知')}｜新增买入：{buy}\n"
             f"Connector：{connector}｜市场阶段：{market_phase}\n"
             f"Binance真实经济请求计数：{economic_count}\n"
             "旧固定限价单使用延长时段。首报价限价单和单轮策略支持盘中及 24 小时。",
@@ -923,7 +866,7 @@ class TradingManagementBot:
 
     def _notify_stock_schedules(self) -> None:
         subscriptions = self.store.stock_schedule_subscriptions()
-        if not subscriptions or self._stock_paper_pause_applies():
+        if not subscriptions:
             return
         for subscription in subscriptions:
             schedule_id = str(subscription["schedule_id"])
@@ -986,94 +929,6 @@ class TradingManagementBot:
             )
             if status in {"CANCELED", "EXPIRED", "REJECTED", "FAILED"}:
                 self.store.remove_stock_schedule_subscription(schedule_id)
-
-    @staticmethod
-    def _paper_status(summary: dict) -> str:
-        if summary.get("account", {}).get("recovery_required"):
-            return "🔴 恢复校验失败，禁止新增Paper仓位"
-        if not summary.get("valuation_complete") or not summary.get("reconciliation", {}).get("ok"):
-            return "🔴 收益数据无法对账"
-        health = str(summary.get("quote_health", "UNKNOWN")).upper()
-        if health == "FRESH":
-            return "✅ 模拟交易正常"
-        if health == "MARKET_CLOSED_LAST_TRUSTED":
-            return "🟦 市场休市，使用最后可信行情估值"
-        if health == "MARKET_STATE_UNAVAILABLE":
-            return "🟠 行情已接入，等待交易时段状态"
-        if health in {"MARKET_DATA_UNAVAILABLE", "AWAITING_FIRST_QUOTE"}:
-            return "🟠 行情尚未接入，Paper未运行"
-        return f"🟠 Paper状态：{health}"
-
-    @staticmethod
-    def _paper_money(value: Any, *, signed: bool = True) -> str:
-        try:
-            number = Decimal(str(value))
-        except (InvalidOperation, TypeError, ValueError):
-            return "无可信数据"
-        return f"{number:+.4f} USDC" if signed else f"{number:.4f} USDC"
-
-    def _stock_paper_profit(self) -> str:
-        summary = self.stocks.paper_summary()
-        lines = ["💰 Stock PAPER 收益", self._paper_status(summary), ""]
-        if not summary.get("valuation_complete") or not summary.get("reconciliation", {}).get("ok"):
-            error = summary.get("reconciliation", {}).get("error", "unknown")
-            lines.append(f"原因：{_safe_text(error, 180)}\n收益数值已隐藏，避免展示错误估值。")
-            return "\n".join(lines)
-        windows = summary.get("windows", {})
-        for key, label in (("4h", "最近4小时"), ("24h", "最近24小时"), ("7d", "最近7天"), ("all", "上线以来")):
-            window = windows.get(key, {})
-            incomplete = "（运行期不足，按本次Paper run）" if not window.get("window_complete") else ""
-            lines.append(f"• {label}：{self._paper_money(window.get('pnl'))}{incomplete}")
-        account = summary.get("account", {})
-        totals = summary.get("totals", {})
-        lines.extend((
-            "",
-            f"当前权益：{self._paper_money(account.get('equity'), signed=False)}",
-            f"峰值权益：{self._paper_money(account.get('peak_equity'), signed=False)}",
-            f"当前回撤：{Decimal(str(account.get('drawdown_pct', 0))):.4f}%",
-            f"可用现金：{self._paper_money(account.get('available_cash'), signed=False)}",
-            f"持仓市值：{self._paper_money(account.get('positions_value'), signed=False)}",
-            f"累计费用：{self._paper_money(totals.get('fees'), signed=False)}",
-            f"成交：{totals.get('fill_count', 0)}笔｜活动订单：{totals.get('open_order_count', 0)}｜"
-            f"活动Executor：{totals.get('active_executor_count', 0)}",
-            f"Paper run：{str(summary.get('paper_run_id', '-'))[:16]}",
-        ))
-        return "\n".join(lines)
-
-    def _stock_paper_positions(self) -> str:
-        summary = self.stocks.paper_summary()
-        lines = ["📊 Stock PAPER 持仓", self._paper_status(summary), ""]
-        positions = [row for row in summary.get("positions", []) if Decimal(str(row.get("total", 0))) > 0]
-        if not positions:
-            lines.append("当前没有Paper持仓。")
-            return "\n".join(lines)
-        for row in positions:
-            lines.append(
-                f"• {row.get('symbol', '-')}：{row.get('total', '0')}股\n"
-                f"  成本 {self._paper_money(row.get('cost_quote'), signed=False)}｜"
-                f"均价 {self._paper_money(row.get('average_cost'), signed=False)}\n"
-                f"  市值 {self._paper_money(row.get('market_value'), signed=False)}｜"
-                f"最新Bid {row.get('mark_bid') or '无可信数据'}\n"
-                f"  已实现 {self._paper_money(row.get('realized_pnl'))}｜"
-                f"未实现 {self._paper_money(row.get('unrealized_pnl'))}\n"
-                f"  费用 {self._paper_money(row.get('fees'), signed=False)}｜"
-                f"净收益 {self._paper_money(row.get('net_pnl'))}"
-            )
-        return "\n".join(lines)
-
-    def _stock_paper_trades(self) -> str:
-        trades = self.stocks.paper_trades(limit=12)
-        lines = ["🧾 Stock PAPER 最近成交", ""]
-        if not trades:
-            lines.append("当前没有Paper成交。")
-            return "\n".join(lines)
-        for row in trades:
-            lines.append(
-                f"• {row.get('symbol', '-')} {row.get('side', '-')} {row.get('quantity', '0')}股 "
-                f"@ {row.get('price', '-')}｜费用 {row.get('fee_delta', '0')} USDC\n"
-                f"  {str(row.get('created_at', '-'))[:19]}"
-            )
-        return "\n".join(lines)
 
     def _enabled_symbols(self) -> list[str]:
         return [str(row["symbol"]) for row in self.stocks.whitelist() if row.get("enabled")]
@@ -1342,14 +1197,8 @@ class TradingManagementBot:
             f"当前单股本金占用：{preview.get('current_symbol_principal', '-')} USDC",
             f"当前费用预留：{preview.get('current_fee_reserve', '-')} USDC",
             f"可用现金：{preview.get('available_cash', '-')} USDC",
-            (
-                "执行范围：PAPER（本地持久化撮合）" if runtime_mode == "PAPER"
-                else "执行范围：LIVE（仍需Runtime与Telegram双重实盘授权）"
-            ),
-            (
-                "不会发送Binance真实下单或撤单请求。" if runtime_mode == "PAPER"
-                else "激活时将再次验证免责声明、账户资格、持仓Provider及实盘授权。"
-            ),
+            "执行范围：LIVE（仍需Runtime与Telegram双重实盘授权）",
+            "激活时将再次验证免责声明、账户资格、持仓Provider及实盘授权。",
         ]
         market = self.stocks.market_status(session["payload"]["symbol"])
         phase = str(market.get("market_phase", "UNKNOWN")).upper()
@@ -1391,8 +1240,6 @@ class TradingManagementBot:
         return "\n".join(lines), [[(f"确认{runtime_mode}创建", "d:confirm:"+intent["id"]), ("取消", "d:discard:"+intent["id"])]]
 
     def _execute_stock(self, session: dict) -> tuple[str, list]:
-        if self._stock_paper_pause_applies():
-            return self._stock_menu()
         intent = session.get("payload", {}).get("stock_intent")
         if not intent or session.get("step") not in {"confirm", "result"}:
             return "订单预览已失效，请重新预检。", self._back("m:stock")
@@ -1617,11 +1464,6 @@ class TradingManagementBot:
         raise ValueError("未知审批动作")
 
     def _handle_text_session(self, message: dict, session: dict) -> tuple[str, list]:
-        if session["flow"] in {
-            "stock_order", "stock_position", "stock_adoption", "stock_quote", "whitelist_input", "limits_input", "executor_action",
-        } and self._stock_paper_pause_applies():
-            self.store.delete_session(session["session_id"])
-            return self._stock_menu()
         text = str(message.get("text", "")).strip()
         sid = session["session_id"]
         flow, step = session["flow"], session["step"]
@@ -1706,9 +1548,6 @@ class TradingManagementBot:
             or session["message_id"] != callback["message"]["message_id"] or session["flow"] != "executor_action"
         ):
             return "请从当前仓位重新打开管理页。", self._back("s:positions")
-        if action.startswith(("wl_", "limits_", "exec_")) and self._stock_paper_pause_applies():
-            self.store.delete_session(sid)
-            return self._stock_menu()
         if action == "wl_toggle_confirm":
             self.store.delete_session(sid)
             return "ℹ️ 白名单停用功能已移除，请在列表中直接删除。", self._back("s:whitelist")
@@ -1868,14 +1707,10 @@ class TradingManagementBot:
             return
         try:
             if data.startswith("m:") or data in {
-                "s:whitelist", "s:limits", "s:positions", "s:paper_profit",
-                "s:paper_positions", "s:paper_trades", "s:scheduled",
+                "s:whitelist", "s:limits", "s:positions", "s:scheduled",
             }:
                 self.store.clear_sessions(user_id, chat_id)
-            if data.startswith(("s:", "w:", "q:", "d:")) and self._stock_paper_pause_applies():
-                self.store.clear_sessions(user_id, chat_id)
-                text, rows = self._stock_menu()
-            elif data.startswith(("d:rule:", "d:rf:", "d:ruleop:")):
+            if data.startswith(("d:rule:", "d:rf:", "d:ruleop:")):
                 text, rows = stock_chat.rule_editor(self,data,user_id,chat_id,message_id)
             elif data == "d:intents":
                 text, rows = stock_chat.browse(self, "intents")
@@ -2003,18 +1838,6 @@ class TradingManagementBot:
             elif data == "s:scheduled" or data.startswith("s:scheduled:"):
                 page = int(data.rsplit(":", 1)[1]) if data.startswith("s:scheduled:") else 0
                 text, rows = self._stock_scheduled_menu(page)
-            elif data == "s:paper_profit":
-                text, rows = self._stock_paper_profit(), [[
-                    ("🔄 刷新", "s:paper_profit"), ("⬅️ Stock菜单", "m:stock")
-                ]]
-            elif data == "s:paper_positions":
-                text, rows = self._stock_paper_positions(), [[
-                    ("🔄 刷新", "s:paper_positions"), ("⬅️ Stock菜单", "m:stock")
-                ]]
-            elif data == "s:paper_trades":
-                text, rows = self._stock_paper_trades(), [[
-                    ("🔄 刷新", "s:paper_trades"), ("⬅️ Stock菜单", "m:stock")
-                ]]
             elif data == "s:wl_input":
                 session = self.store.create_session(user_id, chat_id, "whitelist_input", message_id)
                 self.store.update_session(session["session_id"], step="input")

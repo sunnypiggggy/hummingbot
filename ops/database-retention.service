@@ -9,5 +9,5 @@ Nice=19
 IOSchedulingClass=idle
 ExecStart=/usr/bin/python3 scripts/database_retention.py --root /home/ubuntu/extra_drive/hummingbot --apply
 ExecStart=/usr/bin/python3 scripts/api_database_retention.py --apply
-# Stock PAPER remains paused. No database creation or Stock container invocation.
+# This job does not create databases or invoke the Stock container.
 TimeoutStartSec=180

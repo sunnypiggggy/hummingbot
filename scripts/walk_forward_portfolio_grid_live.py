@@ -856,6 +856,7 @@ class LivePortfolioGrid(StrategyV2Base):
             enabled = bool(pair_signal.get("buy_enabled")) if pair_healthy else False
             if not pair_healthy and not self.config.technical_buy_fail_closed:
                 enabled = True
+            native_enabled = enabled
             pair_reason = str(pair_signal.get("reason", reason))
             v23 = read_v23_buy_gate(self.config.technical_buy_gate_file, "grid", pair)
             if v23["enabled"]:
@@ -871,7 +872,7 @@ class LivePortfolioGrid(StrategyV2Base):
             self.technical_buy_enabled_by_pair[pair] = enabled
             self.technical_reason_by_pair[pair] = pair_reason
             self.technical_signal_by_pair[pair] = pair_signal
-            transitions.append((pair, pair_healthy, enabled, pair_reason))
+            transitions.append((pair, pair_healthy, native_enabled, str(pair_signal.get("reason", reason))))
             forced_exit = bool(
                 pair_healthy
                 and gate.get("execution_policy_version") == "v22-risk-off-forced-exit-v2"
@@ -899,6 +900,19 @@ class LivePortfolioGrid(StrategyV2Base):
                     self.cancel_owned_orders()
                 else:
                     self.cancel_owned_orders(pairs={pair})
+            elif not enabled and native_enabled and v23["enabled"]:
+                status = self._order_status(pair)
+                cancelled = self._cancel_v23_blocked_buys(pair)
+                pair_signal["v23_buy_rebuild_needed"] = bool(
+                    previous_signal.get("v23_buy_rebuild_needed") or cancelled
+                    or status.get("expected_buy_layers")
+                    or any(layer.get("side") == "BUY" for layer in status.get("maker_deferred_layers", []))
+                )
+                pair_signal["v23_blocked_generation"] = previous_signal.get(
+                    "v23_blocked_generation", status.get("refresh_generation"),
+                )
+                # An intentionally cancelled bid is not a missing Grid layer.
+                status["expected_buy_layers"] = 0
             elif not enabled:
                 unknown_side_state = self.cancel_owned_buy_orders(pair)
                 if unknown_side_state:
@@ -908,31 +922,31 @@ class LivePortfolioGrid(StrategyV2Base):
                         pair=pair, reason=pair_reason,
                     )
             elif not previous_enabled:
-                self.next_refresh = 0.0
-                released_models = []
-                if (
-                    pair_healthy and previous_healthy
-                    and previous_signal.get("v22_buy_enabled", previous_signal.get("buy_enabled")) is False
-                    and pair_signal.get("v22_buy_enabled", pair_signal.get("buy_enabled")) is True
-                ):
-                    released_models.append("v22")
+                previous_native = previous_signal.get("v22_buy_enabled", previous_signal.get("buy_enabled"))
                 previous_v23 = previous_signal.get("btc_v23", {})
-                v23_data_restored = False
-                if (
-                    previous_v23.get("enabled") is True
-                    and previous_v23.get("buy_enabled") is False
-                    and v23.get("healthy") is True
-                    and v23.get("buy_enabled") is True
-                ):
-                    if previous_v23.get("healthy") is True:
-                        released_models.append("btc_v23")
-                    else:
-                        v23_data_restored = True
-                self._record_runtime_event(
-                    "xgboost_buy_gate_recovered_immediate_refresh",
-                    pair=pair, reason=pair_reason, released_models=released_models,
-                    v23_data_restored=v23_data_restored,
-                )
+                if previous_native is True and previous_v23.get("buy_enabled") is False:
+                    status = self._order_status(pair)
+                    if (self.pair_recovery[pair].get("phase") == ACTIVE
+                            and not self.ledgers[pair].halted and not self.macro_paused
+                            and not self.portfolio_tripped and self._continuous_entry_allowed(pair)
+                            and (previous_signal.get("v23_buy_rebuild_needed", True)
+                                 or previous_signal.get("v23_blocked_generation") != status.get("refresh_generation"))):
+                        # Preserve the exchange-snapshot fence for the bids we just cancelled.
+                        last_cancel = status.get("last_cancel_attempt_at")
+                        self._request_pair_order_refresh(pair, reason="btc_v23_buy_orders_resume")
+                        if last_cancel is not None:
+                            status["last_cancel_attempt_at"] = last_cancel
+                    # Actual exits/reentries emit their lifecycle events from the recovery FSM.
+                else:
+                    self.next_refresh = 0.0
+                    if pair_healthy and previous_healthy and previous_native is False and native_enabled:
+                        released_models = ["v22"]
+                        if previous_v23.get("force_exit") and v23.get("healthy") and v23["buy_enabled"]:
+                            released_models.append("btc_v23")
+                        self._record_runtime_event(
+                            "xgboost_buy_gate_recovered_immediate_refresh",
+                            pair=pair, reason=pair_reason, released_models=released_models,
+                        )
         self.technical_buy_enabled = all(self.technical_buy_enabled_by_pair.values())
         self.technical_gate_healthy = all(self.technical_gate_healthy_by_pair.values())
         self.technical_reason = reason
@@ -983,7 +997,7 @@ class LivePortfolioGrid(StrategyV2Base):
                 for pair, _, enabled, _ in transitions
             )
             self.notify(
-                f"XGBOOST BUY GATE {state}: healthy={healthy} reason={reason}"
+                f"XGBOOST BUY GATE {state}: model=v22 healthy={healthy} reason={reason}"
             )
 
     def _latch_integrity_failure(self, reason: str, *, mechanism: str = "infrastructure_integrity_breaker",
@@ -1735,6 +1749,11 @@ class LivePortfolioGrid(StrategyV2Base):
                 })
                 return True
             pair_orders = self._pair_owned_active_orders(pair, active_orders)
+            if status.get("refresh_reason") == "btc_v23_buy_orders_resume":
+                protected_ids = {self.flatten_order_ids.get(pair), self.inventory_exit_order_ids.get(pair),
+                                 getattr(self, "reentry_order_ids", {}).get(pair)}
+                if any(order.client_order_id in protected_ids for order in pair_orders):
+                    continue  # The exit/reentry owner reconciles its own order.
             if phase == "REFRESH_REQUESTED":
                 status["state"] = "CANCEL_PENDING"
                 status["cancel_started_at"] = now
@@ -3217,6 +3236,24 @@ class LivePortfolioGrid(StrategyV2Base):
             if unknown_side_state or order.client_order_id in self.buy_order_ids:
                 self.cancel(self.config.exchange, order.trading_pair, order.client_order_id)
         return unknown_side_state
+
+    def _cancel_v23_blocked_buys(self, pair: str) -> bool:
+        """Cancel only this pair's ordinary bids and unclassified owned orders."""
+        special = {
+            self.flatten_order_ids.get(pair), self.inventory_exit_order_ids.get(pair),
+            getattr(self, "reentry_order_ids", {}).get(pair),
+        }
+        cancelled = False
+        for order in self._pair_owned_active_orders(pair, self.get_active_orders(self.config.exchange)):
+            order_id = str(order.client_order_id)
+            if order_id in special or order_id in self.sell_order_ids:
+                continue
+            if order_id not in self.buy_order_ids and getattr(order, "is_buy", None) is False:
+                continue
+            self.cancel(self.config.exchange, pair, order_id)
+            self._order_status(pair)["last_cancel_attempt_at"] = float(self.current_timestamp)
+            cancelled = True
+        return cancelled
 
     def _record_runtime_event(self, event: str, **details: Any) -> None:
         occurred_at = datetime.now(timezone.utc).isoformat()

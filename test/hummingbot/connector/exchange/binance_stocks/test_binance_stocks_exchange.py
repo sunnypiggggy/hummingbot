@@ -63,10 +63,12 @@ class BinanceStocksDiscoveryTests(IsolatedAsyncioTestCase):
         self.assertFalse(read_only.is_trading_required)
 
         try:
-            AllConnectorSettings.initialize_paper_trade_settings(["binance_stocks"])
-            self.assertIn("binance_stocks_paper_trade", AllConnectorSettings.get_connector_settings())
+            AllConnectorSettings.initialize_paper_trade_settings(["binance", "binance_stocks"])
+            self.assertIn("binance_paper_trade", AllConnectorSettings.get_connector_settings())
+            self.assertNotIn("binance_stocks_paper_trade", AllConnectorSettings.get_connector_settings())
+            self.assertEqual(["binance"], AllConnectorSettings.paper_trade_connectors_names)
         finally:
-            AllConnectorSettings.get_connector_settings().pop("binance_stocks_paper_trade", None)
+            AllConnectorSettings.get_connector_settings().pop("binance_paper_trade", None)
             AllConnectorSettings.paper_trade_connectors_names = []
 
 
@@ -383,7 +385,7 @@ class BinanceStocksExchangeTests(IsolatedAsyncioTestCase):
         self.assertIsInstance(large_sell, DeductedFromReturnsTradeFee)
         self.assertEqual(Decimal("0.001"), large_sell.percent)
 
-    def test_normalized_paper_open_and_cancelled_states_are_supported(self):
+    def test_normalized_open_and_cancelled_states_are_supported(self):
         self.assertEqual("OPEN", CONSTANTS.ORDER_STATE["OPEN"].name)
         self.assertEqual("CANCELED", CONSTANTS.ORDER_STATE["CANCELLED"].name)
 

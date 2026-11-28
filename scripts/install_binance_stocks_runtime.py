@@ -22,13 +22,9 @@ SERVICE_BLOCK = '''  binance-stocks-runtime:
     environment:
       BINANCE_STOCKS_CREDENTIALS_FILE: /run/secrets/binance_stocks_credentials
       BINANCE_STOCKS_ACCOUNT: stocks_managed
-      BINANCE_STOCKS_DATABASE_NAME: hummingbot_stocks
+      BINANCE_STOCKS_DATABASE_NAME: "${BINANCE_STOCKS_DATABASE_NAME:-hummingbot_stocks_live}"
+      BINANCE_STOCKS_DATABASE_CREATE_ENABLED: "${BINANCE_STOCKS_DATABASE_CREATE_ENABLED:-false}"
       BINANCE_STOCKS_ORDER_PREFIX: x-HBSTK
-      BINANCE_STOCKS_PAPER_INITIAL_USDC: "2000"
-      BINANCE_STOCKS_PAPER_FILL_LATENCY_MS: "1000"
-      BINANCE_STOCKS_PAPER_MARKET_TIMEOUT_SECONDS: "5"
-      BINANCE_STOCKS_PAPER_QUOTE_MAX_AGE_SECONDS: "10"
-      BINANCE_STOCKS_PAPER_EQUITY_SNAPSHOT_SECONDS: "60"
     ports:
       - "127.0.0.1:8001:8000"
     volumes:
@@ -44,7 +40,7 @@ SERVICE_BLOCK = '''  binance-stocks-runtime:
 '''
 
 SECRET_BLOCK = '''  binance_stocks_credentials:
-    file: "${BINANCE_STOCKS_CREDENTIALS_PATH:-./config/binance_stocks_credentials.paper.json}"
+    file: "${BINANCE_STOCKS_CREDENTIALS_PATH:-/home/ubuntu/secrets/binance_stocks_credentials.json}"
 '''
 
 
@@ -68,6 +64,11 @@ def install(root: Path) -> None:
         raise PermissionError(
             "installer requires write access before making any changes: " + ", ".join(unwritable)
         )
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        configured = value.split(" #", 1)[0].strip().strip("\"'").upper()
+        if key.strip() == "BINANCE_STOCKS_RUNTIME_MODE" and configured not in {"SHADOW", "LIVE"}:
+            raise ValueError("Set BINANCE_STOCKS_RUNTIME_MODE to SHADOW or an authorized LIVE before installing")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup = root / ".deployment-backups" / f"binance-stocks-runtime-{stamp}"
     backup.mkdir(parents=True, exist_ok=False)
@@ -90,17 +91,21 @@ def install(root: Path) -> None:
         if text.count(anchor) != 1:
             raise RuntimeError("compose secrets anchor changed; refusing non-audited edit")
         text = text.replace(anchor, SECRET_BLOCK + anchor, 1)
+    else:
+        legacy_secret = ('  binance_stocks_credentials:\n'
+                         '    file: "${BINANCE_STOCKS_CREDENTIALS_PATH:-./config/binance_stocks_credentials.paper.json}"\n')
+        text = text.replace(legacy_secret, SECRET_BLOCK, 1)
     temporary = compose.with_suffix(".yml.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(compose)
 
     append_env_if_missing(env_file, "STOCKS_API_USERNAME", "stocks-admin")
     append_env_if_missing(env_file, "STOCKS_API_PASSWORD", secrets.token_urlsafe(32))
-    append_env_if_missing(env_file, "BINANCE_STOCKS_RUNTIME_MODE", "PAPER")
+    append_env_if_missing(env_file, "BINANCE_STOCKS_RUNTIME_MODE", "SHADOW")
     append_env_if_missing(env_file, "BINANCE_STOCKS_LIVE_AUTHORIZED", "false")
     append_env_if_missing(env_file, "BINANCE_STOCKS_DISCLAIMER_CONFIRMED", "false")
     append_env_if_missing(env_file, "BINANCE_STOCKS_DEFAULT_WHITELIST", "AAPL,TSLA,SPY,QQQ")
-    print(f"installed Paper-only service; backup={backup}")
+    print(f"installed Stocks service with SHADOW as the default; backup={backup}")
 
 
 if __name__ == "__main__":

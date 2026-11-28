@@ -37,8 +37,6 @@ async def require_session_live_confirmation(request: Request, call_next):
     parts = request.url.path.strip("/").split("/")
     session = len(parts) >= 2 and parts[0] == "stocks" and parts[1] in {"session-orders", "session-rounds"}
     if session:
-        if request.app.state.stocks_settings.mode == "PAPER":
-            return JSONResponse(status_code=409, content={"detail":"24 小时首报价意向适用于 LIVE 和 SHADOW"})
         mutation = len(parts) == 2 or (len(parts) == 4 and parts[3] in {"cancel", "stop", "resume", "close"})
         if request.method == "POST" and mutation and (
             request.app.state.stocks_settings.mode != "LIVE"

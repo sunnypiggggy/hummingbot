@@ -17,6 +17,8 @@ def get_order_book_tracker(connector_name: str, trading_pairs: List[str]) -> Ord
 
 
 def create_paper_trade_market(exchange_name: str, trading_pairs: List[str]):
+    if exchange_name == "binance_stocks":
+        raise ValueError("Binance Stocks does not support paper trading")
     tracker = get_order_book_tracker(connector_name=exchange_name, trading_pairs=trading_pairs)
     return PaperTradeExchange(tracker,
                               get_connector_class(exchange_name),

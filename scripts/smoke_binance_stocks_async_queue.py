@@ -17,7 +17,6 @@ async def main() -> None:
     ledger = PostgresManagedLedger(
         database_url,
         LedgerLimits(),
-        schema="binance_stocks_paper",
         leader_lock_id=0x4842534153594E43,  # "HBSASYNC"
     )
     await ledger.initialize()

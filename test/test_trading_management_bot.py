@@ -327,9 +327,9 @@ class FakeStocks:
 
     def health(self):
         return {
-            "status": "healthy", "runtime_mode": "PAPER", "connector_ready": True,
-            "paper_recovery_required": False, "economic_requests_enabled": False,
-            "live_authorized": False, "market_phase": self.market_phase,
+            "status": "healthy", "runtime_mode": "LIVE", "connector_ready": True,
+            "new_risk_enabled": True, "economic_requests_enabled": True,
+            "live_authorized": True, "market_phase": self.market_phase,
             "economic_http_request_count": 0,
         }
 
@@ -377,7 +377,7 @@ class FakeStocks:
                 "requested": "300", "current": "900", "available": "100",
             }}
         return {"allowed": True, "fee_reserve": "0.35", "executor_id": payload["id"],
-                "execution_scope": "paper", "binance_economic_request": False}
+                "execution_scope": "live", "binance_economic_request": False}
 
     def preview_position(self, payload):
         return self.preview_order(payload)
@@ -394,13 +394,13 @@ class FakeStocks:
             }
             self.schedules[schedule_id] = item
             return {"disposition": "QUEUED", "schedule_id": schedule_id, "schedule": item}
-        return {"executor": {"status": "RUNNING"}, "execution_scope": "paper"}
+        return {"executor": {"status": "RUNNING"}, "execution_scope": "live"}
 
     def create_position(self, payload):
         self.created.append(("position", payload))
         if payload.get("activation_policy") == "QUEUE_IF_CLOSED" and self.market_phase != "MARKET_OPEN":
             return self.create_order(payload)
-        return {"executor": {"status": "RUNNING"}, "execution_scope": "paper"}
+        return {"executor": {"status": "RUNNING"}, "execution_scope": "live"}
 
     def scheduled(self, active_only=True):
         return [item for item in self.schedules.values()
@@ -416,35 +416,6 @@ class FakeStocks:
         self.schedules[schedule_id]["status"] = "CANCELED"
         self.schedules[schedule_id]["version"] += 1
         return {"schedule": dict(self.schedules[schedule_id])}
-
-    def paper_summary(self):
-        return {
-            "paper_run_id": "paper-run-1", "quote_health": "FRESH", "valuation_complete": True,
-            "account": {
-                "equity": "2000.90", "peak_equity": "2002", "drawdown_pct": "0.0549",
-                "available_cash": "1900", "positions_value": "101.25", "recovery_required": False,
-            },
-            "windows": {
-                "4h": {"pnl": "0.25", "window_complete": False},
-                "24h": {"pnl": "0.90", "window_complete": True},
-                "7d": {"pnl": "0.90", "window_complete": True},
-                "all": {"pnl": "0.90", "window_complete": True},
-            },
-            "totals": {"fees": "0.35", "fill_count": 1, "open_order_count": 0,
-                       "active_executor_count": 1},
-            "positions": [{
-                "symbol": "AAPL", "total": "0.5", "available": "0.5", "cost_quote": "100",
-                "average_cost": "200", "mark_bid": "202.5", "market_value": "101.25",
-                "realized_pnl": "0", "unrealized_pnl": "1.25", "fees": "0.35",
-                "net_pnl": "0.90",
-            }],
-            "reconciliation": {"ok": True, "error": None},
-        }
-
-    def paper_trades(self, limit=20):
-        return [{"symbol": "AAPL", "side": "BUY", "quantity": "0.5", "price": "200",
-                 "fee_delta": "0.35", "created_at": "2026-08-22T01:02:03+00:00"}]
-
 
 class FakeReports:
     def profits(self):
@@ -521,7 +492,7 @@ class FakeSystemMetrics:
 
 class TelegramFlowTests(TestCase):
     def _bot(
-        self, root: Path, *, paper_enabled: bool = False, mutations_enabled: bool = False,
+        self, root: Path, *, live_enabled: bool = False, mutations_enabled: bool = False,
         model_approval_enabled: bool = False, miniapp_url: str = "",
     ) -> TradingManagementBot:
         token = root / "token"
@@ -559,7 +530,7 @@ class TelegramFlowTests(TestCase):
             mutations_enabled=mutations_enabled,
             model_approval_enabled=model_approval_enabled,
             bots={"grid": {"bot_name": "grid", "script": "grid", "conf": "grid"}},
-            stocks_paper_trading_enabled=paper_enabled,
+            stocks_live_trading_enabled=live_enabled,
             stocks_miniapp_public_url=miniapp_url,
             reports_root=reports_root,
         )
@@ -570,48 +541,30 @@ class TelegramFlowTests(TestCase):
 
     def test_stock_menu_surfaces_effective_operator_capabilities(self):
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True, mutations_enabled=True)
+            bot = self._bot(Path(raw), live_enabled=True, mutations_enabled=True)
             text, _ = bot._stock_menu()
             self.assertIn("配置维护：已开放", text)
-            self.assertIn("PAPER创建/撤销/平仓/减仓：已开启", text)
-            self.assertIn("LIVE交易：未授权", text)
+            self.assertIn("LIVE交易：已授权", text)
             self.assertIn("Connector：正常｜市场阶段：MARKET_OPEN", text)
             self.assertIn("Binance真实经济请求计数：0", text)
             bot.store.close()
 
-    def test_paused_paper_hides_orders_and_only_probes_runtime_mode(self):
-        from dataclasses import replace
+    def test_retired_runtime_mode_hides_stock_order_entry_points(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True, mutations_enabled=True)
-            bot.settings = replace(bot.settings, stocks_paper_paused=True)
+            bot = self._bot(Path(raw), live_enabled=True, mutations_enabled=True)
             bot.stocks = Mock()
+            bot.stocks.health.return_value = {"runtime_mode": "PAPER"}
             text, rows = bot._stock_menu()
-            self.assertIn("已暂停交易", text)
+            self.assertIn("Runtime 交易状态不可用", text)
             self.assertEqual(["m:stock", "m:home"], [value for row in rows for _, value in row])
-            self.assertIn("已暂停", bot._execute_stock({})[0])
-            callback = {"id": "old-paper", "from": {"id": 7},
-                        "message": {"chat": {"id": 7, "type": "private"}, "message_id": 10}}
-            for action in ("s:new:order", "s:paper_profit", "q:old:confirm_cancel", "w:old:confirm:-"):
-                bot._handle_callback(100, {**callback, "data": action})
-            session = bot.store.create_session(7, 7, "whitelist_input", 10)
-            bot.store.update_session(session["session_id"], payload={"symbol": "AAPL"})
-            result, _ = bot._handle_session_action(
-                f"x:{session['session_id']}:wl_confirm", callback, 101
-            )
-            self.assertIn("已暂停", result)
-            bot._notify_stock_schedules()
-            bot.reports = FakeReports()
-            self.assertIn("暂无新账本收益", bot._profit())
-            self.assertTrue(all(call[0] == "health" for call in bot.stocks.mock_calls))
+            bot.stocks.health.assert_called_once_with()
             bot.store.close()
 
-    def test_paused_paper_preserves_live_and_shadow_desk_navigation(self):
-        from dataclasses import replace
+    def test_live_and_shadow_desk_navigation(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as raw:
             bot = self._bot(Path(raw))
-            bot.settings = replace(bot.settings, stocks_paper_paused=True)
             bot.stocks = Mock()
             bot.miniapp = Mock()
             for mode in ("LIVE","SHADOW"):
@@ -682,7 +635,7 @@ class TelegramFlowTests(TestCase):
                 bot.store.db.close()
     def test_global_mutation_authorization_enables_stock_whitelist_and_limits(self):
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True, mutations_enabled=True)
+            bot = self._bot(Path(raw), live_enabled=True, mutations_enabled=True)
             callback = {"from": {"id": 7}, "message": {"chat": {"id": 7}}}
 
             whitelist = bot.store.create_session(7, 7, "whitelist_input", 11)
@@ -743,12 +696,12 @@ class TelegramFlowTests(TestCase):
             self.assertIn("权威预检通过", preview)
             session = bot.store.get_session(sid)
             result, _ = bot._stock_order_step(session, "confirm", "-")
-            self.assertIn("Paper下单开关已关闭", result)
+            self.assertIn("Telegram 实盘提交权限关闭", result)
             bot.store.close()
 
     def test_stock_business_preflight_failure_keeps_wizard_and_offers_edits(self):
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True)
+            bot = self._bot(Path(raw), live_enabled=True)
             bot.stocks.preview_allowed = False
             _, rows = bot._new_stock_session("stock_order", 7, 7, 11)
             sid = rows[0][0][1].split(":")[1]
@@ -763,26 +716,26 @@ class TelegramFlowTests(TestCase):
             self.assertEqual([], bot.stocks.created)
             bot.store.close()
 
-    def test_stock_paper_trading_is_independent_from_global_mutation_switch(self):
+    def test_stock_live_trading_is_independent_from_global_mutation_switch(self):
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True)
+            bot = self._bot(Path(raw), live_enabled=True)
             _, rows = bot._new_stock_session("stock_order", 7, 7, 11)
             sid = rows[0][0][1].split(":")[1]
             bot._stock_order_step(bot.store.get_session(sid), "symbol", "AAPL")
             bot._stock_order_step(bot.store.get_session(sid), "side", "BUY")
             bot._stock_order_step(bot.store.get_session(sid), "otype", "MARKET")
             preview, _ = bot._stock_order_step(bot.store.get_session(sid), "amount", "100")
-            self.assertIn("执行范围：PAPER", preview)
-            self.assertIn("不会发送Binance真实", preview)
+            self.assertIn("执行范围：LIVE", preview)
+            self.assertIn("实盘授权", preview)
             result, _ = bot._stock_order_step(bot.store.get_session(sid), "confirm", "-")
-            self.assertIn("PAPER创建请求已处理", result)
+            self.assertIn("LIVE创建请求已处理", result)
             self.assertEqual("order", bot.stocks.created[0][0])
             self.assertNotIn("connector_name", bot.stocks.created[0][1])
             bot.store.close()
 
     def test_stock_market_request_queues_while_closed_and_persists_notification_mapping(self):
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True)
+            bot = self._bot(Path(raw), live_enabled=True)
             bot.stocks.market_phase = "MARKET_CLOSED"
             _, rows = bot._new_stock_session("stock_order", 7, 7, 11)
             sid = rows[0][0][1].split(":")[1]
@@ -804,7 +757,7 @@ class TelegramFlowTests(TestCase):
 
     def test_stock_schedule_notification_only_fires_on_status_transition(self):
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True)
+            bot = self._bot(Path(raw), live_enabled=True)
             schedule_id = "sch-no-spam"
             bot.stocks.schedules[schedule_id] = {
                 "schedule_id": schedule_id,
@@ -834,14 +787,14 @@ class TelegramFlowTests(TestCase):
             self.assertIn("等待开市预检", bot.telegram.sent[1][1])
             bot.store.close()
 
-    def test_missing_schedule_after_paper_reset_is_retired_without_warning_loop(self):
+    def test_missing_schedule_is_retired_without_warning_loop(self):
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True)
+            bot = self._bot(Path(raw), live_enabled=True)
             schedule_id = "sch-reset-history"
             bot.store.subscribe_stock_schedule(schedule_id, 7, 7)
 
             def missing(_schedule_id):
-                raise ServiceError("schedule removed by Paper reset", status_code=404)
+                raise ServiceError("schedule not found", status_code=404)
 
             bot.stocks.scheduled_detail = missing
             bot._notify_stock_schedules()
@@ -851,7 +804,7 @@ class TelegramFlowTests(TestCase):
 
     def test_position_limit_wizard_uses_live_quote_and_price_based_risk_preview(self):
         with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw), paper_enabled=True)
+            bot = self._bot(Path(raw), live_enabled=True)
             _, rows = bot._new_stock_session("stock_position", 7, 7, 11)
             sid = rows[0][0][1].split(":")[1]
             bot._stock_position_step(bot.store.get_session(sid), "symbol", "AAPL")
@@ -882,7 +835,7 @@ class TelegramFlowTests(TestCase):
             session = bot.store.get_session(sid)
             self.assertEqual("200", session["payload"]["request"]["entry_price"])
             result, _ = bot._stock_position_step(session, "confirm", "-")
-            self.assertIn("PAPER创建请求已处理", result)
+            self.assertIn("LIVE创建请求已处理", result)
             self.assertEqual("position", bot.stocks.created[0][0])
             bot.store.close()
 
@@ -921,8 +874,6 @@ class TelegramFlowTests(TestCase):
             self.assertIn("BTC-FDUSD", text)
             self.assertIn("+1.2345 FDUSD", text)
             self.assertIn("ETH-USDT", text)
-            self.assertIn("Stock PAPER", text)
-            self.assertIn("+0.9000 USDC", text)
             self.assertNotIn("无可信数据", text)
             bot.store.close()
 
@@ -958,34 +909,6 @@ class TelegramFlowTests(TestCase):
                     self.assertEqual([], client.mock_calls)
             finally:
                 bot.store.close()
-
-    def test_stock_paper_profit_positions_and_trades_are_clear(self):
-        with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw))
-            profit = bot._stock_paper_profit()
-            positions = bot._stock_paper_positions()
-            trades = bot._stock_paper_trades()
-            self.assertIn("模拟交易正常", profit)
-            self.assertIn("运行期不足", profit)
-            self.assertIn("AAPL", positions)
-            self.assertIn("净收益 +0.9000 USDC", positions)
-            self.assertIn("AAPL BUY", trades)
-            bot.store.close()
-
-    def test_stock_paper_reconciliation_failure_hides_profit_values(self):
-        with tempfile.TemporaryDirectory() as raw:
-            bot = self._bot(Path(raw))
-            bot.reports = FakeReports()
-            broken = bot.stocks.paper_summary()
-            broken["valuation_complete"] = False
-            broken["reconciliation"] = {"ok": False, "error": "missing_position_mark:AAPL"}
-            bot.stocks.paper_summary = lambda: broken
-            detail = bot._stock_paper_profit()
-            combined = bot._profit()
-            self.assertIn("收益数值已隐藏", detail)
-            self.assertIn("暂不展示收益数值", combined)
-            self.assertNotIn("+0.9000 USDC", combined)
-            bot.store.close()
 
     def test_current_errors_are_grouped_by_effect_and_ignore_old_logs(self):
         with tempfile.TemporaryDirectory() as raw:

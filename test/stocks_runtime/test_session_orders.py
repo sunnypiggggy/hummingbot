@@ -96,8 +96,8 @@ def test_session_authorization_on_real_http_routes():
                   "/stocks/session-rounds", "/stocks/session-rounds/round-001/stop",
                   "/stocks/session-rounds/round-001/resume", "/stocks/session-rounds/round-001/close"]
         for route in routes:
-            for headers in [{}, {"X-Stock-Expected-Mode":"PAPER"},
-                            [("X-Stock-Expected-Mode","LIVE"), ("X-Stock-Expected-Mode","PAPER")]]:
+            for headers in [{}, {"X-Stock-Expected-Mode":"SHADOW"},
+                            [("X-Stock-Expected-Mode","LIVE"), ("X-Stock-Expected-Mode","SHADOW")]]:
                 assert client.post(route, headers=headers, json=buy("http-test")).status_code == 409
         service.confirm.assert_not_awaited()
         close_round.assert_not_awaited()
@@ -110,9 +110,6 @@ def test_session_authorization_on_real_http_routes():
         assert client.post(routes[-1], headers={"X-Stock-Expected-Mode":"LIVE"},
                            json={"id":"force-intent-2"}).status_code == 409
         assert client.post(routes[0] + "/preview", json=buy("preview-only")).status_code == 200
-        app.state.stocks_settings.mode = "PAPER"
-        assert client.post(routes[0] + "/preview", json=buy("paper-only")).status_code == 409
-        assert client.get(routes[0]).status_code == 409
 
 
 @pytest.mark.asyncio

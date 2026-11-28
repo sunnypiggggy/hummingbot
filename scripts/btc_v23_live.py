@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -31,16 +32,18 @@ def sha(path):
 
 
 def atomic_json(path, value):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-        temp = Path(file.name)
-        try:
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            temp = Path(file.name)
             json.dump(value, file, allow_nan=False, separators=(",", ":"))
             file.write("\n")
             file.flush()
-            os.fchmod(file.fileno(), 0o644)
+            os.chmod(temp, 0o644)
             os.fsync(file.fileno())
-            temp.replace(path)
-        finally:
+        temp.replace(path)
+    finally:
+        if temp is not None:
             temp.unlink(missing_ok=True)
 
 
@@ -146,8 +149,10 @@ class FrozenSignal:
                 continue
         raise ValueError("Completed BTC-FDUSD candles unavailable")
 
-    def refresh(self, now):
-        target = eligible_hour(now)
+    def advance(self, target):
+        """Extend the rollout through one already closed hour, retaining each inference."""
+        if target <= int(self.state.index[-1]):
+            return
         last_close = int(self.market.index[-1])
         if target > last_close:
             # Verify the join against an already observed candle and fetch only
@@ -163,26 +168,102 @@ class FrozenSignal:
                 previous = batch.iloc[-1].to_numpy()
                 cursor = stop
             self.market = pd.concat([self.market, *additions], verify_integrity=True)
-        if target > int(self.state.index[-1]):
-            future = np.arange(int(self.history["weak"].index[-1])+HOUR, target+HOUR, HOUR)
-            projected = {}
-            for name, compute in (("weak", persistence_features), ("backstop", btc_features)):
-                spec = self.manifest["models"][name]
-                row = pd.DataFrame({"score": self._score(name, compute(self.market), future),
-                                    "fold": spec["fold"], **spec["thresholds"]}, index=pd.Index(future, name="signal_ts"))
-                projected[name] = pd.concat([self.history[name], row], verify_integrity=True)
-            self.state = decision_path(self.market, projected["weak"], projected["backstop"], self.manifest["policy"])
-        if int(self.state.index[-1]) != target:
-            raise ValueError("The v23 signal is not at the eligible hour")
+        market = self.market.loc[:target]
+        future = np.arange(int(self.history["weak"].index[-1])+HOUR, target+HOUR, HOUR)
+        projected = {}
+        for name, compute in (("weak", persistence_features), ("backstop", btc_features)):
+            spec = self.manifest["models"][name]
+            row = pd.DataFrame({"score": self._score(name, compute(market), future),
+                                "fold": spec["fold"], **spec["thresholds"]}, index=pd.Index(future, name="signal_ts"))
+            projected[name] = pd.concat([self.history[name], row], verify_integrity=True)
+        state = decision_path(market, projected["weak"], projected["backstop"], self.manifest["policy"])
+        self.history, self.state = projected, state
+
+    def decision(self, target):
+        if target not in self.state.index:
+            raise ValueError("The requested v23 hour is unavailable")
         risk_off, began = {}, {}
         for name in ("grid", "dca"):
-            path = self.state[name]
+            path = self.state.loc[:target, name]
             risk_off[name] = bool(path.iat[-1])
             episode = path & ~path.shift(fill_value=False)
             began[name] = int(path.index[episode][-1]) if risk_off[name] else None
         return dict(schema=SCHEMA, release_sha256=self.release_sha256, source_pair="BTC-FDUSD",
-                    healthy=True, generated_at=int(time.time()), signal_ts=target, effective_ts=target+DELAY,
+                    healthy=True, signal_ts=target, effective_ts=target+DELAY,
                     risk_off=risk_off, episode_start=began)
+
+    def refresh(self, now):
+        """Legacy, top-level-only snapshot for the hour effective at now."""
+        target = eligible_hour(now)
+        self.advance(target)
+        return {**self.decision(target), "generated_at": int(time.time())}
+
+
+class SignalPublisher:
+    """One inference worker serves independent legacy and Grid snapshots."""
+
+    def __init__(self, model, prepare_grid, clock=time.time):
+        self.model = model
+        self.prepare_grid = prepare_grid
+        self.clock = clock
+        self.ready = {}
+        self.failure = None
+        self.lock = threading.Lock()
+        self.updated = threading.Event()
+
+    def _prepare(self, hour):
+        with self.lock:
+            if hour in self.ready:
+                return True
+        try:
+            self.model.advance(hour)
+            decision = self.model.decision(hour)
+        # A failed inference must not terminate the worker or mask the other hour.
+        except Exception as error:
+            with self.lock:
+                self.failure = (hour, type(error).__name__)
+            return False
+        with self.lock:
+            self.ready[hour] = (decision, int(self.clock()))
+            for expired in [ts for ts in self.ready if ts < hour - 2*HOUR]:
+                del self.ready[expired]
+        self.updated.set()
+        return True
+
+    def prepare(self, *, current_only=False):
+        now = self.clock()
+        current = eligible_hour(now)
+        if self._prepare(current) and self.prepare_grid and not current_only:
+            closed = int(now) // HOUR * HOUR
+            if closed > current:
+                self._prepare(closed)
+
+    def snapshots(self):
+        with self.lock:
+            now = int(self.clock())
+            current = eligible_hour(now)
+            ready = self.ready.get(current)
+            if ready is None:
+                reason = self.failure[1] if self.failure and self.failure[0] == current else "SignalUnavailable"
+                packet = dict(schema=SCHEMA, release_sha256=self.model.release_sha256, source_pair="BTC-FDUSD",
+                              healthy=False, generated_at=now, reason=reason)
+                return packet, packet
+            packet = {**ready[0], "generated_at": now}
+            pending = self.ready.get(current + HOUR)
+            if self.prepare_grid and pending is not None:
+                decision, prepared_at = pending
+                if current + HOUR <= prepared_at <= now < current + HOUR + DELAY:
+                    return packet, {**packet, "next_signal": {**decision, "prepared_at": prepared_at}}
+            return packet, packet
+
+    def work(self, stop):
+        while not stop.is_set():
+            self.prepare()
+            now = self.clock()
+            # Retry delayed market data and wake precisely at the next close or activation.
+            closed = int(now) // HOUR * HOUR
+            boundary = closed + DELAY if now < closed + DELAY else closed + HOUR
+            stop.wait(min(15, boundary - now))
 
 
 def main():
@@ -190,21 +271,35 @@ def main():
     parser.add_argument("--release", type=Path, required=True)
     parser.add_argument("--release-sha256", required=True)
     parser.add_argument("--output", type=Path, action="append", default=[])
+    parser.add_argument("--grid-output", type=Path, action="append", default=[],
+                        help="Grid-only path that can also carry the next closed hour before its activation")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    if {p.resolve() for p in args.output} & {p.resolve() for p in args.grid_output}:
+        parser.error("--output and --grid-output must use separate paths")
     model = FrozenSignal(args.release, args.release_sha256)
-    while True:
-        try:
-            packet = model.refresh(time.time())
-        except (ValueError, OSError, AssertionError, requests.RequestException) as error:
-            packet = dict(schema=SCHEMA, release_sha256=args.release_sha256, source_pair="BTC-FDUSD",
-                          healthy=False, generated_at=int(time.time()), reason=type(error).__name__)
-        for path in args.output:
-            atomic_json(path, packet)
-        if args.once:
-            print(json.dumps(packet))
-            return 0 if packet["healthy"] else 1
-        time.sleep(15)
+    publisher = SignalPublisher(model, bool(args.grid_output))
+    # Try the current hour before the first heartbeat. Only the worker then touches model state.
+    publisher.prepare(current_only=not args.once)
+    stop = threading.Event()
+    if not args.once:
+        threading.Thread(target=publisher.work, args=(stop,), name="v23-inference", daemon=True).start()
+    try:
+        while True:
+            publisher.updated.clear()
+            packet, grid_packet = publisher.snapshots()
+            for path in args.output:
+                atomic_json(path, packet)
+            for path in args.grid_output:
+                atomic_json(path, grid_packet)
+            if args.once:
+                print(json.dumps(packet))
+                return 0 if packet["healthy"] else 1
+            # Keep the current heartbeat fresh even if preparing the next hour stalls.
+            activation = (eligible_hour(packet["generated_at"]) + HOUR) + DELAY
+            publisher.updated.wait(max(0, min(15, activation - time.time())))
+    finally:
+        stop.set()
 
 
 if __name__ == "__main__":

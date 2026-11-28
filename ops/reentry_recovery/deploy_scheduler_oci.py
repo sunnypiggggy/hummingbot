@@ -26,7 +26,6 @@ def main():
                     '--build-arg', f'BASE_IMAGE={base}', '-t',
                     'hummingbot/grid-live-fdusd-scheduler:reentry-refresh-20261021-v1', str(context)], check=True)
     env = dict(os.environ)
-    env['SCHEDULER_PRESERVED_PAPER_TELEGRAM'] = actual['STOCKS_PAPER_TELEGRAM_TRADING_ENABLED']
     # The shared env_file has changed since this scheduler was created. Keep
     # its exact running environment in a private rollout file, not in Git or
     # command output; unrelated Stock flags must not change during recovery.

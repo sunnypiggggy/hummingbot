@@ -309,8 +309,8 @@ class AllConnectorSettings:
 
     @classmethod
     def initialize_paper_trade_settings(cls, paper_trade_exchanges: List[str]):
-        cls.paper_trade_connectors_names = paper_trade_exchanges
-        for e in paper_trade_exchanges:
+        cls.paper_trade_connectors_names = [name for name in paper_trade_exchanges if name != "binance_stocks"]
+        for e in cls.paper_trade_connectors_names:
             base_connector_settings: Optional[ConnectorSetting] = cls.all_connector_settings.get(e, None)
             if base_connector_settings:
                 paper_trade_settings = ConnectorSetting(

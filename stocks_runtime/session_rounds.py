@@ -16,7 +16,9 @@ from stocks_runtime.auth import auth_user
 from stocks_runtime.executor_config import equity_fee_reserve, session_round_owner
 from stocks_runtime.ledger import LedgerConflict, LedgerLimitExceeded, LedgerUnavailable
 from hummingbot.connector.exchange.binance_stocks.binance_stocks_constants import QUOTE_STALE_SECONDS
-from stocks_runtime.session_orders import MAINTENANCE_REASON, amount_text, common_increment, order_quantity
+from stocks_runtime.session_orders import (
+    MAINTENANCE_REASON, WaitingForFractionalSession, amount_text, common_increment, order_quantity,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/stocks/session-rounds", dependencies=[Depends(auth_user)])
@@ -25,10 +27,16 @@ CENT = Decimal(".01")
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
 BUY_ACCESS_WAIT = "等待账户权限、资金钱包及成交对账"
 PARALLEL_LIMITS = "PARALLEL_LIMITS"
+AFTER_BUYS = "AFTER_BUYS"
+ON_TOUCH = "ON_TOUCH"
 
 
 def dispatch_mode(terms):
     return terms.get("_buy_dispatch_override") or terms.get("buy_dispatch", "ON_TRIGGER")
+
+
+def take_profit_timing(terms, progress):
+    return progress.get("take_profit_timing_override") or terms.get("take_profit_timing", ON_TOUCH)
 
 
 class RoundTerms(BaseModel):
@@ -44,6 +52,7 @@ class RoundTerms(BaseModel):
     take_mode: Literal["NET", "PERCENT"]
     take_value: int
     buy_dispatch: Literal["ON_TRIGGER", "PARALLEL_LIMITS"] = "ON_TRIGGER"
+    take_profit_timing: Literal["ON_TOUCH", "AFTER_BUYS"] = ON_TOUCH
 
     @model_validator(mode="after")
     def valid_target(self):
@@ -53,8 +62,13 @@ class RoundTerms(BaseModel):
         return self
 
     def persisted(self):
-        # Established intents omit this field and must compare equal on replay.
-        return self.model_dump(exclude={"buy_dispatch"} if self.buy_dispatch == "ON_TRIGGER" else None)
+        # Preserve the exact persisted terms of intents created before either option existed.
+        omitted = set()
+        if self.buy_dispatch == "ON_TRIGGER":
+            omitted.add("buy_dispatch")
+        if self.take_profit_timing == ON_TOUCH:
+            omitted.add("take_profit_timing")
+        return self.model_dump(exclude=omitted)
 
 
 def initial_progress():
@@ -90,6 +104,26 @@ def aligned(price, tick, rounding):
 def additional_fee(gross, prior_gross=ZERO, paid=ZERO):
     """Estimate the fee for the unfilled shares on this particular DAY order."""
     return max(ZERO, equity_fee_reserve(prior_gross + gross) - paid) if gross else ZERO
+
+
+def estimated_exit(qty, price, buy_cost, sale_net=ZERO, *, order=None):
+    if qty <= 0 or price is None:
+        return None
+    shares = qty
+    prior_gross = prior_fee = ZERO
+    if order is not None:
+        shares = decimal(order.get("quantity") or order["size"]) - decimal(order["cumulative_base"])
+        if not ZERO < shares <= qty:
+            return None
+        prior_gross = decimal(order["cumulative_quote"])
+        prior_fee = decimal(order["cumulative_fee"])
+    gross = shares * price
+    fee = additional_fee(gross, prior_gross, prior_fee)
+    net = gross - fee
+    return dict(price=amount_text(price), shares=amount_text(shares), gross=amount_text(gross),
+                fee=amount_text(fee), net=amount_text(net),
+                round_profit=amount_text(sale_net + net - buy_cost) if shares == qty else None,
+                basis="ORDER_LIMIT" if order is not None else "TARGET")
 
 
 def price_target(terms, bought, spent, qty, proceeds, tick, active_sell=None):
@@ -139,6 +173,35 @@ def projected_purchase(order, remaining_budget, rules, price):
         gross = quantity * price
         fee = additional_fee(gross)
     return quantity, gross + fee
+
+
+def take_profit_order_view(progress, active):
+    verified = bool(active and active.get("exchange_order_id")
+                    and active["state"] in {"OPEN", "PARTIALLY_FILLED"}
+                    and progress["state"] != "RECONCILING")
+    if progress["state"] == "COMPLETED":
+        state = "COMPLETED"
+    elif progress["state"] == "RECONCILING" or active and (
+        active["state"] == "CANCEL_PENDING" or progress.get("take_profit_paused") and not progress.get("force_close")
+    ):
+        state = "PENDING_RECONCILIATION"
+    elif verified:
+        state = active["state"]
+    elif progress.get("take_profit_paused") and not progress.get("force_close"):
+        state = "PAUSED"
+    else:
+        state = "WAITING"
+    return dict(
+        id=active.get("id") if active else None,
+        state=state,
+        limit_price=active["price"] if verified else None,
+        filled_qty=active["cumulative_base"] if verified else None,
+        remaining_qty=amount_text(decimal(active.get("quantity") or active["size"])
+                                  - decimal(active["cumulative_base"]))
+        if verified and (active.get("quantity") or active.get("size")) else None,
+        unsellable_qty=progress.get("take_profit_unsellable_qty"),
+        reason=progress.get("reason"),
+    )
 
 
 def projection(terms, progress, book=None, *, preview=False):
@@ -229,6 +292,15 @@ def projection(terms, progress, book=None, *, preview=False):
                          filled_qty=amount_text(filled), break_even=break_even, target=None if force_close else target))
     qty = bought-sold
     break_even, target = exits(bought, spent, qty, net, live_sell)
+    sell_order = take_profit_order_view(progress, displayed_sell)
+    estimate = None
+    if not reconciling and not finished and not progress.get("take_profit_unsellable_qty"):
+        if sell_order["limit_price"] is not None:
+            estimate = estimated_exit(qty, decimal(sell_order["limit_price"]), spent, net, order=displayed_sell)
+        elif preview and can_estimate and rows[-1]["target"] is not None:
+            estimate = estimated_exit(scenario_qty, decimal(rows[-1]["target"]), scenario_cost)
+        elif target is not None and not force_close:
+            estimate = estimated_exit(qty, decimal(target), spent, net)
     return dict(levels=rows, anchor=progress.get("anchor"), next=next_buy, eligible=usable,
                 bid=amount_text(decimal(book["bid"])) if usable and sell_permission else None,
                 ask=amount_text(decimal(book["ask"])) if usable and buy_permission else None,
@@ -240,7 +312,33 @@ def projection(terms, progress, book=None, *, preview=False):
                 qty=amount_text(qty) if qty >= 0 else None, buy_cost=amount_text(spent), buy_fees=amount_text(buy_fees),
                 sale_net=amount_text(net), sell_fees=amount_text(sell_fees), break_even=break_even,
                 target=None if force_close else target, force_close=force_close,
-                locked_exit_price=displayed_sell["price"] if displayed_sell else None)
+                estimated_exit=estimate,
+                take_profit_paused=bool(progress.get("take_profit_paused")), take_profit_order=sell_order,
+                locked_exit_price=sell_order["limit_price"])
+
+
+def take_profit_buy_complete(progress, min_notional):
+    if any(c["side"] == "BUY" and c["state"] not in TERMINAL for c in progress["children"]):
+        return False
+    return bool(progress["stop_buys"] or (
+        progress["levels"] and not progress["buy_paused"]
+        and SessionRounds._next_buy_level(progress, min_notional) is None
+    ))
+
+
+def early_take_profit_action(terms, progress):
+    children = progress["children"]
+    if (progress["state"] in {"COMPLETED", "RECONCILING"} or progress.get("force_close")
+            or not children or any(c["state"] not in TERMINAL for c in children)
+            or not decimal(progress["qty"])):
+        return None
+    rules = progress.get("projection_rules", {})
+    minimum = decimal(rules["min_notional"]) if rules.get("min_notional") is not None else None
+    if not (progress["exiting"] or take_profit_buy_complete(progress, minimum)):
+        return None
+    if progress.get("take_profit_paused"):
+        return "RESUME"
+    return "MIGRATE" if take_profit_timing(terms, progress) == ON_TOUCH else None
 
 
 class SessionRounds:
@@ -289,6 +387,8 @@ class SessionRounds:
         book = self.books.get((terms["symbol"], terms["session"]))
         public_terms = {key: value for key, value in terms.items() if key != "_buy_dispatch_override"}
         return {**public_terms, **progress, "buy_dispatch": dispatch_mode(terms),
+                "take_profit_timing": take_profit_timing(terms, progress),
+                "early_take_profit_action": early_take_profit_action(terms, progress),
                 "force_close": bool(progress.get("force_close")), "projection": projection(terms, progress, book)}
 
     async def list(self, state, cursor, limit):
@@ -442,6 +542,7 @@ class SessionRounds:
         """Only a recorded child may be dispatched. All subsequent effects reuse that child's ID."""
         symbol = terms["symbol"]
         parallel = dispatch_mode(terms) == PARALLEL_LIMITS
+        early_take_profit = take_profit_timing(terms, progress) == AFTER_BUYS
         recovering = progress["state"] == "RECONCILING"
         reconcile_only = getattr(self.orders.state, "stocks_reconcile_only", False)
         last = progress["children"][-1] if progress["children"] else None
@@ -504,6 +605,8 @@ class SessionRounds:
             progress.update(state="RECONCILING", reason="策略成交股数等待核实")
             return
         progress.update(qty=str(qty), buy_cost=str(spent), sale_net=str(proceeds))
+        if not qty:
+            progress.pop("take_profit_unsellable_qty", None)
         if day:
             progress["verified_day"] = day
         if ((recovering or parallel and progress["exiting"]) and progress["children"] and not active) or (
@@ -538,10 +641,10 @@ class SessionRounds:
             progress["target_price"] = None
         elif active_sell:
             progress["target_price"] = active_sell["price"]
+        minimum = decimal(rules["min_notional"]) if rules.get("min_notional") is not None else None
         candidate = None
         if not (active or progress["exiting"] or progress["stop_buys"]):
-            minimum = rules.get("min_notional")
-            candidate = self._next_buy_level(progress, decimal(minimum) if minimum is not None else None)
+            candidate = self._next_buy_level(progress, minimum)
             progress.update(next_buy_price=candidate[1]["price"] if candidate else None,
                             next_budget=str(candidate[3]) if candidate else None)
         if not reconcile_only:
@@ -555,6 +658,13 @@ class SessionRounds:
             if progress.get("force_close"):
                 await self._liquidate(terms, progress, active, last, qty, market, day)
                 return
+            if progress.get("take_profit_paused"):
+                if active_sell:
+                    await self._cancel_child(progress, active_sell)
+                    progress["state"] = "EXITING"
+                else:
+                    progress.update(state="PAUSED", reason="止盈单已撤，等待确认恢复挂单")
+                return
         if reconcile_only or not market:
             if progress["exiting"] or (active and active["side"] == "SELL"):
                 progress["state"] = "EXITING"
@@ -564,7 +674,7 @@ class SessionRounds:
                 progress["state"] = "PAUSED"
             else:
                 progress["state"] = "WAITING_ANCHOR" if progress["anchor"] is None else "WAITING"
-            progress["reason"] = "等待合资格盘口" if not market else MAINTENANCE_REASON
+            progress["reason"] = (snapshot.get("reason") or "等待合资格盘口") if not market else MAINTENANCE_REASON
             return
         ask, bid = decimal(market["ask"]), decimal(market["bid"])
         observed = int(market["quote_at_ms"])
@@ -591,7 +701,13 @@ class SessionRounds:
             )
             if not parallel:
                 return
-        if qty and sell_allowed and bid >= target and not progress["exiting"]:
+        advance_exit = early_take_profit and not active and qty and (
+            progress.get("resting_take_profit") or (
+                (not progress["exiting"] or progress["stop_buys"])
+                and take_profit_buy_complete(progress, minimum)
+            )
+        )
+        if qty and sell_allowed and bid >= target and not progress["exiting"] and not advance_exit:
             progress["exiting"] = True
             progress.update(next_buy_price=None, next_budget=None)
             progress["state"], progress["reason"] = "EXITING", "已触及止盈，核实买入余量"
@@ -605,23 +721,22 @@ class SessionRounds:
                 await self._dispatch_prepared(terms, progress, active, day)
             else:
                 progress["state"] = "BUYING" if active["side"] == "BUY" else "EXITING"
-                progress["reason"] = "等待原委托完成对账" if active["day"] != day else "等待本档委托成交"
+                if active["day"] != day:
+                    progress["reason"] = "等待原委托完成对账"
+                elif active_sell:
+                    progress["reason"] = active.get("reason") or "等待止盈委托成交"
+                else:
+                    progress["reason"] = "等待本档委托成交"
             return
-        if progress["exiting"]:
+        if progress["exiting"] or advance_exit:
             progress["state"] = "EXITING"
-            if qty and sell_allowed and bid >= target:
-                if (
-                    last
-                    and last["side"] == "SELL"
-                    and last["state"] in {"CANCELED", "REJECTED", "EXPIRED"}
-                    and day <= last["day"]
-                ):
-                    progress["reason"] = "本日止盈委托已终结，下一交易日重新核查"
-                    return
-                self._prepare(terms, progress, day, "SELL", None, qty, target, observed)
-                if parallel:
-                    await self._save(terms["id"], progress)
-                    await self._dispatch_prepared(terms, progress, progress["children"][-1], day)
+            if not sell_allowed:
+                progress["reason"] = "等待允许卖出的交易时段"
+            elif qty and (advance_exit or bid >= target):
+                await self._stage_take_profit(terms, progress, last, qty, target, market, day, observed,
+                                              early_take_profit, parallel)
+            else:
+                progress["reason"] = "等待买一达到重算后的止盈目标"
             return
         if progress["buy_paused"]:
             progress["state"] = "PAUSED"
@@ -631,6 +746,37 @@ class SessionRounds:
             await self._stage_parallel_levels(terms, progress, market, day, observed, active_buys, buy_allowed)
             return
         self._choose_next_buy(terms, progress, day, ask, observed, buy_allowed, candidate)
+
+    async def _stage_take_profit(self, terms, progress, last, qty, target, market, day, observed,
+                                 early, parallel):
+        if (last and last["side"] == "SELL" and last["state"] in {"CANCELED", "REJECTED", "EXPIRED"}
+                and day <= last["day"] and progress.get("take_profit_resumed_from") != last["id"]):
+            progress["reason"] = "本日止盈委托已终结，下一交易日重新核查"
+            return
+        if early:
+            owned = await self.ledger.managed_total(session_round_owner(terms["id"]), terms["symbol"])
+            if owned != qty:
+                progress.update(state="RECONCILING", reason="本轮成交余量与专属库存不一致，等待核对")
+                return
+            progress.pop("take_profit_unsellable_qty", None)
+            try:
+                order_quantity({"side": "SELL", "shares": str(qty)}, market, target)
+            except WaitingForFractionalSession as exc:
+                progress["reason"] = str(exc)
+                return
+            except ValueError as exc:
+                step = market.get("step_size")
+                if (qty < decimal(market["min_qty"]) or qty * target < decimal(market["min_notional"])
+                        or step and qty % decimal(step)
+                        or market.get("fractional") is False and qty != qty.to_integral_value()):
+                    progress["take_profit_unsellable_qty"] = amount_text(qty)
+                progress["reason"] = str(exc)
+                return
+            progress.update(exiting=True, resting_take_profit=True, next_buy_price=None, next_budget=None)
+        self._prepare(terms, progress, day, "SELL", None, qty, target, observed)
+        if early or parallel:
+            await self._save(terms["id"], progress)
+            await self._dispatch_prepared(terms, progress, progress["children"][-1], day)
 
     async def _liquidate(self, terms, progress, active, last, qty, market, day):
         progress.update(state="EXITING", target_price=None)
@@ -782,8 +928,14 @@ class SessionRounds:
         payload["quote_budget" if active["side"] == "BUY" else "shares"] = active["size"]
         try:
             await self.orders.child(payload, round_id=key, limit_price=decimal(active["price"]))
-        except (LedgerLimitExceeded, PermissionError, ValueError) as exc:
+        except (LedgerLimitExceeded, LedgerUnavailable, PermissionError, ValueError) as exc:
             # A registration preceding an ambiguous response is always reconciled by its original ID.
+            if (active["side"] == "SELL" and not active.get("force_close")
+                    and take_profit_timing(terms, progress) == AFTER_BUYS):
+                progress.update(state="EXITING", reason=str(exc)[:200])
+                return
+            if isinstance(exc, LedgerUnavailable):
+                raise
             if await self.child_record(active["id"]) is None:
                 if isinstance(exc, PermissionError) and active["side"] == "BUY" and not self._buy_ready():
                     progress["reason"] = BUY_ACCESS_WAIT
@@ -838,6 +990,10 @@ class SessionRounds:
         if any(decimal(value) < decimal(child[field]) for field, value in zip(fields, totals)):
             progress.update(state="RECONCILING", reason="累计成交或费用回退，等待核实")
             return False
+        if (child["state"] not in TERMINAL and child["side"] == "SELL" and not child.get("force_close")
+                and not progress.get("force_close") and state in {"CANCELED", "EXPIRED", "REJECTED"}
+                and (state == "CANCELED" or order.get("cancel_requested"))):
+            progress["take_profit_paused"] = True
         if (
             child["state"] not in TERMINAL
             and state in {"REJECTED", "CANCELED"}
@@ -847,8 +1003,11 @@ class SessionRounds:
             progress.update(
                 state="PAUSED", buy_paused=True, reason=order.get("reason") or "子单未完成，买入已暂停"
             )
-        if child.get("force_close") and state in TERMINAL and order.get("reason"):
-            child["reason"] = str(order["reason"])[:200]
+        if child["side"] == "SELL":
+            if order.get("reason"):
+                child["reason"] = str(order["reason"])[:200]
+            else:
+                child.pop("reason", None)
         child.update(state=state, **{field: str(decimal(value)) for field, value in zip(fields, totals)})
         return True
 
@@ -935,6 +1094,7 @@ async def preview_round(terms: RoundTerms, request: Request):
         "projection": chart,
         "total_budget": terms.first_amount + terms.adds * terms.add_amount,
         "buy_dispatch": terms.buy_dispatch,
+        "take_profit_timing": terms.take_profit_timing,
         "indicative_ask": chart["ask"],
         "quote_at_ms": chart["quote_at_ms"],
         "anchor": None,
@@ -981,6 +1141,54 @@ async def round_status(key: str, request: Request):
 
 class RoundOperation(BaseModel):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
+
+
+class TakeProfitApproval(RoundOperation):
+    model_config = ConfigDict(extra="forbid")
+    evidence: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TakeProfitCancellation(RoundOperation):
+    model_config = ConfigDict(extra="forbid")
+    child_id: str = Field(pattern=r"^rnd-[0-9a-f]{32}$")
+
+
+async def _take_profit_result(awaitable):
+    try:
+        return await awaitable
+    except KeyError as exc:
+        raise HTTPException(404, "单轮策略不存在或数据待核实") from exc
+    except LedgerConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (LedgerUnavailable, OSError, TimeoutError, ArithmeticError, ValueError) as exc:
+        raise HTTPException(503, "暂时无法核实止盈委托、成交或库存") from exc
+
+
+@router.post("/{key}/early-take-profit/preview")
+async def preview_early_take_profit(key: str, request: Request):
+    from stocks_runtime.round_take_profit import preview_change
+
+    if request.app.state.stocks_settings.mode != "LIVE":
+        raise HTTPException(409, "仅实盘轮次可迁移或恢复止盈挂单")
+    return await _take_profit_result(preview_change(round_service(request), key))
+
+
+@router.post("/{key}/early-take-profit")
+async def approve_early_take_profit(key: str, operation: TakeProfitApproval, request: Request):
+    from stocks_runtime.round_take_profit import enable
+
+    require_live(request)
+    return await _take_profit_result(enable(round_service(request), key, operation.id, operation.evidence))
+
+
+@router.post("/{key}/early-take-profit/cancel")
+async def cancel_early_take_profit(key: str, operation: TakeProfitCancellation, request: Request):
+    from stocks_runtime.round_take_profit import cancel
+
+    require_live(request)
+    return await _take_profit_result(cancel(round_service(request), key, operation.id, operation.child_id))
 
 
 @router.post("/{key}/close")

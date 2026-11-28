@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
-from management_bot.clients import ServiceError
+from management_bot.clients import ServiceError, StocksClient
 from management_bot.stock_chat import intent_page, rule_editor
 from management_bot.stock_desk import StockDesk, order_input
 from management_bot.stock_miniapp import MiniApp
@@ -109,6 +109,101 @@ def test_strategy_force_close_needs_explicit_confirmation_and_tracks_the_origina
     assert calls == [key]
 
 
+def test_strategy_take_profit_migration_binds_evidence_to_shared_confirmation(system):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    current = {"id": "round-profit-test", "symbol": "ANT", "session": "24H", "state": "WAITING",
+               "take_profit_timing": "ON_TOUCH", "early_take_profit_action": "MIGRATE"}
+    calls = []
+
+    def endpoint(action, operation, value, **kwargs):
+        assert action == "session_round"
+        if operation == "preview":
+            return {"allowed": True}
+        if operation in {"confirm", "get"}:
+            return dict(current)
+        assert value == current["id"]
+        if operation == "early-take-profit/preview":
+            return {"id": value, "allowed": True, "symbol": "ANT", "session": "24H", "shares": "1.72056630",
+                    "target": "89.43", "mode": "MIGRATE", "take_profit_timing": "AFTER_BUYS", "evidence": "verified"}
+        assert operation == "early-take-profit" and kwargs["evidence"] == "verified"
+        calls.append(kwargs["operation_id"])
+        current.update(take_profit_timing="AFTER_BUYS", operations={calls[-1]: operation})
+        raise ServiceError("lost after durable migration")
+
+    client.session_rule = endpoint
+    desk.prepare(client, cfg.admin_user_id, "session_round", {"symbol": "ANT", "session": "24H"}, key=current["id"])
+    desk.confirm(client, cfg, cfg.admin_user_id, current["id"])
+    action = "session_round_early_take_profit"
+    code, ticket = http(app, "api/preview", {"action": action, "mode": "LIVE", "target": current["id"],
+                                             "evidence": "browser-supplied"}, token)
+    assert code == 200 and not calls and current["take_profit_timing"] == "ON_TOUCH"
+    assert "89.43" in intent_page(ticket)[0]
+    assert ticket["payload"]["evidence"] == "verified"
+    with pytest.raises(ValueError):
+        desk.confirm(client, cfg, cfg.admin_user_id + 1, ticket["id"])
+    key = ticket["id"]
+    assert desk.confirm(client, cfg, cfg.admin_user_id, key)["state"] == "UNKNOWN"
+    assert http(app, f"api/intents/{key}", token=token)[1]["state"] == "FILLED"
+    assert http(app, "api/confirm", {"id": key}, token)[1]["state"] == "FILLED"
+    assert calls == [key]
+
+
+def test_strategy_cancel_binds_original_venue_child_and_waits_for_terminal_receipt(system):
+    cfg, client, desk, app = system
+    token = login(cfg, app)
+    child = {"id": "rnd-profit-test", "side": "SELL", "state": "PARTIALLY_FILLED", "day": "2026-11-27",
+             "price": "89.43", "cumulative_base": "0.2", "exchange_order_id": "exchange-test"}
+    current = {"id": "round-cancel-profit", "symbol": "ANT", "session": "24H", "state": "EXITING", "children": [child]}
+    calls = []
+
+    def endpoint(action, operation, value, **kwargs):
+        assert action == "session_round"
+        if operation == "preview":
+            return {"allowed": True}
+        if operation in {"confirm", "get"}:
+            return {**current, "projection": {"accounting_verified": True, "take_profit_order": {
+                "id": child["id"], "state": child["state"], "limit_price": "89.43",
+                "filled_qty": "0.2", "remaining_qty": "0.3",
+            }}}
+        assert operation == "early-take-profit/cancel" and value == current["id"]
+        calls.append(kwargs)
+        assert kwargs["child_id"] == child["id"]
+        child["state"] = "CANCEL_PENDING"
+        current["operations"] = {kwargs["operation_id"]: operation}
+        return dict(current)
+
+    client.session_rule = endpoint
+    desk.prepare(client, cfg.admin_user_id, "session_round", {"symbol": "ANT", "session": "24H"}, key=current["id"])
+    original = desk.confirm(client, cfg, cfg.admin_user_id, current["id"])
+    assert "剩余 0.3 股" in intent_page(original)[0]
+    code, ticket = http(app, "api/preview", {"action": "session_round_cancel_take_profit", "mode": "LIVE",
+                                             "target": current["id"], "child_id": "browser-supplied"}, token)
+    assert code == 200 and ticket["payload"]["child_id"] == child["id"] and not calls
+    key = ticket["id"]
+    assert http(app, "api/confirm", {"id": key}, token)[1]["state"] == "ACCEPTED"
+    child["state"] = "CANCELED"
+    assert http(app, f"api/intents/{key}", token=token)[1]["state"] == "CANCELED"
+    assert calls == [{"operation_id": key, "child_id": child["id"]}]
+
+
+def test_runtime_client_uses_dedicated_take_profit_routes(monkeypatch):
+    client = StocksClient("https://example.test", "user", "test")
+    requests = []
+    monkeypatch.setattr(client, "request", lambda *args: requests.append(args))
+    try:
+        client.session_rule("session_round", "early-take-profit/preview", "round-1")
+        client.session_rule("session_round", "early-take-profit", "round-1", operation_id="op-1", evidence="digest")
+        client.session_rule("session_round", "early-take-profit/cancel", "round-1", operation_id="op-2", child_id="child-1")
+    finally:
+        client.session.close()
+    assert requests == [
+        ("POST", "/stocks/session-rounds/round-1/early-take-profit/preview", {}),
+        ("POST", "/stocks/session-rounds/round-1/early-take-profit", {"id": "op-1", "evidence": "digest"}),
+        ("POST", "/stocks/session-rounds/round-1/early-take-profit/cancel", {"id": "op-2", "child_id": "child-1"}),
+    ]
+
+
 def test_mobile_market_preset_binds_runtime_budget_to_one_confirmation(system):
     cfg, client, _, app = system
     token = login(cfg, app)
@@ -178,6 +273,7 @@ def test_24h_rule_uses_same_confirmation_and_get_after_lost_reply(system, kind, 
         assert action == kind
         if operation == "preview":
             assert value.get("buy_dispatch") == buy_dispatch
+            assert value.get("take_profit_timing") == ("AFTER_BUYS" if kind == "session_round" else None)
             return {"allowed": True, "locked_price": None}
         if operation == "confirm":
             posts.append(dict(value))
@@ -251,6 +347,7 @@ def test_private_chat_can_select_full_ladder_before_preview(system, tmp_path):
     assert len(calls) == 1
     assert calls[0][:2] == ("session_round", "preview")
     assert calls[0][2]["buy_dispatch"] == "PARALLEL_LIMITS"
+    assert calls[0][2]["take_profit_timing"] == "AFTER_BUYS"
     assert "整组预留上限 200 USDC" in receipt
 
 
@@ -259,8 +356,6 @@ def system(tmp_path):
     cfg = SimpleNamespace(
         stocks_miniapp_public_url="https://example.test/stocks",
         admin_user_id=7,
-        stocks_paper_paused=False,
-        stocks_paper_trading_enabled=True,
         stocks_live_trading_enabled=True,
         read_token=lambda: "11:fake-test-token",
     )
@@ -359,7 +454,7 @@ def test_cross_surface_confirmation_replay_and_mode_binding(system):
     assert intent["id"] in intent_page(desk.get(7, intent["id"]))[0]
     assert http(app, "api/confirm", {"id": intent["id"], "amount": "900"}, token)[0] == 404
     assert http(app, "api/confirm", {"id": intent["id"]}, token, "https://other.test")[0] == 403
-    client.mode = "PAPER"
+    client.mode = "SHADOW"
     assert http(app, "api/confirm", {"id": intent["id"]}, token)[0] == 403
     client.mode = "LIVE"
     # The private bot calls the same authority while the Mini App submits the original id.
@@ -463,17 +558,26 @@ def test_exit_actions_use_the_selected_managed_batch_and_runtime_receipts(system
     assert len(client.executed) == 3 and client.executed[0][:2] == ("batch-one", "0.5")
 
 
-def test_paper_pause_isolated_from_readonly_shadow_and_live_permission(system):
+def test_retired_mode_cannot_prepare_or_confirm_legacy_intents(system):
     cfg, client, desk, app = system
-    cfg.stocks_paper_paused = True
     token = login(cfg, app)
-    for mode in ("SHADOW", "LIVE", "PAPER"):
-        client.mode = mode
-        assert http(app, "api/status", token=token)[1]["paused"] == (mode == "PAPER")
     p = dict(symbol="AAPL", side="BUY", order_type="LIMIT", price="10", amount="1")
-    paper = desk.prepare(client, 7, "order", p)
-    with pytest.raises(PermissionError, match="暂停"):
-        desk.confirm(client, cfg, 7, paper["id"])
+    original = desk.prepare(client, 7, "order", p)
+    with closing(desk.connect()) as db:
+        db.execute("UPDATE stock_intents SET mode='PAPER' WHERE id=?", (original["id"],))
+    assert not desk.get(7, original["id"])["can_confirm"] and not desk.recent(7)
+    assert desk.discard(7, original["id"])["state"] == "READY"
+    client.mode = "PAPER"
+    assert http(app, "api/preview", {**p, "mode": client.mode, "action": "order"}, token)[0] == 400
+    assert http(app, "api/confirm", {"id": original["id"]}, token)[0] == 403
+    with pytest.raises(ValueError, match="Runtime 模式变化"):
+        desk.prepare(client, 7, "order", p)
+    assert not client.executed
+
+
+def test_live_permission_can_block_prepared_trade(system):
+    cfg, client, desk, app = system
+    p = dict(symbol="AAPL", side="BUY", order_type="LIMIT", price="10", amount="1")
     client.mode = "LIVE"
     live = desk.prepare(client, 7, "order", p)
     cfg.stocks_live_trading_enabled = False

@@ -31,8 +31,7 @@ from walk_forward_portfolio_grid_live import (  # noqa: E402
     OrderReconciliationPending,
     SUPPORTED_RUNTIME_STATE_SCHEMA_VERSIONS,
 )
-from risk_recovery import ACTIVE, EXITING, REENTRY, active_state, normalize_state, trigger_state  # noqa: E402
-from live_guard.telegram_notifications import format_event  # noqa: E402
+from risk_recovery import ACTIVE, EXITING, REENTRY, active_state, mark_exit_complete, normalize_state, trigger_state  # noqa: E402
 from scripts.btc_v23_buy_guard import DELAY, HOUR, SCHEMA, read_v23_buy_gate  # noqa: E402
 
 
@@ -1731,7 +1730,7 @@ class GridLiveRuntimeRiskTest(unittest.TestCase):
             strategy.runtime_events[-1]["event"],
         )
 
-    def test_delayed_btc_v23_hourly_signal_is_reported_as_data_ready(self):
+    def test_grid_handoff_keeps_orders_and_real_data_gap_repairs_only_btc(self):
         strategy = self.strategy()
         boundary = int(datetime.fromisoformat("2026-11-23T01:00:00+00:00").timestamp())
         release = "a" * 64
@@ -1745,7 +1744,21 @@ class GridLiveRuntimeRiskTest(unittest.TestCase):
         strategy.config.technical_model_sha256 = ""
         strategy.config.technical_feature_sha256 = ""
         strategy._append_notification_event = LivePortfolioGrid._append_notification_event.__get__(strategy)
-        strategy.get_active_orders = lambda exchange: []
+        btc, eth = strategy.config.trading_pairs
+        active = [Order(name, btc) for name in ("btc_bid", "btc_ask", "unknown", "protective", "foreign")]
+        active.append(Order("eth_bid", eth))
+        strategy.ledgers[btc].open_order_ids.update({"btc_bid", "btc_ask", "unknown", "protective"})
+        strategy.ledgers[eth].open_order_ids.add("eth_bid")
+        strategy.buy_order_ids.update({"btc_bid", "eth_bid"})
+        strategy.sell_order_ids.add("btc_ask")
+        strategy.inventory_exit_order_ids[btc] = "protective"
+        strategy.get_active_orders = lambda exchange: active
+        cancelled = []
+        strategy.cancel = lambda exchange, pair, order_id: cancelled.append((pair, order_id))
+        notices = []
+        strategy.notify = notices.append
+        timer = boundary + 3*HOUR
+        strategy.next_refresh = timer
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1760,34 +1773,169 @@ class GridLiveRuntimeRiskTest(unittest.TestCase):
             packet = {
                 "schema": SCHEMA, "release_sha256": release, "source_pair": "BTC-FDUSD", "healthy": True,
                 "signal_ts": boundary - HOUR, "effective_ts": boundary - HOUR + DELAY,
-                "generated_at": boundary + DELAY - 1,
+                "generated_at": boundary + DELAY - 6,
                 "risk_off": {"grid": False, "dca": False}, "episode_start": {"grid": None, "dca": None},
             }
-            signal.write_text(json.dumps(packet), encoding="utf-8")
+            staged = dict(packet, signal_ts=boundary, effective_ts=boundary + DELAY, prepared_at=boundary + 5)
+            del staged["generated_at"]
+            signal.write_text(json.dumps(dict(packet, next_signal=staged)), encoding="utf-8")
 
             def current_v23(*args):
                 return read_v23_buy_gate(*args, now=strategy.current_timestamp)
 
             with (patch("walk_forward_portfolio_grid_live.load_runtime_xgboost_gate", return_value=v22),
                   patch("walk_forward_portfolio_grid_live.read_v23_buy_gate", side_effect=current_v23)):
+                strategy._set_current_timestamp(boundary + DELAY - 6)
+                strategy._poll_technical_buy_gate()
+                notices.clear()
+                strategy._set_current_timestamp(boundary + DELAY)
+                strategy._poll_technical_buy_gate()
+                strategy._set_current_timestamp(boundary + DELAY + 5)
+                strategy._poll_technical_buy_gate()
+                self.assertEqual([], cancelled)
+                self.assertEqual([], notices)
+                self.assertEqual(timer, strategy.next_refresh)
+                self.assertTrue(all(strategy.technical_buy_enabled_by_pair.values()))
+                self.assertTrue(all(strategy._order_status(p)["refresh_generation"] == 0 for p in (btc, eth)))
+                self.assertFalse((root / "telegram_events.jsonl").exists())
+
+                # The following closing hour was not prepared in time.
+                boundary += HOUR
+                packet.update(signal_ts=boundary-HOUR, effective_ts=boundary-HOUR+DELAY,
+                              generated_at=boundary+DELAY-1)
+                signal.write_text(json.dumps(packet), encoding="utf-8")
                 strategy._set_current_timestamp(boundary + DELAY)
                 strategy._poll_technical_buy_gate()
                 self.assertFalse(strategy.technical_buy_enabled_by_pair["BTC-FDUSD"])
                 self.assertEqual([], list(strategy.pending_flatten))
                 self.assertEqual("v23_signal_unavailable", strategy.technical_reason_by_pair["BTC-FDUSD"])
+                self.assertCountEqual([(btc, "btc_bid"), (btc, "unknown")], cancelled)
+                self.assertTrue(strategy.technical_buy_enabled_by_pair[eth])
+                self.assertEqual(timer, strategy.next_refresh)
 
                 packet.update(signal_ts=boundary, effective_ts=boundary + DELAY, generated_at=boundary + DELAY + 7)
                 signal.write_text(json.dumps(packet), encoding="utf-8")
                 strategy._set_current_timestamp(boundary + DELAY + 7)
                 strategy._poll_technical_buy_gate()
 
-            record = json.loads((root / "telegram_events.jsonl").read_text(encoding="utf-8"))
+            self.assertFalse((root / "telegram_events.jsonl").exists())
+            self.assertEqual("REFRESH_REQUESTED", strategy._order_status(btc)["state"])
+            self.assertEqual(boundary + DELAY, strategy._order_status(btc)["last_cancel_attempt_at"])
+            prices = {btc: Decimal("65000"), eth: Decimal("3000")}
+            self.assertFalse(strategy._advance_pair_order_refreshes(prices, active))
+            self.assertCountEqual([(btc, "btc_bid"), (btc, "unknown")], cancelled)
+            active[:] = [order for order in active if order.client_order_id not in {"protective", "btc_bid", "unknown"}]
+            self.assertTrue(strategy._advance_pair_order_refreshes(prices, active))
+            self.assertEqual((btc, "btc_ask"), cancelled[-1])
+            self.assertNotIn((eth, "eth_bid"), cancelled)
+            active[:] = [order for order in active if order.client_order_id != "btc_ask"]
+            self.assertTrue(strategy._advance_pair_order_refreshes(prices, active))
+            self.assertEqual("REBUILDING", strategy._order_status(btc)["state"])
         self.assertTrue(strategy.technical_buy_enabled_by_pair["BTC-FDUSD"])
         self.assertEqual(ACTIVE, strategy.pair_recovery["BTC-FDUSD"]["phase"])
-        self.assertEqual("v22_weekly_buy_gate", record["mechanism"])
-        self.assertTrue(record["details"]["v23_data_restored"])
-        self.assertEqual([], record["details"]["released_models"])
-        self.assertIn("BTC v23 本小时信号已就绪", format_event(record))
+        self.assertEqual(0, strategy._order_status(eth)["refresh_generation"])
+        self.assertEqual(timer, strategy.next_refresh)
+        self.assertEqual([], notices)
+
+    def test_model_exits_keep_their_real_identity_and_reentry_guards(self):
+        for mechanism in ("btc_v23_owned_exit", "v22_weekly_buy_gate"):
+            with self.subTest(mechanism=mechanism), tempfile.TemporaryDirectory() as directory:
+                strategy = self.strategy()
+                btc, eth = strategy.config.trading_pairs
+                native_off = mechanism == "v22_weekly_buy_gate"
+                native = {"runtime_gate_healthy": True, "execution_authorized": True,
+                          "execution_policy_version": "v22-risk-off-forced-exit-v2",
+                          "pairs": {btc: {"buy_enabled": not native_off, "force_exit": native_off},
+                                    eth: {"buy_enabled": True, "force_exit": False}}}
+                v23 = {"enabled": True, "healthy": not native_off, "buy_enabled": False,
+                       "force_exit": not native_off, "reason": "v23_signal_unavailable" if native_off else "v23_btc_owned_exit",
+                       "event_id": "v23-grid-episode"}
+                strategy.config.technical_buy_gate_enabled = True
+                strategy.config.technical_buy_gate_poll_seconds = 5
+                strategy.config.technical_buy_gate_file = "unused"
+                strategy.config.technical_buy_gate_max_age_seconds = 150
+                strategy.config.technical_buy_fail_closed = True
+                strategy.config.technical_model_sha256 = strategy.config.technical_feature_sha256 = ""
+                strategy.config.risk_auto_reentry_enabled = True
+                strategy.config.runtime_state_file = str(Path(directory) / "runtime.json")
+                strategy._append_notification_event = LivePortfolioGrid._append_notification_event.__get__(strategy)
+                strategy._persist_risk_checkpoint = lambda: None
+                strategy.get_active_orders = lambda exchange: []
+                cancellations = []
+                strategy.cancel_owned_orders = lambda **kwargs: cancellations.append(kwargs.get("pairs"))
+                reentries = []
+                strategy._reenter_pair = lambda pair, price: reentries.append(pair) or True
+                prices = {btc: Decimal("65000"), eth: Decimal("3000")}
+                with (
+                    patch("walk_forward_portfolio_grid_live.load_runtime_xgboost_gate", return_value=native),
+                    patch("walk_forward_portfolio_grid_live.read_v23_buy_gate",
+                          side_effect=lambda _, __, pair: dict(v23) if pair == btc else {"enabled": False}),
+                ):
+                    strategy._poll_technical_buy_gate()
+                    self.assertEqual(mechanism, strategy.pair_recovery[btc]["mechanism"])
+                    self.assertEqual(EXITING, strategy.pair_recovery[btc]["phase"])
+                    self.assertEqual({btc}, strategy.pending_flatten)
+                    self.assertEqual([None] if native_off else [{btc}], cancellations)
+                    self.assertEqual(ACTIVE, strategy.pair_recovery[eth]["phase"])
+
+                    strategy._set_current_timestamp(1005)
+                    strategy._poll_technical_buy_gate()
+                    self.assertEqual(1, len(cancellations))
+                    strategy.pair_recovery[btc] = mark_exit_complete(
+                        strategy.pair_recovery[btc], now=1005, remaining_base={btc: "0"}, execution={},
+                    )
+                    strategy.pending_flatten.clear()
+                    for _ in range(3):
+                        strategy._advance_risk_recovery(prices, [])
+                    self.assertFalse(reentries)
+                    native["pairs"][btc].update(buy_enabled=True, force_exit=False)
+                    v23.update(healthy=True, buy_enabled=True, force_exit=False, reason="v23_btc_buy_open")
+                    strategy._set_current_timestamp(1010)
+                    strategy._poll_technical_buy_gate()
+                    self.assertFalse(reentries)
+                    self.assertEqual(0 if native_off else 9999, strategy.next_refresh)
+                    strategy._advance_risk_recovery(prices, [])
+                    strategy._advance_risk_recovery(prices, [])
+                self.assertEqual([btc], reentries)
+                self.assertEqual(ACTIVE, strategy.pair_recovery[btc]["phase"])
+                self.assertEqual(0, strategy._order_status(eth)["refresh_generation"])
+                records = [json.loads(line) for line in (Path(directory) / "telegram_events.jsonl").read_text(
+                    encoding="utf-8").splitlines()]
+                self.assertTrue(all(row["mechanism"] == mechanism for row in records))
+                self.assertEqual(1, sum(row["transition"] == "EXITING" for row in records))
+                self.assertEqual(1, sum(row["action"] == "risk_reentry_complete" for row in records))
+                self.assertEqual(int(native_off), sum(row["action"] == "xgboost_buy_gate_recovered_immediate_refresh"
+                                                     for row in records))
+
+    def test_v23_fault_does_not_rebuild_sell_only_grid_when_no_bid_was_interrupted(self):
+        strategy = self.strategy()
+        btc, eth = strategy.config.trading_pairs
+        strategy.config.technical_buy_gate_enabled = True
+        strategy.config.technical_buy_gate_poll_seconds = 5
+        strategy.config.technical_buy_gate_file = "unused"
+        strategy.config.technical_buy_gate_max_age_seconds = 150
+        strategy.config.technical_buy_fail_closed = True
+        strategy.config.technical_model_sha256 = strategy.config.technical_feature_sha256 = ""
+        strategy.ledgers[btc].open_order_ids.add("offer")
+        strategy.sell_order_ids.add("offer")
+        strategy.get_active_orders = lambda exchange: [Order("offer", btc)]
+        strategy.cancel = lambda *args: self.fail(f"unexpected cancel {args}")
+        native = {"runtime_gate_healthy": True, "pairs": {p: {"buy_enabled": True} for p in (btc, eth)}}
+        v23 = {"enabled": True, "healthy": False, "buy_enabled": False, "reason": "v23_signal_unavailable"}
+        with (
+            patch("walk_forward_portfolio_grid_live.load_runtime_xgboost_gate", return_value=native),
+            patch("walk_forward_portfolio_grid_live.read_v23_buy_gate",
+                  side_effect=lambda _, __, pair: dict(v23) if pair == btc else {"enabled": False}),
+        ):
+            strategy._poll_technical_buy_gate()
+            self.assertFalse(strategy.technical_buy_enabled_by_pair[btc])
+            v23.update(healthy=True, buy_enabled=True, reason="v23_btc_buy_open")
+            strategy._set_current_timestamp(1005)
+            strategy._poll_technical_buy_gate()
+        self.assertTrue(all(strategy.technical_buy_enabled_by_pair.values()))
+        self.assertEqual(9999, strategy.next_refresh)
+        self.assertTrue(all(strategy._order_status(p)["refresh_generation"] == 0 for p in (btc, eth)))
+        self.assertFalse(strategy.runtime_events)
 
     def test_deterministic_technical_failure_still_latches_immediately(self):
         strategy = self.strategy()

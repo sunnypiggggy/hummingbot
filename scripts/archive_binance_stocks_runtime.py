@@ -18,9 +18,7 @@ FILES = (
     "Dockerfile.binance-stocks-runtime",
     "Dockerfile.trading-management-bot",
     "docker-compose.yml",
-    "config/binance_stocks_credentials.paper.json",
     "docs/BINANCE_STOCKS_CONNECTOR.md",
-    "docs/BINANCE_STOCKS_PAPER_TRADING.md",
     "docs/BINANCE_STOCKS_OPERATOR_ACCEPTANCE_20260826.md",
     "docs/BINANCE_STOCKS_RUNTIME.md",
     "docs/TRADING_MANAGEMENT_BOT_V3.md",
@@ -29,12 +27,7 @@ FILES = (
     "scripts/archive_binance_stocks_runtime.py",
     "scripts/audit_binance_stocks_runtime_deployment.py",
     "scripts/check_binance_stocks_runtime.py",
-    "scripts/deploy_binance_stocks_limits_v3.sh",
     "scripts/install_binance_stocks_runtime.py",
-    "scripts/migrate_binance_stocks_limits_v3.sql",
-    "scripts/run_binance_stocks_paper_scenario.py",
-    "scripts/smoke_binance_stocks_paper_api.py",
-    "scripts/verify_binance_stocks_operator_workflow.py",
     "scripts/smoke_binance_stocks_async_queue.py",
     "scripts/verify_binance_stocks_runtime_package.py",
     "results/binance_stocks_operator_acceptance_20260826/summary.json",
@@ -104,9 +97,6 @@ def reject_secrets(content: dict[str, bytes]) -> None:
     bad = [path for path in content if Path(path).name in forbidden_names]
     if bad:
         raise RuntimeError(f"refusing to archive secret-bearing files: {bad}")
-    paper = json.loads(content["config/binance_stocks_credentials.paper.json"].decode("utf-8"))
-    if paper:
-        raise RuntimeError("Paper credential scaffold must remain an empty JSON object")
 
 
 def build(root: Path, output_root: Path) -> Path:
@@ -128,13 +118,12 @@ def build(root: Path, output_root: Path) -> Path:
         "package_id": PACKAGE_ID,
         "release_sha256": release_sha,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "runtime_mode": "PAPER",
+        "runtime_mode": "SHADOW",
         "live_authorized": False,
         "secrets_included": False,
-        "position_source": "paper_ledger",
-        "external_positions_unknown": False,
+        "position_source": "managed_ledger_non_authoritative",
+        "external_positions_unknown": True,
         "economic_http_requests_enabled": False,
-        "paper_initial_usdc": "2000",
         "base_image": "hummingbot-api-orchestration:local",
     }
 

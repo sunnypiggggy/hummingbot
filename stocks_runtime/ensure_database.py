@@ -4,15 +4,15 @@ import asyncio
 import os
 from urllib.parse import urlsplit, urlunsplit
 
-from stocks_runtime.settings import dedicated_database_url, validate_paper_startup_policy
+from stocks_runtime.settings import DEFAULT_STOCKS_DATABASE_NAME, dedicated_database_url, stock_runtime_mode
 
 
 async def main() -> None:
-    validate_paper_startup_policy()
+    stock_runtime_mode()
     import asyncpg
 
     target = dedicated_database_url(
-        os.environ["DATABASE_URL"], os.getenv("BINANCE_STOCKS_DATABASE_NAME", "hummingbot_stocks")
+        os.environ["DATABASE_URL"], os.getenv("BINANCE_STOCKS_DATABASE_NAME", DEFAULT_STOCKS_DATABASE_NAME)
     )
     raw = target.replace("postgresql+asyncpg://", "postgresql://", 1)
     parsed = urlsplit(raw)

@@ -16,6 +16,7 @@ class FakeConnector:
         self.quote = (Decimal("99"), Decimal("100"))
         self._trading_status = {"AAPL": "TRADING"}
         self._tradability = {"AAPL": "BOTH"}
+        self.status_dict = {"account_eligible": True, "position_reconciliation_ready": True}
 
     def latest_quote(self, _symbol):
         return self.quote
@@ -110,8 +111,8 @@ class AsyncStocksOrderSchedulerTests(IsolatedAsyncioTestCase):
 
         app = SimpleNamespace(state=SimpleNamespace(
             stocks_connector=connector, stocks_policy=policy, stocks_ledger=ledger,
-            stocks_settings=SimpleNamespace(mode="PAPER", live_authorized=False, disclaimer_confirmed=False),
-            stocks_paper_broker=SimpleNamespace(trading_date="2026-08-24"),
+            stocks_settings=SimpleNamespace(mode="LIVE", live_authorized=True, disclaimer_confirmed=True),
+            stocks_economic_authorized=True,
             executor_service=service, stocks_raw_create=raw_create,
         ))
         return AsyncStocksOrderScheduler(app), connector, policy, ledger, created
@@ -121,6 +122,14 @@ class AsyncStocksOrderSchedulerTests(IsolatedAsyncioTestCase):
         self.assertTrue(session_eligible("EXTENDED", "POST_MARKET"))
         self.assertFalse(session_eligible("MARKET_OPEN", "PRE_MARKET"))
         self.assertTrue(session_eligible("MARKET_OPEN", "MARKET_OPEN"))
+
+    async def test_shadow_does_not_activate_or_alter_existing_live_queue(self):
+        scheduler, connector, _, ledger, created = self.make_scheduler(row(order_type="LIMIT"))
+        scheduler.app.state.stocks_settings.mode = "SHADOW"
+        connector.market_phase = "PRE_MARKET"
+        await scheduler.tick()
+        self.assertEqual("QUEUED", ledger.row["status"])
+        self.assertEqual([], created)
 
     async def test_limit_waits_closed_then_activates_in_pre_with_frozen_terms(self):
         scheduler, connector, _, ledger, created = self.make_scheduler(row(order_type="LIMIT"))

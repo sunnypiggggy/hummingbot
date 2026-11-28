@@ -41,8 +41,6 @@ def verify(package: Path) -> str:
     release_sha = hashlib.sha256(canonical).hexdigest()
     if release_sha != source["release_sha256"] or package.name != release_sha:
         raise RuntimeError("release digest or content-addressed directory mismatch")
-    if json.loads((package / "config/binance_stocks_credentials.paper.json").read_text(encoding="utf-8")):
-        raise RuntimeError("Paper credential scaffold is not empty")
     return release_sha
 
 

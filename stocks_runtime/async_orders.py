@@ -90,8 +90,7 @@ class AsyncStocksOrderScheduler:
             return "UNKNOWN", None, False, "connector_unavailable"
         phase = str(getattr(connector, "market_phase", "UNKNOWN") or "UNKNOWN").upper()
         metadata = getattr(connector, "market_state_metadata", {})
-        trading_date = getattr(getattr(self.app.state, "stocks_paper_broker", None), "trading_date", None)
-        trading_date = trading_date or self.policy.trading_date
+        trading_date = self.policy.trading_date
         quote_fresh = connector.latest_quote(symbol) is not None
         if phase == "UNKNOWN":
             return phase, trading_date, quote_fresh, "market_state_unknown"
@@ -326,6 +325,9 @@ class AsyncStocksOrderScheduler:
             )
 
     async def tick(self) -> None:
+        if (self.app.state.stocks_settings.mode != "LIVE"
+                or not getattr(self.app.state, "stocks_economic_authorized", False)):
+            return
         async with self._tick_lock:
             for row in await self.ledger.due_scheduled_rows():
                 try:

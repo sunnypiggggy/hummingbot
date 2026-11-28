@@ -130,9 +130,6 @@ class MiniApp:
             return {
                 **health,
                 "telegram_live_enabled": self.settings.stocks_live_trading_enabled,
-                "telegram_paper_enabled": self.settings.stocks_paper_trading_enabled,
-                "paused": self.settings.stocks_paper_paused
-                and health.get("runtime_mode") not in {"LIVE", "SHADOW"},
             }
         if route == "intents":
             return self.desk.recent(owner)
@@ -252,7 +249,7 @@ class MiniApp:
                         value = self.read(client, owner, route, parse_qs(environ.get("QUERY_STRING", "")))
                     elif method == "POST" and route == "preview":
                         action = data.get("action")
-                        if (action not in ACTIONS and action != "desk_order") or data.get("mode") not in {"LIVE", "PAPER", "SHADOW"}:
+                        if (action not in ACTIONS and action != "desk_order") or data.get("mode") not in {"LIVE", "SHADOW"}:
                             raise ValueError("请刷新后重新选择操作")
                         presentation = None
                         if action == "desk_order":

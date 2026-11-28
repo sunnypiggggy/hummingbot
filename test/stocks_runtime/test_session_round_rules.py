@@ -128,10 +128,14 @@ async def test_regular_strategy_preview_calculates_ladder_with_non_executable_re
     assert chart["reference_ask"] == "100" and chart["reference_quote_at_ms"] == stamp
     assert [Decimal(row["buy_price"]) for row in chart["levels"]] == [98, 95, 92]
     assert all(Decimal(row["target"]) > Decimal(row["break_even"]) for row in chart["levels"])
+    estimate = chart["estimated_exit"]
+    assert estimate["price"] == chart["levels"][-1]["target"] and estimate["basis"] == "TARGET"
+    assert Decimal(estimate["net"]) == Decimal(estimate["price"]) * Decimal(estimate["shares"]) - Decimal(".35")
     state.stocks_session_orders.preview_snapshot.return_value = {"eligible": False}
     missing = (await preview_round(terms, request))["projection"]
     assert [row["trigger_drop_pct"] for row in missing["levels"]] == [2, 5, 8]
     assert missing["reference_ask"] is None and all(row["target"] is None for row in missing["levels"])
+    assert missing["estimated_exit"] is None
 
 
 @pytest.mark.asyncio
@@ -291,10 +295,20 @@ def test_projection_uses_actual_buys_prior_sales_and_only_incremental_fee_on_act
     p["children"].append(child("SELL","PARTIALLY_FILLED",None,".3","42",".35","103"))
     chart = projection(terms,p,book)
     assert (chart["next"],chart["qty"],chart["sale_net"],chart["sell_fees"]) == (None,"1","41.65","0.35")
+    assert chart["locked_exit_price"] is None
+    p["children"][-1].update(exchange_order_id="fixture-receipt", quantity="1.30")
+    chart = projection(terms,p,book)
     assert (chart["break_even"],chart["target"],chart["locked_exit_price"]) == ("81.4","91.4","103")
+    assert chart["estimated_exit"] == dict(price="103", shares="1", gross="103", fee="0", net="103",
+                                          round_profit="21.6", basis="ORDER_LIMIT")
+    p["children"][-1]["quantity"] = ".60"
+    assert projection(terms, p, book)["estimated_exit"]["round_profit"] is None
+    p["children"][-1]["quantity"] = "1.30"
     p["children"][-1]["state"] = "EXPIRED"
     reopened = projection(terms,p,book)
     assert (reopened["break_even"],reopened["target"],reopened["locked_exit_price"]) == ("81.75","91.75",None)
+    assert reopened["estimated_exit"] == dict(price="91.75", shares="1", gross="91.75", fee="0.35", net="91.4",
+                                             round_profit="10", basis="TARGET")
     assert projection(terms,p,{**book,"eligible":False})["bid"] is None
     assert projection(terms,p,{**book,"session_close_ms":999})["ask"] is None
     assert projection(terms,p,{**book,"tradability":"SELL"})["ask"] is None
@@ -302,6 +316,7 @@ def test_projection_uses_actual_buys_prior_sales_and_only_incremental_fee_on_act
     p["state"] = "RECONCILING"
     pending = projection(terms,p,book)
     assert [pending[k] for k in ("bid","ask","break_even","target","next")] == [None]*5
+    assert pending["estimated_exit"] is None
 
 
 @pytest.mark.asyncio

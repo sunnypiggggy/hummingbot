@@ -22,8 +22,6 @@ def main():
     baseline = json.loads((ROLLOUT / 'backup/containers.json').read_text())
     assert current['Id'] == baseline['dca-live-guard']['id'], 'Guard changed since preview'
     env = dict(os.environ)
-    env['DCA_PRESERVED_PAPER_TELEGRAM'] = environment(current)['STOCKS_PAPER_TELEGRAM_TRADING_ENABLED']
-    env['GRID_PRESERVED_PAPER_TELEGRAM'] = environment(inspect('grid-live-guard'))['STOCKS_PAPER_TELEGRAM_TRADING_ENABLED']
     report = inspect('dca-live-report')
     env['CARDPUTER_REPORT_IMAGE'] = report['Config']['Image']
     destinations = {m['Destination']: m['Source'] for m in report['Mounts']}

@@ -8,13 +8,12 @@
 - 仅允许 `binance_stocks`。
 - 仅允许 `order_executor` 和 `position_executor`。
 - REST 只绑定 OCI `127.0.0.1:8001`，通过独立 Basic Auth + SSH 隧道访问。
-- PostgreSQL 复用现有实例，但使用独立数据库 `hummingbot_stocks`。
+- PostgreSQL 复用现有实例，默认使用独立数据库 `hummingbot_stocks_live`。
 - 不挂载 Docker socket，不具备创建 Grid/DCA/其他机器人容器的能力。
 - 原始 `/trading`、账户写入、持仓记录删除、Grid/DCA 等接口全部由中间件禁止。
 
 系统不会调用 Binance 免责声明签署接口。实盘必须同时满足 `LIVE`、显式授权和
-`disclaimer_confirmed=true`。Shadow 只返回验证结果；Paper 会执行完整的本地模拟成交，
-但不会产生 Binance 经济订单。
+`disclaimer_confirmed=true`。默认 `SHADOW`，只返回预检和查询结果。
 
 ## 2. 账户查询与归属口径
 
@@ -60,8 +59,8 @@ external_positions_unknown=true
 默认白名单为 `AAPL/TSLA/SPY/QQQ`。`exchangeInfo` 中的其他直接美股/ETF仍可查询，需先经
 `/stocks/whitelist/{symbol}` 显式启用后才允许新增 BUY。删除或禁用白名单只阻止新增 BUY，
 不会删除账本，也不会阻止已有管理仓位的保护性退出。不存在独立硬上限：
-`operator_limits`是唯一运行限额来源，修改后无需重启；最终可设置范围取决于可信PAPER权益
-（未来LIVE为Funding USDC与本容器管理持仓MTM）。费用不占用本金/持仓限额，只参与资金
+`operator_limits`是唯一运行限额来源，修改后无需重启。最终可设置范围取决于核实后的账户权益。
+费用不占用本金/持仓限额，只参与资金
 充足性检查。日亏损门不会阻止撤单、SELL、止损、时间退出或追踪止盈。
 
 ## 4. Executor 请求
@@ -201,12 +200,12 @@ QUEUED -> WAITING_SESSION -> WAITING_PREFLIGHT -> ACTIVATING -> ACTIVE
 {"api_key":"...","api_secret":"..."}
 ```
 
-API Key 必须禁止提现、绑定 OCI IP，并与 Grid/DCA/紧急清仓 Key 分离。Paper 默认使用仓库内
-空 JSON 占位，不包含秘密。关键环境变量见 `.env.control.example`。
+API Key 必须禁止提现、绑定 OCI IP，并与 Grid/DCA/紧急清仓 Key 分离。
+`SHADOW` 和 `LIVE` 均要求提供独立的 API Key 和 API Secret，配置见 `.env.control.example`。
 
 ## 7. 发布顺序
 
-### Paper
+### Shadow 24 小时
 
 ```bash
 docker compose --profile stocks build binance-stocks-runtime
@@ -216,18 +215,12 @@ docker compose --profile stocks up -d binance-stocks-runtime
 保持：
 
 ```text
-BINANCE_STOCKS_RUNTIME_MODE=PAPER
+BINANCE_STOCKS_RUNTIME_MODE=SHADOW
 BINANCE_STOCKS_LIVE_AUTHORIZED=false
 BINANCE_STOCKS_DISCLAIMER_CONFIRMED=false
 ```
 
-有状态模拟器运行完整 PRE → RTH → POST 和故障场景。Paper REST 创建请求会启动真实
-Executor 生命周期，订单只进入本地 PostgreSQL 撮合器；Binance place/cancel 请求恒为0。
-
-### Shadow 24 小时
-
-配置独立只读/交易资格 Key 后设 `BINANCE_STOCKS_RUNTIME_MODE=SHADOW`，授权仍为 false。
-Shadow 读取真实行情、Funding USDC、订单及成交，Executor 创建返回
+配置独立只读 Key 后，Shadow 读取真实行情、Funding USDC、订单及成交，Executor 创建返回
 `SHADOW_VALIDATED_NO_ORDER`。验收外部活动识别、市场时段、动态规则、500/1000/2000/200门和通知，
 不得出现本前缀新经济订单。
 

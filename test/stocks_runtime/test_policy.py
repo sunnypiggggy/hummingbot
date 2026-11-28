@@ -86,30 +86,8 @@ class StocksExecutorPolicyTests(IsolatedAsyncioTestCase):
         self.assertFalse(result["would_submit"])
         self.assertEqual(Decimal("99.5"), self.ledger.reservations[0]["estimated_notional"])
 
-    async def test_paper_order_is_submitted_to_local_venue(self):
-        policy = StocksExecutorPolicy(self.ledger, "PAPER", False)
-        policy.update_market({"AAPL"}, {"AAPL": Decimal("200")}, "2026-08-21")
-        result = await policy.validate_and_reserve(
-            {
-                "id": "order-aapl-paper",
-                "type": "order_executor",
-                "connector_name": "binance_stocks",
-                "trading_pair": "AAPL-USDC",
-                "side": "BUY",
-                "amount": "0.5",
-                "price": "199",
-                "execution_strategy": "LIMIT",
-            },
-            "stocks_managed",
-            "stocks-runtime",
-        )
-        self.assertTrue(result["would_submit"])
-        self.assertFalse(result["live_authorized"])
-
     async def test_numeric_hummingbot_enums_have_same_policy_semantics(self):
-        policy = StocksExecutorPolicy(self.ledger, "PAPER", False)
-        policy.update_market({"AAPL"}, {"AAPL": Decimal("200")}, "2026-08-21")
-        result = await policy.preview(
+        result = await self.policy.preview(
             {
                 "id": "position-aapl-enum", "type": "position_executor",
                 "connector_name": "binance_stocks", "trading_pair": "AAPL-USDC",

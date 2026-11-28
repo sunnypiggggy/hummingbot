@@ -824,7 +824,7 @@ def _alert_time(value: Any) -> str:
 def _alert_scope(event: Mapping[str, Any]) -> str:
     strategy = str(event.get("strategy") or "").lower()
     pair = "、".join(part.strip() for part in str(event.get("pair") or "").split(",") if part.strip())
-    pair = {"Stock LIVE": "实盘", "Stock PAPER": "模拟交易"}.get(pair, pair)
+    pair = "实盘" if pair == "Stock LIVE" else pair
     return " ".join(part for part in (STRATEGY_LABELS.get(strategy, ""), pair) if part)
 
 

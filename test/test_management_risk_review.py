@@ -367,7 +367,7 @@ class RiskReviewCallbackTests(unittest.TestCase):
     def make_bot(self, root, strategy="dca"):
         bot = TradingManagementBot.__new__(TradingManagementBot)
         bot.settings = SimpleNamespace(admin_user_id=7, state_dir=root / "state", reports_root=root / "reports",
-            bots=DEFAULT_BOTS, stocks_paper_paused=False, mutations_enabled=True)
+            bots=DEFAULT_BOTS, mutations_enabled=True)
         bot.store = BotStore(root / "state" / "bot.sqlite", 60)
         data = fixture(strategy)
         bot.contracts, bot.reports = Mock(), Mock()

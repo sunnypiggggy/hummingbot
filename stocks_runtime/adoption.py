@@ -258,7 +258,7 @@ class LiveAdoptions:
     async def checkpoint_executor(self, executor_id, executor):
         if not hasattr(executor, "synchronize_managed_remaining"):
             return
-        state = executor.paper_checkpoint_state()
+        state = executor.recovery_checkpoint()
         async with self.ledger._pool.acquire() as db, db.transaction():
             s = self.ledger.SCHEMA
             await db.execute("SELECT pg_advisory_xact_lock($1)", self.ledger.TX_LOCK_ID)
@@ -497,7 +497,7 @@ async def start_or_resume_adopted(app, record):
         )
     for row in pending.values():
         await _track_confirmed_order(app, connector, pair, row)
-    executor.restore_paper_checkpoint(state)
+    executor.restore_recovery_checkpoint(state)
     for role, attr in (
         ("open_order_id", "_open_order"),
         ("close_order_id", "_close_order"),

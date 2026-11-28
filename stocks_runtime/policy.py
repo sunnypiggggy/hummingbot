@@ -117,7 +117,7 @@ class StocksExecutorPolicy:
                 raise ValueError("普通钱包卖出不能使用指定归属批次")
             if self.mode != "LIVE" or not self.live_authorized or not self.new_risk_ready():
                 raise PermissionError("等待核实实盘权限、资金钱包及成交对账")
-        if self.mode != "PAPER" and self.live_account is not None:
+        if self.live_account is not None:
             if self.live_account.current is None:
                 raise PermissionError("币安资金钱包持仓快照不可用")
             if side == "BUY" and not self.new_risk_ready():
@@ -217,7 +217,7 @@ class StocksExecutorPolicy:
         trusted_equity = Decimal(usage["quote_total"])
         if side == "BUY" and capital_with_fees > trusted_equity:
             raise PolicyViolation(
-                "资金不足", "总风险本金与费用预留超过可信PAPER权益",
+                "资金不足", "总风险本金与费用预留超过已核实账户权益",
                 requested=str(buy_principal + buy_fees),
                 current=str(exposure + Decimal(usage["fee_reserve"])),
                 available=str(max(Decimal("0"), trusted_equity - exposure - Decimal(usage["fee_reserve"]))),
@@ -239,7 +239,7 @@ class StocksExecutorPolicy:
                 reserved = await self.ledger.executor_record(exclude_executor_id)
                 if reserved and reserved["source_owner"] == source_owner and reserved["symbol"] == symbol:
                     available += reserved["requested_base"]
-            if self.mode != "PAPER" and self.live_account is not None:
+            if self.live_account is not None:
                 snapshot = self.live_account.current
                 if snapshot is None:
                     raise PermissionError("币安资金钱包持仓快照不可用")
@@ -250,9 +250,7 @@ class StocksExecutorPolicy:
         common = {
             "runtime_mode": self.mode,
             "live_authorized": self.live_authorized,
-            # PAPER submits exclusively to the local persistent paper venue.
-            # SHADOW remains validation-only; LIVE still requires authorization.
-            "would_submit": self.mode == "PAPER" or (self.mode == "LIVE" and self.live_authorized),
+            "would_submit": self.mode == "LIVE" and self.live_authorized,
             "controller_id": controller_id or "stocks-runtime",
             "estimated_notional": str(estimated_notional),
             "fee_reserve": str(fee_reserve),

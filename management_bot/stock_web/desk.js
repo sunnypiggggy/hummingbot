@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const pages = {holdings:"持仓", trade:"交易", strategy:"策略交易", orders:"订单"};
 const labels = {
-  LIVE:"LIVE 实盘", SHADOW:"SHADOW 只读", PAPER:"PAPER 模拟", BUY:"买入", SELL:"卖出",
+  LIVE:"LIVE 实盘", SHADOW:"SHADOW 只读", BUY:"买入", SELL:"卖出",
   MARKET:"市价", LIMIT:"限价", RTH:"盘中", "24H":"24 小时", CLOSED:"休市", MARKET_CLOSED:"休市", MARKET_OPEN:"盘中",
   PRE_MARKET:"盘前", POST_MARKET:"盘后", OVERNIGHT:"夜盘", READY:"待确认", PREVIEW_ONLY:"只读预检",
   WAITING_ANCHOR:"等候首个合资格盘口", WAITING:"等待触发", BUYING:"买入中", EXITING:"止盈卖出中",
@@ -12,10 +12,16 @@ const labels = {
   EXPIRED:"已到期", REJECTED:"已拒绝", SKIPPED:"已跳过", PREPARED:"准备提交", SUBMITTING:"提交中",
   order:"普通委托", session_order:"限价委托", session_round:"单轮策略", round_stop:"停止本轮新增买入",
   round_resume:"继续等待", round_close:"强制平仓", session_cancel:"撤销剩余委托", cancel_schedule:"撤销排队计划", pause:"撤销委托",
+  session_round_early_take_profit:"启用或恢复止盈挂单", session_round_cancel_take_profit:"撤销止盈余量",
   reduce:"减仓", close:"平仓", position:"买入并设置退出", adopt:"库存转入"
 };
 const text = (v) => v == null || v === "" ? "—" : String(v);
 const label = (v) => labels[v] || text(v);
+function intentState(action,state){
+  if(state==="FILLED"&&action==="session_round_early_take_profit")return "挂单设置已生效";
+  if(state==="FILLED"&&action==="session_round_cancel_take_profit")return "原卖单已成交";
+  return label(state);
+}
 const finite = (v) => v != null && v !== "" && Number.isFinite(Number(v));
 const decimal = (v, places=2) => finite(v) ? Number(v).toLocaleString("en-US",{minimumFractionDigits:places,maximumFractionDigits:places}) : "—";
 const shares = (v) => finite(v) ? Number(v).toLocaleString("en-US",{maximumFractionDigits:9, useGrouping:false}) : "—";
@@ -97,8 +103,10 @@ const permissionReasons={
   wallet_unavailable:"资金钱包待核实，新增买入和普通卖出暂缓"
 };
 const roundDispatch={ON_TRIGGER:"逐档触发",PARALLEL_LIMITS:"全档限价预挂"};
+const takeProfitTiming={ON_TOUCH:"达到目标后挂单",AFTER_BUYS:"买入结束后提前挂单"};
+const takeProfitStates={WAITING:"等待挂单",PENDING_RECONCILIATION:"提交待核对",OPEN:"已挂单",PARTIALLY_FILLED:"部分成交",PAUSED:"已暂停",COMPLETED:"已完成"};
 const strategy={symbol:"",session:"RTH",buy_dispatch:"PARALLEL_LIMITS",first_drop:2,first_amount:100,
-  spacing:3,adds:2,add_amount:50,take_mode:"NET",take_value:10};
+  spacing:3,adds:2,add_amount:50,take_mode:"NET",take_value:10,take_profit_timing:"AFTER_BUYS"};
 function showError(err){
   const message=err?.message||String(err);
   if(sheet.open){const target=$("sheetBody");target.querySelector(".error")?.remove();target.prepend(el("p","error",message));}
@@ -148,8 +156,8 @@ function healthRow(resetNotice=false){
   $("mode").className="badge"+(m==="LIVE"?" live":"");
   $("mode").textContent=m&&!statusError?label(m):"权限未知";
   $("market").textContent="市场 "+marketPhase(health.market_phase||port?.market_phase);
-  const message=statusError||(health.paused?"交易已暂停":m==="SHADOW"?"当前为只读预检":m==="LIVE"?
-    liveBlock()||actionBlock("new_buy")||actionBlock("ordinary_sell"):"");
+  const message=statusError||(m==="SHADOW"?"当前为只读预检":m==="LIVE"?
+    liveBlock()||actionBlock("new_buy")||actionBlock("ordinary_sell"):"交易权限待核实");
   const notice=$("notice");
   if(resetNotice||!notice.textContent||notice.textContent===riskNotice){
     if(notice.textContent!==message)notice.textContent=message;
@@ -161,7 +169,6 @@ function confirmationBlock(v){
   if(statusError)return statusError;
   if(v.expires&&Number(v.expires)<=Date.now()/1000)return "预检已过期，请返回修改后重新预检。";
   if(v.mode!==health.runtime_mode)return "交易模式已变化，请重新预检";
-  if(v.mode==="PAPER")return health.paused?"交易已暂停":health.telegram_paper_enabled?"":"Telegram 模拟交易权限关闭";
   if(v.mode!=="LIVE")return "当前模式只允许预检";
   const block=liveBlock();
   if(block)return block;
@@ -524,7 +531,7 @@ function receipt(v){
   const p=v.payload||{}, pre=v.preview||{}, r=v.result||{}, raw=pre.target_terms||pre.request||p;
   const terms=p.target?raw:p,est=pre.estimate||{},desk=pre.desk;
   const force=v.action==="round_close";
-  const body=el("div","stack",row(el("strong","identity",text(terms.symbol||r.symbol||pre.symbol)),el("span","badge",label(v.state))),
+  const body=el("div","stack",row(el("strong","identity",text(terms.symbol||r.symbol||pre.symbol)),el("span","badge",intentState(v.action,v.state))),
     detail([["交易模式",label(v.mode)],["操作",label(v.action)],["意向编号",v.id],["确认截止",when(v.expires)]]));
   const pairs=[];
   if(desk?.ticket && desk.option){
@@ -550,6 +557,10 @@ function receipt(v){
       ["首买",(parallel?"限价低于基准 ":"跌 ")+terms.first_drop+"% · "+terms.first_amount+" USDC"],
       ["补仓",(parallel?"限价每档再低 ":"每跌 ")+terms.spacing+" 个百分点 · "+terms.add_amount+" USDC · 最多 "+terms.adds+" 次"],
       ["止盈",terms.take_mode==="NET"?"净赚 "+terms.take_value+" USDC":"含费均价上涨 "+terms.take_value+"%"]);
+    if(v.action==="session_round"){
+      pairs.push(["止盈挂单时机",takeProfitTiming[terms.take_profit_timing??"ON_TOUCH"]]);
+      if(terms.take_profit_timing==="AFTER_BUYS")body.append(hint("买入结束且对账通过后，在首个合资格时段按目标限价挂出本轮剩余股数，当交易日有效。"));
+    }
     if(parallel&&v.action==="session_round"){
       pairs.push(["排队条件","确认后锁定首个合资格卖一。资金与交易规则核对通过后，合资格买入限价单按整组排队。"]);
     }
@@ -561,11 +572,26 @@ function receipt(v){
   if(r.cumulative_base!=null)pairs.push(["已成交",shares(r.cumulative_base)+" 股"]);
   if(finite(r.quantity)&&finite(r.cumulative_base))pairs.push(["剩余",shares(Math.max(0,Number(r.quantity)-Number(r.cumulative_base)))+" 股"]);
   if(r.exchange_order_id)pairs.push(["币安委托号",r.exchange_order_id]);
-  if(force){
+  if(v.action==="session_round_early_take_profit"){
+    pairs.push(["变更",pre.mode==="RESUME"?"恢复止盈挂单":"启用提前挂止盈单"],
+      ["本轮核实股数",shares(pre.shares)+" 股"],["止盈目标",asPrice(pre.target)]);
+    if(pre.session)pairs.push(["交易时段",label(pre.session)]);
+    if(pre.take_profit_timing)pairs.push(["止盈挂单时机",takeProfitTiming[pre.take_profit_timing]]);
+    if(v.can_confirm)body.append(hint("确认后沿用本轮止盈条件，在合资格时段可提交实盘限价卖单。"));
+  }else if(v.action==="session_round_cancel_take_profit"){
+    pairs.push(["本次撤销的止盈委托",p.child_id]);
+    if(v.can_confirm)body.append(hint("确认后撤销该笔卖单余量。核实原单终态后，需再次确认才可恢复挂单。"));
+  }else if(force){
     const round=r.id?r:pre;
     const estimate=round.projection?.accounting_verified===false?null:(round.projection?.qty??round.qty);
     pairs.push(["本轮待卖股数",finite(estimate)?shares(estimate)+" 股":"待核对"]);
     if(v.can_confirm)body.append(hint("确认后停止补仓，核清本轮挂单，再按合资格盘口限价卖出本轮剩余股数。撤单期间的新成交计入最终股数，休市或缺少报价时等待。"));
+  }
+  pairs.push(...takeProfitDetails(r.projection));
+  if(v.action==="session_round_early_take_profit"&&v.state==="READY"){
+    pairs.push(...estimatedExitDetails(pre.estimated_exit,pre));
+  }else if(r.state!=="COMPLETED"){
+    pairs.push(...estimatedExitDetails(r.projection?.estimated_exit,r.projection));
   }
   if(pairs.length)body.append(detail(pairs));
   if(v.action==="session_round"&&pre.projection)body.append(renderProjection(pre.projection,true,null,false,terms));
@@ -596,6 +622,8 @@ function receipt(v){
   }else if(v.state==="EXPIRED"&&returnDraft)body.append(hint("预检已过期，请返回修改后重新预检。"));
   else if(v.state==="PREVIEW_ONLY")body.append(hint("当前模式只允许预检。"));
   if(!v.can_confirm)opts.push(btn("查询订单状态",()=>queryIntent(v.id)));
+  if(p.target&&["session_round_early_take_profit","session_round_cancel_take_profit"].includes(v.action))
+    opts.push(btn("查看本轮策略",()=>{selectedRound=p.target;editingStrategy=false;closeSheet();return navigate("strategy");}));
   if(v.action==="session_order"&&["ACCEPTED","QUEUED","PARTIAL"].includes(v.state))opts.push(btn("撤销余量",()=>prepare({action:"session_cancel",target:v.id})));
   openSheet(label(v.action)+(v.can_confirm?" · 复核":" · 回执"),body,opts);
   updateConfirmation();
@@ -623,6 +651,39 @@ function roundCostDetails(p){
   return [["已核实买入",finite(bought)?shares(bought)+" 股":"待核对"],
     ["本轮含费买入",finite(cost)?decimal(cost)+" USDC":"待核对"],
     ["本轮买入均价",asPrice(average)]];
+}
+function takeProfitDetails(p){
+  const order=p?.take_profit_order;
+  if(!Object.hasOwn(takeProfitStates,order?.state))return [];
+  const metrics=[[p.force_close?"平仓卖单":"止盈卖单",takeProfitStates[order.state]]];
+  if(["OPEN","PARTIALLY_FILLED"].includes(order.state)&&validPrice(order.limit_price)){
+    metrics.push(["实际挂单限价",asPrice(order.limit_price)]);
+    if(finite(order.filled_qty))metrics.push(["止盈已成",shares(order.filled_qty)+" 股"]);
+    if(finite(order.remaining_qty))metrics.push(["卖单剩余",shares(order.remaining_qty)+" 股"]);
+  }
+  if(validPrice(order.unsellable_qty))metrics.push(["未达到最小下单要求",shares(order.unsellable_qty)+" 股"]);
+  if(order.reason&&order.reason!==p.reason)metrics.push(["卖单状态说明",order.reason]);
+  return metrics;
+}
+function estimatedExitDetails(estimate, evidence, simulated=false){
+  if(!estimate||!["net","fee"].every(key=>finite(estimate[key]))||
+    !["TARGET","ORDER_LIMIT"].includes(estimate.basis))return [];
+  const remaining=validPrice(evidence?.sale_net)||validPrice(evidence?.take_profit_order?.filled_qty);
+  const basis=simulated?"假设可执行买档均按预估成交":estimate.basis==="ORDER_LIMIT"?"按已挂限价":"按目标价";
+  return [[remaining?"预计剩余卖出到账":"预计卖出到账",moneyUSDC(estimate.net)],
+    ["预计卖出手续费",moneyUSDC(estimate.fee)],
+    ...(finite(estimate.round_profit)?[["预计本轮净收益",moneyUSDC(estimate.round_profit)]]:[]),["估算依据",basis]];
+}
+function takeProfitControls(r){
+  if(health.runtime_mode!=="LIVE"||!r.id||r.state==="COMPLETED"||r.force_close)return [];
+  const p=r.projection||{}, order=p.take_profit_order;
+  const confirmed=!p.take_profit_paused&&order?.id&&["OPEN","PARTIALLY_FILLED"].includes(order.state);
+  const actions=[];
+  if(confirmed)actions.push(btn("撤销止盈余量",()=>prepare({action:"session_round_cancel_take_profit",target:r.id})));
+  const enable=r.early_take_profit_action;
+  if(enable==="MIGRATE"||enable==="RESUME")actions.push(btn(enable==="RESUME"?"恢复止盈挂单":"启用提前挂止盈单",
+    ()=>prepare({action:"session_round_early_take_profit",target:r.id})));
+  return actions;
 }
 function freshRoundQuote(at){
   const age=Date.now()-Number(at);
@@ -767,6 +828,8 @@ function renderProjection(p, preview=false, reference=null, receiptOnly=false, r
   figure.dataset.projection=preview?"preview":"running";
   if(validPrice(previewPrice))figure.append(hint("参考卖一 "+asPrice(previewPrice)+" · "+
     when(p.reference_quote_at_ms??p.quote_at_ms)+"。确认后按所选时段重新取价。"));
+  const income=preview||verified&&round?.state!=="COMPLETED"?estimatedExitDetails(p.estimated_exit,p,preview):[];
+  if(preview&&income.length)figure.append(detail(income));
   figure.append(renderFlightProjection(p,round,preview));
   const curve=el("details","projection-curve",el("summary","","保本与止盈曲线"),
     el("div","legend",el("span","","含费保本价"),el("span","","目标卖价")));
@@ -845,7 +908,8 @@ function renderProjection(p, preview=false, reference=null, receiptOnly=false, r
     metrics.push(["当前含费保本价",verified?asPrice(p.break_even):"待核对"],
       ["当前目标卖价",verified?asPrice(p.target):"待核对"],
       ["下一档买价",next&&validPrice(next.price)?stage(next.index)+" · "+asPrice(next.price):verified?"—":"待核对"]);
-    if(verified&&validPrice(p.locked_exit_price))metrics.push(["已挂卖单限价",asPrice(p.locked_exit_price)]);
+    metrics.push(...takeProfitDetails(p),...income);
+    if(!p.take_profit_order&&verified&&validPrice(p.locked_exit_price))metrics.push(["已挂卖单限价",asPrice(p.locked_exit_price)]);
     if(validPrice(bid)){
       if(validPrice(p.break_even))metrics.push(["保本价距现价",distanceTo(p.break_even,bid)]);
     }
@@ -897,7 +961,7 @@ function strategyEditor(){
     el("p","hero-value",decimal(roundBuyBudget(form)),el("small","","USDC")),
     hint(parallel?"确认后锁定首个合资格卖一。资金与交易规则核对通过后，合资格买入限价单按整组排队。":
       "每档触发时才使用该档预算。"),
-    hint("止盈卖出本轮实际买到的股份。"));
+    hint("买入结束且对账通过后，在首个合资格时段按目标限价挂出本轮剩余股数。"));
   const projected=el("div","");preview.append(projected);
   if(a){const params={...form};
     void api("round-preview?"+new URLSearchParams(params)).then(v=>{
@@ -914,7 +978,7 @@ function roundCard(r){
   if(r.projection)card.append(renderProjection(p,false,null,false,r));
   else card.append(hint("档位数据待核实"));
   const verified=p.accounting_verified===true;
-  card.append(detail([...roundDispatchDetails(r),
+  card.append(detail([...roundDispatchDetails(r),["止盈挂单时机",takeProfitTiming[r.take_profit_timing??"ON_TOUCH"]],
     ["本轮基准",asPrice(p.anchor??r.anchor)],["锁定时间",when(r.anchor_at_ms)],
     ["本轮持有",verified&&finite(p.qty)?shares(p.qty)+" 股":"待核对"],...roundCostDetails(p),
     ["实际买入费用",verified&&finite(p.buy_fees)?decimal(p.buy_fees)+" USDC":"待核对"],
@@ -927,6 +991,7 @@ function roundCard(r){
   if(!["COMPLETED","RECONCILING"].includes(r.state)&&!r.stop_buys)controls.append(btn("停止新增买入",()=>prepare({action:"round_stop",target:r.id})));
   if(health.runtime_mode==="LIVE"&&r.state!=="COMPLETED"&&!r.force_close)
     controls.append(btn("强制平仓",()=>prepare({action:"round_close",target:r.id}),"sell"));
+  controls.append(...takeProfitControls(r));
   card.append(controls);return card;
 }
 const terminalRoundStates=["COMPLETED","FILLED","CANCELED","CANCELLED","REJECTED","EXPIRED"];
@@ -939,11 +1004,14 @@ function showRoundExecution(panel,r,reference=null){
     const levels=Array.isArray(p.levels)?p.levels:[];
     const completedAdds=levels.filter(level=>Number(level.index)>0&&level.status==="FILLED").length;
     content.push(detail([["交易时段",label(r.session)],...roundDispatchDetails(r),
+      ["止盈挂单时机",takeProfitTiming[r.take_profit_timing??"ON_TOUCH"]],
       ["已完成补仓",verified&&levels.length&&finite(r.adds)?completedAdds+" / "+r.adds+" 次":"待核对"],
       ...roundCostDetails(p),["本轮剩余持仓",verified&&finite(p.qty)?shares(p.qty)+" 股":"待核对"],
       ["锁定基准",asPrice(p.anchor??r.anchor)],["下一档预算",verified&&p.next&&finite(p.next.budget)?decimal(p.next.budget)+" USDC":"—"],
       ...(r.state==="COMPLETED"&&finite(r.net_profit)?[["本轮净收益",decimal(r.net_profit)+" USDC"]]:[])]),renderProjection(p,false,reference,true,r));
   }else content.push(hint("执行数据待核实。"));
+  const controls=takeProfitControls(r);
+  if(controls.length)content.push(el("div","actions",...controls));
   const body=$("sheetBody"),offset=body.scrollTop;
   const prior=panel.querySelector(".chart");
   panel.replaceChildren(...content);
@@ -1040,7 +1108,7 @@ function intentRecord(v){
   const round=v.action==="session_round";
   const intentAction=round||operation||!terms.side?label(v.action):label(terms.side);
   const header=el("div","intent-title",el("strong","",symbol?symbol+" · "+intentAction:intentAction),
-    el("span","badge intent-state",orderStates[stage]??label(stage)));
+    el("span","badge intent-state",orderStates[stage]??intentState(v.action,stage)));
   const metrics=el("dl","intent-metrics");
   const add=(title,value)=>{if(value!=null&&value!=="")metrics.append(orderMetric(title,value));};
   if(session||kind)add(round?"交易时段":"委托方式",[session==="MARKET_OPEN"?"盘中":session&&label(session),kind&&label(kind)].filter(Boolean).join(" · "));
@@ -1062,6 +1130,13 @@ function intentRecord(v){
     if(progress?.next&&finite(progress.next.price))add("下一档买价",orderPrice(progress.next.price)+
       (finite(progress.next.budget)?" · "+moneyUSDC(progress.next.budget):""));
     if(finite(progress?.target))add("当前目标卖价",orderPrice(progress.target));
+    for(const [title,value] of takeProfitDetails(progress))add(title,value);
+    if(result.state==="COMPLETED"&&finite(result.net_profit))add("本轮实际净收益",moneyUSDC(result.net_profit));
+    else{
+      const simulated=["READY","PREVIEW_ONLY"].includes(v.state);
+      const view=simulated?pre.projection:progress;
+      for(const [title,value] of estimatedExitDetails(view?.estimated_exit,view,simulated))add(title,value);
+    }
   }else{
     const inclusive=terms.market_total_budget??(v.action==="session_order"?terms.quote_budget:null);
     if(terms.side==="BUY"&&finite(inclusive))add("含费预算",moneyUSDC(inclusive));
@@ -1077,6 +1152,15 @@ function intentRecord(v){
     else if(finite(terms.price))add("每股限价",orderPrice(terms.price));
     else if(finite(terms.offset_pct))add("首盘口定价",Number(terms.offset_pct)===0?"按首个合资格对手价":
       "首个合资格对手价 "+(Number(terms.offset_pct)>0?"+":"")+terms.offset_pct+"%");
+    if(v.action==="session_round_early_take_profit"){
+      add("止盈挂单时机",takeProfitTiming[pre.take_profit_timing]);
+      if(finite(pre.target))add("止盈目标价",orderPrice(pre.target));
+      for(const [title,value] of takeProfitDetails(result.projection))add(title,value);
+      if(result.state!=="COMPLETED"){
+        const view=v.state==="READY"?pre:result.projection;
+        for(const [title,value] of estimatedExitDetails(view?.estimated_exit,view))add(title,value);
+      }
+    }
     const target=context.target_trading_date??context.target_date??pre.target_trading_date;
     if(target)add("目标交易日",target+"（美东）");
     const fills=v.fills?.filter(fill=>!terms.side||fill.side===terms.side);
@@ -1127,21 +1211,30 @@ async function readIntentSnapshots(intents){
 function orderRecord(record){
   const r=record, p=r.request||r.request_payload||r, key=r.id??r.schedule_id??r.executor_id;
   const state=r.state??r.status??r.orderStatus;
+  const roundId=p.round_id??r.round_id, side=r.side??p.side;
+  const terminal=["FILLED","CANCELED","CANCELLED","COMPLETED","EXPIRED","REJECTED"].includes(state);
+  const strategySell=orderKind==="session-orders"&&roundId&&side==="SELL";
+  const confirmed=strategySell&&r.exchange_order_id&&(
+    ["OPEN","PARTIALLY_FILLED"].includes(state)||terminal&&r.accounting_verified===true);
+  const badge=strategySell&&!confirmed&&!terminal?(
+    ["SUBMITTING","UNKNOWN","RECONCILING","CANCEL_PENDING"].includes(state)?takeProfitStates.PENDING_RECONCILIATION:takeProfitStates.WAITING
+  ):label(state);
   const total=r.quantity??r.qty??r.totalQty??r.originalQty??r.amount??p.shares,
         filled=r.cumulative_base??r.executedQty??r.cumQty??r.filledQty;
-  const pairs=[["状态",label(state)],["委托股数",shares(total)],["累计已成",shares(filled)],
-    ["剩余股数",finite(total)&&finite(filled)?shares(Math.max(0,Number(total)-Number(filled))):"—"]];
+  const pairs=[["状态",badge]];
+  if(!strategySell||confirmed)pairs.push(["委托股数",shares(total)],["累计已成",shares(filled)],
+    ["剩余股数",finite(total)&&finite(filled)?shares(Math.max(0,Number(total)-Number(filled))):"—"]);
   if(orderKind==="trades")pairs.splice(1,3,["本笔成交",shares(r.quantity??r.qty??r.executedQty??r.filledQty)+" 股"],
     ["成交费用",text(r.commission??r.fee??r.fees)+" "+(r.commissionAsset??r.feeAsset??"")]);
-  pairs.push(["每股价格",asPrice(r.locked_price??r.price??r.avgFilledPrice??r.filledPrice??r.limitPrice)],["订单编号",r.orderId??r.exchange_order_id??key]);
+  if(!strategySell||confirmed)pairs.push(["每股价格",asPrice(r.locked_price??r.price??r.avgFilledPrice??r.filledPrice??r.limitPrice)]);
+  pairs.push(["订单编号",r.orderId??r.exchange_order_id??key]);
   if(r.executionId||r.tradeId)pairs.push(["成交编号",r.executionId??r.tradeId]);
-  const roundId=p.round_id??r.round_id;
   if(roundId)pairs.push(["策略编号",roundId]);
   if(r.target_trading_date||r.target_session)pairs.push(["预计激活",r.target_trading_date??r.target_session]);
   if(r.tradingSession||p.session)pairs.push(["交易时段",label(r.tradingSession??p.session)]);
   if(r.created_at||r.executionAt||r.time)pairs.push(["时间",when(r.executionAt??r.created_at??r.time)]);
-  const card=el("article","receipt",row(el("strong","",text(r.symbol??p.symbol)+" · "+label(r.side??p.side)),el("span","badge",label(state))),detail(pairs));
-  const terminal=["FILLED","CANCELED","CANCELLED","COMPLETED","EXPIRED","REJECTED"].includes(state);
+  const card=el("article","receipt",row(el("strong","",text(r.symbol??p.symbol)+" · "+label(side)),el("span","badge",badge)),detail(pairs));
+  if(strategySell&&r.reason)card.append(hint(r.reason));
   if(!terminal&&key){
     if(orderKind==="session-orders"&&!roundId)card.append(btn("撤销余量",()=>prepare({action:"session_cancel",target:key})));
     if(orderKind==="scheduled")card.append(btn("撤销排队",()=>prepare({action:"cancel_schedule",target:key})));

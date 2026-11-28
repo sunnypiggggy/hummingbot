@@ -46,8 +46,7 @@ RTH_OPEN_PHASES = {"MARKET_OPEN"}
 ORDER_STATE = {
     "NEW": OrderState.OPEN,
     "ACCEPTED": OrderState.OPEN,
-    # The local PAPER venue uses the normalized lifecycle vocabulary while
-    # Binance orderReport uses NEW/ACCEPTED. Both represent the same state.
+    # Normalize lifecycle vocabulary used by order acknowledgements and reports.
     "OPEN": OrderState.OPEN,
     "PARTIALLY_FILLED": OrderState.PARTIALLY_FILLED,
     "FILLED": OrderState.FILLED,

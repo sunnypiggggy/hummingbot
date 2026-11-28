@@ -245,7 +245,6 @@ def test_user_retry_after_failure_advances_request_once_ignores_old_status(tmp_p
 def test_callback_uses_received_time_even_when_handling_crosses_5m_boundary(tmp_path, monkeypatch, entry):
     data = catalog()
     app = harness(tmp_path, data)
-    app.settings.stocks_paper_paused = False
     app.telegram.answer_callback = lambda *args: None
     app.telegram.edit = lambda *args: None
     subject = data["models"]["active"] if entry == "current" else data["models"]["candidate"][0]

@@ -745,7 +745,7 @@ class PostgresManagedLedger:
                     Decimal(positions_mtm) + pending_principal + estimated_notional
                     + pending_fees + fee_reserve > self._quote_total
                 ):
-                    raise LedgerLimitExceeded("paper equity is insufficient for principal and fee reserves")
+                    raise LedgerLimitExceeded("account equity is insufficient for principal and fee reserves")
                 if side == "SELL":
                     owner = source_owner or "unassigned"
                     if owner.startswith(":round:") and (

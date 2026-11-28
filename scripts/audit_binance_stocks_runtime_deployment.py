@@ -78,7 +78,7 @@ def audit(root: Path, package: Path) -> dict:
     health = (inspect.get("State", {}).get("Health") or {}).get("Status")
     if inspect.get("State", {}).get("Status") != "running" or health != "healthy":
         mismatches.append("container:health")
-    if environment.get("BINANCE_STOCKS_RUNTIME_MODE") != "PAPER":
+    if environment.get("BINANCE_STOCKS_RUNTIME_MODE") != "SHADOW":
         mismatches.append("container:runtime_mode")
     if environment.get("BINANCE_STOCKS_LIVE_AUTHORIZED", "").lower() != "false":
         mismatches.append("container:live_authorized")
@@ -90,7 +90,7 @@ def audit(root: Path, package: Path) -> dict:
         "image_files_checked": image_checked,
         "container_image": inspect["Image"],
         "container_status": "running/healthy",
-        "runtime_mode": "PAPER",
+        "runtime_mode": "SHADOW",
         "live_authorized": False,
         "mismatches": 0,
     }

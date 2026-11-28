@@ -92,7 +92,7 @@ class BinanceStocksPositionExecutor(PositionExecutor):
             raise PermissionError("An adopted stock position may only submit SELL orders")
         role = ("open_order_id" if side == TradeType.BUY else
                 "close_order_id" if self.status == RunnableStatus.SHUTTING_DOWN else "take_profit_order_id")
-        token = position_order_context.set((self.config.id, role, self.paper_checkpoint_state()))
+        token = position_order_context.set((self.config.id, role, self.recovery_checkpoint()))
         try:
             return super().place_order(*args, **kwargs)
         finally:
@@ -347,7 +347,7 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         )
         return info
 
-    def paper_checkpoint_state(self):
+    def recovery_checkpoint(self):
         return {
             "status": self.status.name,
             "close_type": self.close_type.name if self.close_type else None,
@@ -375,7 +375,7 @@ class BinanceStocksPositionExecutor(PositionExecutor):
             "current_retries": self._current_retries,
         }
 
-    def restore_paper_checkpoint(self, state):
+    def restore_recovery_checkpoint(self, state):
         def tracked(order_id):
             if not order_id:
                 return None

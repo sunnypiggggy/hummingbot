@@ -1,5 +1,7 @@
 # Binance Stocks Paper Trading
 
+历史说明。当前 Stock Runtime 支持 `SHADOW` 和 `LIVE`，下文记录旧版模拟盘行为。参见 [当前 Runtime 配置](BINANCE_STOCKS_RUNTIME.md)。
+
 `binance-stocks-runtime` 的 `PAPER` 模式使用 Binance Stocks 官方一档 Bid/Ask 行情，
 但订单、成交、资金和持仓全部保存在本地 PostgreSQL。Paper connector 没有 Binance
 下单或撤单网络路径，`BINANCE_STOCKS_LIVE_AUTHORIZED` 必须保持 `false`。

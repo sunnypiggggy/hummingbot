@@ -30,3 +30,16 @@ class StocksRuntimeInstallerTests(TestCase):
             self.assertIn("binance_stocks_credentials", parsed["secrets"])
             env = (root / ".env.control").read_text(encoding="utf-8")
             self.assertEqual(1, env.count("BINANCE_STOCKS_LIVE_AUTHORIZED=false"))
+            self.assertEqual(1, env.count("BINANCE_STOCKS_RUNTIME_MODE=SHADOW"))
+
+    def test_rejects_retired_mode_before_writing_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compose = root / "docker-compose.yml"
+            compose.write_text("services: {}\n", encoding="utf-8")
+            env = root / ".env.control"
+            env.write_text("BINANCE_STOCKS_RUNTIME_MODE=PAPER\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "SHADOW or an authorized LIVE"):
+                install(root)
+            self.assertEqual("services: {}\n", compose.read_text(encoding="utf-8"))
+            self.assertFalse((root / ".deployment-backups").exists())

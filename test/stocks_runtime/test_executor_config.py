@@ -14,9 +14,8 @@ from stocks_runtime.executor_config import (
     build_position_executor_config,
     normalize_executor_config,
 )
-from stocks_runtime.paper_exchange import BinanceStocksPaperExchange
 from stocks_runtime.router import OrderExecutorRequest, PositionExecutorRequest
-from stocks_runtime.settings import StocksRuntimeSettings
+from stocks_runtime.settings import StocksRuntimeSettings, stock_runtime_mode
 
 
 class ExecutorConfigTests(TestCase):
@@ -55,36 +54,41 @@ class ExecutorConfigTests(TestCase):
                 entry_price="200", stop_loss="0.02", time_limit=3600, trailing_activation="0.01",
             )
 
-    def test_paper_accepts_market_data_only_key_but_live_does_not(self):
+    def test_shadow_and_live_require_signed_account_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
             secret = Path(directory) / "stocks.json"
             secret.write_text(json.dumps({"api_key": "market-key", "api_secret": ""}), encoding="utf-8")
             env = {
                 "DATABASE_URL": "postgresql+asyncpg://u:p@db:5432/main",
                 "BINANCE_STOCKS_CREDENTIALS_FILE": str(secret),
-                "BINANCE_STOCKS_RUNTIME_MODE": "PAPER",
+                "STOCKS_API_USERNAME": "user",
+                "STOCKS_API_PASSWORD": "pass",
             }
-            with mock.patch.dict(os.environ, env, clear=False):
-                paper = StocksRuntimeSettings.from_env()
-                self.assertEqual("market-key", paper.read_credentials()["binance_stocks_api_key"])
-                self.assertEqual("", paper.read_credentials()["binance_stocks_api_secret"])
-            env["BINANCE_STOCKS_RUNTIME_MODE"] = "LIVE"
-            env["STOCKS_API_USERNAME"] = "user"
-            env["STOCKS_API_PASSWORD"] = "pass"
-            with mock.patch.dict(os.environ, env, clear=False):
-                live = StocksRuntimeSettings.from_env()
-                with self.assertRaisesRegex(ValueError, "api_secret"):
-                    live.read_credentials()
+            for mode in ("SHADOW", "LIVE"):
+                with self.subTest(mode=mode), mock.patch.dict(os.environ, {**env, "BINANCE_STOCKS_RUNTIME_MODE": mode}, clear=True):
+                    settings = StocksRuntimeSettings.from_env()
+                    with self.assertRaisesRegex(ValueError, "api_secret"):
+                        settings.read_credentials()
+
+    def test_default_shadow_and_retired_mode_fail_closed(self):
+        env = {"DATABASE_URL": "postgresql+asyncpg://u:p@db:5432/main", "STOCKS_API_USERNAME": "u", "STOCKS_API_PASSWORD": "p"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            settings = StocksRuntimeSettings.from_env()
+            self.assertEqual("SHADOW", settings.mode)
+            self.assertFalse(settings.live_authorized)
+            self.assertTrue(settings.database_url.endswith("/hummingbot_stocks_live"))
+        with mock.patch.dict(os.environ, {"BINANCE_STOCKS_RUNTIME_MODE": "PAPER"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "SHADOW or LIVE"):
+                stock_runtime_mode()
 
     def test_non_official_endpoints_require_scenario_mode(self):
         env = {
             "DATABASE_URL": "postgresql+asyncpg://u:p@db:5432/main",
-            "BINANCE_STOCKS_RUNTIME_MODE": "PAPER",
+            "BINANCE_STOCKS_RUNTIME_MODE": "SHADOW",
+            "STOCKS_API_USERNAME": "u",
+            "STOCKS_API_PASSWORD": "p",
             "BINANCE_STOCKS_REST_URL": "http://market:8080",
         }
-        with mock.patch.dict(os.environ, env, clear=False):
+        with mock.patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(ValueError, "SCENARIO_MODE"):
                 StocksRuntimeSettings.from_env()
-
-    def test_paper_cancel_is_synchronous_while_live_connector_remains_async(self):
-        self.assertTrue(BinanceStocksPaperExchange.is_cancel_request_in_exchange_synchronous.fget(None))

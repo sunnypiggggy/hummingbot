@@ -128,7 +128,7 @@ EquityAccountSnapshot(
 5. 权威持仓快照在 30 秒新鲜度内；
 6. SELL 的可用股票数量或 BUY 的可用 USDC 足够。
 
-任何一项失败都会在 HTTP place 之前本地阻止。由于 Binance 当前没有官方股票持仓查询接口，默认 provider 使实盘 BUY/SELL 持续 Fail-Closed；只读行情与 `binance_stocks_paper_trade` 不受影响。
+任何一项失败都会在 HTTP place 之前本地阻止。缺少可核实的持仓和交易权限时，默认 provider 阻止实盘交易。只读行情仍可查询。
 
 未来出现官方持仓接口时，应新增 provider 实现，不修改订单簿、策略或订单生命周期。
 

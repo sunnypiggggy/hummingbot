@@ -4,8 +4,19 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from management_bot.stock_desk import (
-    ACTIONS, ROUND_BUY_DISPATCH, RULES, RULE_OPERATIONS, STATES, number, order_input, rows,
+    ACTIONS, ROUND_BUY_DISPATCH, ROUND_TAKE_PROFIT_TIMING, RULES, RULE_OPERATIONS, STATES,
+    TAKE_PROFIT_CANCEL, TAKE_PROFIT_ENABLE, number, order_input, rows,
 )
+
+
+TAKE_PROFIT_ORDER_STATES = {
+    "WAITING": "等待挂单",
+    "PENDING_RECONCILIATION": "提交待核对",
+    "OPEN": "已挂单",
+    "PARTIALLY_FILLED": "部分成交",
+    "PAUSED": "已暂停",
+    "COMPLETED": "已完成",
+}
 
 
 def intent_page(item):
@@ -106,6 +117,28 @@ def field(row, *keys):
     return next((str(row[k]) for k in keys if row.get(k) is not None), "—")
 
 
+def estimated_exit_lines(evidence, *, simulated=False):
+    estimate = evidence.get("estimated_exit")
+    if not isinstance(estimate, dict) or estimate.get("basis") not in {"TARGET", "ORDER_LIMIT"}:
+        return []
+    try:
+        net, fee = (Decimal(str(estimate.get(key))) for key in ("net", "fee"))
+        profit = Decimal(str(estimate["round_profit"])) if estimate.get("round_profit") is not None else None
+        if not net.is_finite() or not fee.is_finite() or profit is not None and not profit.is_finite():
+            return []
+        order = evidence.get("take_profit_order") or {}
+        remaining = any(Decimal(str(value or 0)) > 0 for value in (evidence.get("sale_net"), order.get("filled_qty")))
+    except (ValueError, ArithmeticError):
+        return []
+    label = "预计剩余卖出到账" if remaining else "预计卖出到账"
+    basis = ("假设可执行买档均按预估成交" if simulated else
+             "按已挂限价" if estimate["basis"] == "ORDER_LIMIT" else "按目标价")
+    fees = f"预计卖出手续费 {fee:,.2f} USDC"
+    if profit is not None:
+        fees += f" · 预计本轮净收益 {profit:,.2f} USDC"
+    return [f"{label} {net:,.2f} USDC（{basis}）", fees]
+
+
 def rule_receipt(item):
     action, p = item["action"], item["payload"]
     result = item["result"] or {}
@@ -114,7 +147,10 @@ def rule_receipt(item):
     key = item["id"]
     session_label = "盘中" if terms.get("session") == "RTH" else "24 小时"
     parallel = terms.get("buy_dispatch") == "PARALLEL_LIMITS"
-    text = [f"{item['mode']} · {ACTIONS[action]} · {STATES[item['state']]}",
+    outcome = "挂单设置已生效" if action == TAKE_PROFIT_ENABLE and item["state"] == "FILLED" else STATES[item["state"]]
+    if action == TAKE_PROFIT_CANCEL and item["state"] == "FILLED":
+        outcome = "原卖单已成交"
+    text = [f"{item['mode']} · {ACTIONS[action]} · {outcome}",
             f"意向 {key} · {terms.get('symbol','—')} · {session_label}"]
     if action in RULE_OPERATIONS:
         text.append("目标编号 "+p["target"])
@@ -125,6 +161,17 @@ def rule_receipt(item):
         text.append(f"本轮待卖股数 {remaining}")
         if item["state"] == "READY":
             text.append("确认后停止补仓，核清本轮挂单，再按合资格盘口限价卖出本轮剩余股数。撤单期间的新成交计入最终股数。")
+    elif action == TAKE_PROFIT_ENABLE:
+        timing = preview.get("take_profit_timing")
+        text.append(f"核实待卖 {field(preview,'shares')} 股 · 目标 {field(preview,'target')} USDC/股")
+        if item["state"] == "READY":
+            text.append("确认后在合资格时段按此轮原止盈条件处理，可能提交实盘限价卖单。")
+            if timing in ROUND_TAKE_PROFIT_TIMING:
+                text.append("挂单时机 " + ROUND_TAKE_PROFIT_TIMING[timing])
+    elif action == TAKE_PROFIT_CANCEL:
+        text.append("止盈委托 " + p["child_id"])
+        if item["state"] == "READY":
+            text.append("确认后撤销该笔止盈余量。核实原单终态后，需再次确认才可恢复挂单。")
     elif "first_drop" in terms:
         if parallel:
             budget = int(terms["first_amount"]) + int(terms["adds"]) * int(terms["add_amount"])
@@ -134,16 +181,22 @@ def rule_receipt(item):
         else:
             text += [f"首个可用卖一锁定后，跌 {terms['first_drop']}% 买 {terms['first_amount']} USDC。",
                      f"此后每跌 {terms['spacing']} 个百分点补 {terms['add_amount']} USDC，最多 {terms['adds']} 次。"]
-        text.append(("扣费后净赚 " + str(terms["take_value"]) + " USDC" if terms["take_mode"]=="NET" else
-                     "较本轮含费均价上涨 "+str(terms["take_value"])+"%")+" 时卖出本轮股数。跨日沿用基准。")
+        text.append("止盈目标 " + ("扣费后净赚 " + str(terms["take_value"]) + " USDC" if terms["take_mode"]=="NET" else
+                     "较本轮含费均价上涨 "+str(terms["take_value"])+"%")+"。跨日沿用基准。")
+        timing = result.get("take_profit_timing") or terms.get("take_profit_timing", "ON_TOUCH")
+        if timing == "AFTER_BUYS":
+            text.append("买入结束且对账通过后，首个合资格时段按目标限价挂出本轮剩余股数，当交易日有效。")
+        else:
+            text.append("有效买一达到止盈目标后，核实本轮余量并提交限价卖单。")
     elif "side" in terms:
         buy=terms["side"]=="BUY"
         text += [("买入 · 含费预算 "+str(terms.get("quote_budget"))+" USDC" if buy else "卖出 "+str(terms.get("shares"))+" 股"),
                  f"首个可用{'卖一' if buy else '买一'} × (1 {int(terms.get('offset_pct',0)):+d}%) · 当交易日有效"]
     if item["state"]=="READY":
-        text += ["确认后锁定首个合资格卖一。资金及交易规则核对通过后，合资格买入限价单按整组排队。"
-                 if parallel and action == "session_round" else "确认后开市查价并依规则提交，缺少有效盘口时等待。",
-                 "确认截止 "+local_time(item["expires"]*1000)]
+        if action in RULES:
+            text.append("确认后锁定首个合资格卖一。资金及交易规则核对通过后，合资格买入限价单按整组排队。"
+                        if parallel and action == "session_round" else "确认后开市查价并依规则提交，缺少有效盘口时等待。")
+        text.append("确认截止 "+local_time(item["expires"]*1000))
     indicative = preview.get("indicative_bid" if terms.get("side") == "SELL" else "indicative_ask")
     if indicative is not None and item["state"] in {"READY","PREVIEW_ONLY"}:
         text.append(f"预检参考 {indicative} USDC/股 · 确认后重新查价")
@@ -158,6 +211,20 @@ def rule_receipt(item):
         if result.get(k) is not None:
             text.append(f"{label} {result[k]}")
     projection = result.get("projection") or {}
+    take_order = projection.get("take_profit_order") or {}
+    if take_order.get("state") in TAKE_PROFIT_ORDER_STATES:
+        text.append("止盈卖单 " + TAKE_PROFIT_ORDER_STATES[take_order["state"]])
+        if take_order["state"] in {"OPEN", "PARTIALLY_FILLED"} and take_order.get("limit_price") is not None:
+            text.append(f"挂单限价 {take_order['limit_price']} USDC/股 · 已成 {field(take_order,'filled_qty')} 股"
+                        f" · 剩余 {field(take_order,'remaining_qty')} 股")
+    if result.get("state") == "COMPLETED" and result.get("net_profit") is not None:
+        text.append(f"本轮实际净收益 {result['net_profit']} USDC")
+    elif action == TAKE_PROFIT_ENABLE and item["state"] == "READY":
+        text.extend(estimated_exit_lines(preview))
+    elif action == "session_round" and item["state"] in {"READY", "PREVIEW_ONLY"}:
+        text.extend(estimated_exit_lines(preview.get("projection") or {}, simulated=True))
+    elif result.get("state") != "COMPLETED":
+        text.extend(estimated_exit_lines(projection))
     if projection.get("accounting_verified") is True and projection.get("buy_cost") is not None:
         text.append(f"本轮含费买入 {projection['buy_cost']} USDC")
         try:
@@ -174,6 +241,11 @@ def rule_receipt(item):
     if result.get("reason"):
         text.append(str(result["reason"])[:300])
     for child in (result.get("children") or [])[-3:]:
+        if child["side"] == "SELL" and (
+            not child.get("exchange_order_id") or child.get("state") not in {"FILLED", "CANCELED", "EXPIRED"}
+            or projection.get("accounting_verified") is not True
+        ):
+            continue
         text.append(f"{child['day']} · {'买入' if child['side']=='BUY' else '卖出'} · "
                     f"限价 {child['price']} · 已成 {child['cumulative_base']} 股 · "
                     f"{child.get('exchange_order_id') or child['id']}")
@@ -190,6 +262,14 @@ def rule_receipt(item):
                 buttons.append([("强制平仓","d:ruleop:round_close:"+key)])
             if result.get("state")=="PAUSED" and not result.get("stop_buys"):
                 buttons.append([("恢复观察","d:ruleop:round_resume:"+key)])
+            if item["mode"] == "LIVE" and not result.get("force_close"):
+                enable = result.get("early_take_profit_action")
+                if enable in {"MIGRATE", "RESUME"}:
+                    buttons.append([("恢复止盈挂单" if enable == "RESUME" else "启用提前挂止盈单",
+                                     "d:ruleop:" + TAKE_PROFIT_ENABLE + ":" + key)])
+                if (not projection.get("take_profit_paused") and take_order.get("id")
+                        and take_order.get("state") in {"OPEN", "PARTIALLY_FILLED"}):
+                    buttons.append([("撤销止盈余量", "d:ruleop:" + TAKE_PROFIT_CANCEL + ":" + key)])
     buttons.append([("查询订单状态","d:view:"+key),("返回意向","d:intents")])
     return "\n".join(text),buttons
 
