@@ -98,7 +98,14 @@ class ManagedLedgerEquityPositionProvider(EquityPositionProvider):
         )
 
     async def register_order(self, **order) -> None:
+        if callable(getattr(self._store, "mark_order_dispatch_started", None)):
+            order["track_dispatch"] = True
         await self._store.register_order(**order)
+
+    async def mark_order_dispatch_started(self, client_order_id: str) -> None:
+        mark = getattr(self._store, "mark_order_dispatch_started", None)
+        if mark is not None:
+            await mark(client_order_id)
 
     async def market_buy_principal_cap(self, executor_id: str) -> Optional[Decimal]:
         reader = getattr(self._store, "market_buy_principal_cap", None)

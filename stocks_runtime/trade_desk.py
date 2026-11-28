@@ -4,6 +4,7 @@ from decimal import Decimal, ROUND_DOWN
 
 from stocks_runtime.account_costs import account_quote_symbol
 from stocks_runtime.executor_config import equity_fee_reserve
+from stocks_runtime.ledger import LedgerUnavailable
 from stocks_runtime.live_account import position_mark
 from stocks_runtime.policy import SAFE_TICKER
 from stocks_runtime.session_orders import (
@@ -100,7 +101,7 @@ async def portfolio(state, seconds, *, include_history=True):
     connector = getattr(state, "stocks_connector", None)
     snapshot = account.current if account else None
     policy, ledger = state.stocks_policy, state.stocks_ledger
-    usage = await ledger.capital_usage(policy.prices)
+    usage = await ledger.capital_usage({}, value_positions=False)
     spend, reserved = spendable(snapshot, usage)
     inventory_known = bool(policy.history and policy.history.ready and not policy.history.external_latched)
     lots = await ledger.managed_position_rows() if snapshot else []
@@ -165,7 +166,12 @@ async def ticket(state, symbol, session, kind, side, offset):
     account = getattr(state, "stocks_live_account", None)
     snapshot = account.current if account else None
     market = await state.stocks_session_orders.snapshot(symbol, session)
-    usage = await ledger.capital_usage(policy.prices)
+    valuation_error = None
+    try:
+        usage = await ledger.capital_usage(policy.prices, value_positions=side == "BUY")
+    except LedgerUnavailable as exc:
+        valuation_error = str(exc)
+        usage = await ledger.capital_usage({}, value_positions=False)
     cash, _ = spendable(snapshot, usage)
     entry = await ledger.whitelist_entry(symbol)
     limits = await ledger.active_limits()
@@ -178,14 +184,16 @@ async def ticket(state, symbol, session, kind, side, offset):
         elif snapshot and policy.history and policy.history.ready and not policy.history.external_latched:
             wallet = next((row for row in snapshot["items"] if row["symbol"] == symbol), None)
             sellable = min(wallet["available"], await ledger.managed_available("unassigned", symbol)) if wallet else ZERO
-    symbol_cap = min(limits.max_symbol_exposure, decimal(entry["max_position_notional"])) if entry else ZERO
-    principal_cap = max(ZERO, min(
-        limits.max_order_notional, symbol_cap - decimal(usage["by_symbol"].get(symbol)),
-        limits.max_managed_exposure - decimal(usage["principal_and_mtm"]),
-    ))
-    equity_room = max(ZERO, decimal(usage["quote_total"]) - decimal(usage["principal_and_mtm"]) - decimal(usage["fee_reserve"]))
-    maximum = (max(ZERO, truncated(min(cash, equity_room, principal_cap + equity_fee_reserve(principal_cap))))
-               if cash is not None and principal_cap > 0 else ZERO)
+    maximum = ZERO
+    if side == "BUY" and valuation_error is None and usage["quote_total"] is not None:
+        symbol_cap = min(limits.max_symbol_exposure, decimal(entry["max_position_notional"])) if entry else ZERO
+        principal_cap = max(ZERO, min(
+            limits.max_order_notional, symbol_cap - decimal(usage["by_symbol"].get(symbol)),
+            limits.max_managed_exposure - decimal(usage["principal_and_mtm"]),
+        ))
+        equity_room = max(ZERO, usage["quote_total"] - usage["principal_and_mtm"] - usage["fee_reserve"])
+        if cash is not None and principal_cap > 0:
+            maximum = max(ZERO, truncated(min(cash, equity_room, principal_cap + equity_fee_reserve(principal_cap))))
 
     if symbol not in policy.symbols:
         blocked = "币安当前未提供此股票的可交易规则"
@@ -197,6 +205,8 @@ async def ticket(state, symbol, session, kind, side, offset):
         blocked = "此标的未开放买入"
     elif side == "BUY" and (cash is None or not policy.new_risk_ready()):
         blocked = "等待资金钱包与成交对账"
+    elif side == "BUY" and (valuation_error is not None or usage["quote_total"] is None):
+        blocked = valuation_error or "等待核实账户权益"
     elif side == "SELL" and sellable is None:
         blocked = "等待核实可卖股数"
     else:

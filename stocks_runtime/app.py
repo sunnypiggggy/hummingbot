@@ -55,7 +55,10 @@ from stocks_runtime.market_calendar import (  # noqa: E402
 from stocks_runtime.executor_config import normalize_executor_config  # noqa: E402
 from stocks_runtime.policy import StocksExecutorPolicy  # noqa: E402
 from stocks_runtime.router import router as stocks_router  # noqa: E402
-from stocks_runtime.whitelist_market_data import refresh_whitelist_quotes  # noqa: E402
+from stocks_runtime.whitelist_market_data import (  # noqa: E402
+    enabled_whitelist_symbols, fresh_quote_mark, refresh_whitelist_quotes,
+)
+from stocks_runtime.whitelist_subscriptions import initial_stream_pairs, request_stream_subscription  # noqa: E402
 from routers import executors as executors_router  # noqa: E402
 from services.accounts_service import AccountsService  # noqa: E402
 from services.executor_service import ExecutorService  # noqa: E402
@@ -107,6 +110,23 @@ def _direct_symbols(market_info: Any) -> set[str]:
         if symbol and item.get("tokenized") is not True and status not in {"DELISTED", "INACTIVE", "UNAVAILABLE"}:
             result.add(symbol)
     return result
+
+
+async def _refresh_whitelist_streams(app, stop: asyncio.Event) -> None:
+    connector = app.state.stocks_connector
+    while not stop.is_set():
+        try:
+            rows = await app.state.stocks_ledger.whitelist_rows()
+            direct_symbols = _direct_symbols(app.state.stocks_market_info)
+            for symbol in enabled_whitelist_symbols(rows, direct_symbols):
+                await request_stream_subscription(connector, symbol)
+            _start_whitelist_order_book_tracker(connector)
+        except Exception as exc:
+            logger.warning("Stocks whitelist stream refresh failed (%s)", type(exc).__name__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
 
 
 def _ensure_master_account_scaffold() -> None:
@@ -179,7 +199,7 @@ async def _refresh_runtime(app, stop: asyncio.Event) -> None:
             trading_date = (
                 connector.market_state_metadata.get("trading_date") if connector is not None else None
             ) or _trading_date(app.state.stocks_market_info)
-            policy.update_market(symbols, prices, trading_date)
+            policy.update_market(symbols, prices, trading_date, price_times=refresh.observed_at)
             await _detect_external_activity(app)
             if not app.state.stocks_reconcile_only:
                 await _synchronize_position_inventory(app)
@@ -308,12 +328,11 @@ def _install_executor_policy(app) -> None:
         pair = str(executor_config.get("trading_pair", ""))
         symbol = pair.rsplit("-", 1)[0].upper()
         if symbol in app.state.stocks_policy.symbols:
+            request_started = time.time()
             quote = await app.state.stocks_read_client.quote(symbol)
-            bid = Decimal(str(quote.get("bidPrice", quote.get("bid", "0"))))
+            mark, timestamp = fresh_quote_mark(quote, request_started)
             ask = Decimal(str(quote.get("askPrice", quote.get("ask", "0"))))
-            executable = ask if ask > 0 else bid
-            if executable > 0:
-                app.state.stocks_policy.prices[symbol] = executable
+            app.state.stocks_policy.update_price(symbol, ask if ask > 0 else mark, timestamp)
         preview = await app.state.stocks_policy.validate_and_reserve(
             executor_config, account_name or "stocks_managed", controller_id
         )
@@ -455,7 +474,7 @@ async def stocks_lifespan(runtime_app):
             default_whitelist.update(
                 eligible_live_buy_additions(_items(market_info), now_ms=time.time_ns() // 1_000_000)
             )
-        whitelist_pairs = [f"{symbol}-USDC" for symbol in sorted(default_whitelist)]
+        whitelist_pairs = await initial_stream_pairs(ledger, default_whitelist, direct_symbols)
         from hummingbot.connector.exchange.binance_stocks.binance_stocks_exchange import BinanceStocksExchange
         from hummingbot.connector.exchange.binance_stocks.binance_stocks_position_provider import (
             ManagedLedgerEquityPositionProvider,
@@ -501,7 +520,6 @@ async def stocks_lifespan(runtime_app):
         _start_whitelist_order_book_tracker(connector)
         runtime_app.state.stocks_last_market_event_timestamp = 0.0
         await _synchronize_market_state(runtime_app, bootstrap=True)
-        await ledger.ensure_whitelist(default_whitelist)
         runtime_app.state.stocks_policy.update_market(direct_symbols, {}, _trading_date(market_info))
         _install_executor_policy(runtime_app)
         runtime_app.state.stocks_async_scheduler = AsyncStocksOrderScheduler(runtime_app)
@@ -520,6 +538,7 @@ async def stocks_lifespan(runtime_app):
         if not settings.reconcile_only:
             executor_service.start()
         tasks.append(asyncio.create_task(_refresh_runtime(runtime_app, stop)))
+        tasks.append(asyncio.create_task(_refresh_whitelist_streams(runtime_app, stop)))
         tasks.append(asyncio.create_task(runtime_app.state.stocks_account_costs.run(stop)))
         if economic_authorized:
             tasks.append(asyncio.create_task(runtime_app.state.stocks_async_scheduler.run(stop)))

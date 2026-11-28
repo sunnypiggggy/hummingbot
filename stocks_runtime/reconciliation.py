@@ -7,6 +7,7 @@ import time
 from decimal import Decimal, ROUND_HALF_UP
 
 from hummingbot.connector.exchange.binance_stocks.binance_stocks_fills import cumulative_fill
+from stocks_runtime.binance_client import BinanceOrderNotFoundError
 from stocks_runtime.ledger import TerminalBuyProof
 
 
@@ -14,6 +15,7 @@ TERMINAL = {"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
 ORDER_STATES = TERMINAL | {"NEW", "ACCEPTED", "PARTIALLY_FILLED"}
 WINDOW_MS = 86_400_000
 OVERLAP_MS = 60_000
+UNSENT_ORDER_GRACE_MS = 120_000
 
 
 class HistoryReconciler:
@@ -73,8 +75,9 @@ class HistoryReconciler:
         async with self.ledger._pool.acquire() as db:
             orders = await db.fetch(f"""
                 SELECT o.client_order_id,o.exchange_order_id,o.symbol,o.side,o.status,
-                    o.requested_base,o.verified_terminal_base,o.order_type,i.executor_type,
-                    i.config->>'round_id' AS round_id
+                    o.requested_base,o.verified_terminal_base,o.order_type,o.dispatch_started,i.executor_type,
+                    i.config->>'round_id' AS round_id,
+                    (EXTRACT(EPOCH FROM o.created_at) * 1000)::bigint AS created_at_ms
                 FROM {self.ledger.SCHEMA}.managed_orders o
                 JOIN {self.ledger.SCHEMA}.executor_intents i USING(executor_id)
             """)
@@ -212,14 +215,41 @@ class HistoryReconciler:
         # The order endpoint can resolve ownership even when placement timed out
         # before the local exchange ID was saved. Query pending intents by their stable client ID.
         details = {}
+        orders_by_client = {
+            row["clientOrderId"]: row["orderId"]
+            for row in orders
+            if isinstance(row, dict) and row.get("clientOrderId") and row.get("orderId")
+        }
+        missing = {}
         for known in by_client.values():
             if known["status"] not in TERMINAL and not known["exchange_order_id"]:
-                detail = await client.order_detail(client_order_id=known["client_order_id"])
-                details[detail["orderId"]] = detail
+                cid = known["client_order_id"]
+                try:
+                    detail = await client.order_detail(client_order_id=cid)
+                    details[detail["orderId"]] = detail
+                except BinanceOrderNotFoundError:
+                    matched_oid = orders_by_client.get(cid)
+                    if matched_oid:
+                        detail = await client.order_detail(order_id=matched_oid)
+                        details[detail["orderId"]] = detail
+                        continue
+                    missing[cid] = known
         order_ids = set(details)
         order_ids.update(row["orderId"] for row in trades)
         order_ids.update(row["orderId"] for row in orders if row["orderId"] in by_exchange)
         order_ids.update(oid for oid, row in by_exchange.items() if row["status"] not in TERMINAL)
+        # History may omit clientOrderId. Signed detail can still match a report
+        # found through its exchange ID, even if the client-ID lookup missed it.
+        unresolved_symbols = {
+            (row["symbol"], row["side"]) for row in missing.values() if row.get("dispatch_started") is not False
+        }
+        if unresolved_symbols:
+            order_ids.update(row["orderId"] for row in orders
+                             if (row.get("symbol"), row.get("side")) in unresolved_symbols)
+            if any(now - (row.get("created_at_ms") or now) >= UNSENT_ORDER_GRACE_MS
+                   for row in missing.values() if row.get("dispatch_started") is not False):
+                order_ids.update(row["orderId"] for row in await client.open_orders()
+                                 if (row.get("symbol"), row.get("side")) in unresolved_symbols)
         ownership = {}
         managed = []
         for order_id in order_ids:
@@ -232,6 +262,7 @@ class HistoryReconciler:
                 if status not in ORDER_STATES:
                     raise ValueError("unrecognized managed equity order status")
                 managed.append((order_id, detail, known, status, cumulative_fill(detail)))
+                missing.pop(known["client_order_id"], None)
             ownership[order_id] = "managed" if known else "external"
         evidence = []
         for trade in trades:
@@ -256,11 +287,25 @@ class HistoryReconciler:
                 cumulative_base=base, cumulative_quote=quote, cumulative_fee=fee, status=status,
                 **arguments,
             )
+        unresolved = False
+        for cid, known in missing.items():
+            if known.get("dispatch_started") is not False:
+                # A missing signed lookup, even after the grace window, cannot
+                # establish whether a request that may have been sent was accepted.
+                unresolved = True
+            elif now - known["created_at_ms"] >= UNSENT_ORDER_GRACE_MS:
+                await self.ledger.record_cumulative_fill(
+                    client_order_id=cid, exchange_order_id=None, cumulative_base=Decimal(0),
+                    cumulative_quote=Decimal(0), cumulative_fee=Decimal(0), status="REJECTED",
+                    unsubmitted_observed_ms=now,
+                )
+        if unresolved:
+            return await self._commit(evidence, end, now, unresolved=True)
         return await self._commit(evidence, end, now)
 
-    async def _commit(self, evidence, end, now):
+    async def _commit(self, evidence, end, now, *, unresolved=False):
         schema = self.ledger.SCHEMA
-        status = "READY" if end == now else "CATCHING_UP"
+        status = "UNKNOWN" if unresolved else ("READY" if end == now else "CATCHING_UP")
         async with self.ledger._pool.acquire() as db, db.transaction():
             for row in evidence:
                 # Replays must carry exactly the same economic and ownership evidence.

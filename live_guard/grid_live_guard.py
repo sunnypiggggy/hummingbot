@@ -6,12 +6,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
@@ -37,6 +38,7 @@ from ethbtc_forced_exit_contract import (
 )
 from risk_recovery import (
     EMERGENCY_ESCALATION_SECONDS,
+    EXIT_CRITICAL_SECONDS,
     EXITING,
     PORTFOLIO_COOLDOWN_SECONDS,
     REQUIRED_HEALTHY_CYCLES,
@@ -103,6 +105,7 @@ def _read_retry_session(*, retry_total: int = 2) -> requests.Session:
     return read_retry_session(retry_total=retry_total)
 BINANCE_API = OFFICIAL_BINANCE_API
 SCALE = Decimal("1000000")
+EXIT_TAKEOVER_SECONDS = 60
 
 
 def fill_pnl(
@@ -635,6 +638,17 @@ class Guard:
                 )
 
     def _emit_notification(self, audit_event: str, details: Dict[str, Any]) -> None:
+        if audit_event == "grid_recoverable_exit_delayed":
+            if not self.shadow:
+                append_event(self.notification_path, build_event(
+                    source="grid-live-guard", strategy="grid", bot=details["bot"],
+                    pair=details["pair"], mechanism=details["mechanism"], transition="EXIT_DELAY",
+                    severity="warning", phase_from=EXITING, phase_to=EXITING,
+                    reason="退出仍在核对原有订单与成交，尚未接管。",
+                    action="verify_original_exit", correlation_id=details["alert_id"],
+                    details={"exit_progress": {"no_progress_seconds": details["no_progress_seconds"]}},
+                ))
+            return
         if audit_event == "grid_xgboost_risk_gate_transition":
             gate = details.get("gate") if isinstance(details.get("gate"), dict) else {}
             if not details.get("runtime_healthy"):
@@ -1587,6 +1601,116 @@ class Guard:
             self.save()
         return results
 
+    @staticmethod
+    def _exit_book_progress(pair, ledger, exchange, evidence, since, now):
+        """Credit the disappearance of originally owned orders from a later, fresh exchange book."""
+        row = exchange.get("pairs", {}).get(pair, {})
+        stamp = row.get("sampled_at")
+        fingerprint = exchange.get("account_fingerprint")
+        if (exchange.get("schema") != "grid-exchange-orders-v1" or not fingerprint
+                or not isinstance(stamp, (int, float)) or not 0 <= now - stamp <= 30
+                or not isinstance(row.get("orders"), list)):
+            return 0
+        orders = row["orders"]
+        if any(not isinstance(order, dict) or not order.get("clientOrderId")
+               or order.get("symbol") != pair.replace("-", "") for order in orders):
+            return 0
+        ids = {str(order["clientOrderId"]) for order in orders}
+        if "open_ids" not in evidence:
+            evidence.update(open_ids=sorted(ids.intersection(ledger.get("open_order_ids", []))),
+                            book_stamp=stamp, account=fingerprint)
+            return 0
+        if evidence["account"] != fingerprint or stamp <= evidence["book_stamp"] or stamp < since:
+            return 0
+        outstanding = set(evidence["open_ids"])
+        remaining = outstanding & ids
+        evidence.update(open_ids=sorted(remaining), book_stamp=stamp)
+        return stamp if remaining != outstanding else 0
+
+    @staticmethod
+    def _recorded_exit_progress(database, pair, bound, intent, receipts, evidence, now):
+        """A strategy checkpoint and its original SQLite TradeFill must agree."""
+        order_id = bound["order_id"]
+        seen = evidence.setdefault("verified_trades", {})
+        rows = []
+        for trade in intent.get("applied_trade_ids", []):
+            key = canonical_sha256({"pair": pair, "order_id": order_id, "trade_id": str(trade)})
+            receipt = receipts.get(key) or {}
+            if (key not in seen and receipt.get("trade_id") == str(trade) and receipt.get("order_id") == order_id
+                    and receipt.get("pair") == pair and receipt.get("side") == "SELL"):
+                rows.append((key, receipt))
+        if not rows:
+            return 0
+        at = 0
+        try:
+            with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                for key, receipt in rows:
+                    fills = db.execute(
+                        'SELECT timestamp,amount,price,config_file_path FROM TradeFill WHERE market=? AND strategy=? '
+                        'AND symbol=? AND order_id=? AND exchange_trade_id=? AND trade_type=? AND order_type=?',
+                        ("binance", "walk_forward_portfolio_grid_live", pair, order_id, receipt["trade_id"], "SELL", "MARKET"),
+                    ).fetchall()
+                    if len(fills) != 1:
+                        continue
+                    stamp, raw_amount, raw_price, config = fills[0]
+                    stamp = float(stamp) / 1000
+                    qty, price = Decimal(str(raw_amount)) / SCALE, Decimal(str(raw_price)) / SCALE
+                    if (Path(str(config)).stem == database.stem and float(bound["submitted"]) - 1 <= stamp <= now + 5
+                            and 0 < qty <= bound["requested"] and qty == Decimal(str(receipt["amount"]))
+                            and price > 0 and price == Decimal(str(receipt["price"]))):
+                        seen[key] = True
+                        at = max(at, min(stamp, now))
+        except (OSError, sqlite3.Error, TypeError, ValueError, ArithmeticError, KeyError):
+            pass  # An unavailable SQLite row is not evidence; the exchange can still prove progress.
+        return at
+
+    def _original_exit_progress(self, database, pair, state, runtime, evidence, now, *, portfolio):
+        """Return the time of newly verified economic progress on the original MARKET SELL."""
+        intent = (runtime.get("flatten_intents") or {}).get(pair) or {}
+        episode = {"pair": pair, **{k: state.get(k) for k in ("triggered_at", "mechanism", "scope")}}
+        expected = hashlib.sha256(json.dumps(episode, sort_keys=True, default=str).encode()).hexdigest()
+        if not intent or (not portfolio and intent.get("episode_id") != expected) or pair not in (runtime.get("pending_flatten") or ()):
+            return 0
+        at = 0
+        try:
+            # Another pair's submission can be pending or legacy. It must not qualify or
+            # disqualify this pair's evidence. The post-stop accounting still verifies all pairs.
+            bound = native_intent_bindings({**runtime, "pending_flatten": [pair]}, now=now)[pair]
+            order_id = bound["order_id"]
+            at = self._recorded_exit_progress(database, pair, bound, intent, runtime.get("exit_fill_receipts") or {}, evidence, now)
+            if self.emergency_exchange is None:
+                return at
+            order = self.emergency_exchange.order_by_client_id(pair, order_id)
+            if (not isinstance(order, dict) or order.get("clientOrderId") != order_id
+                    or order.get("symbol") != pair.replace("-", "") or order.get("side") != "SELL"
+                    or order.get("type") != "MARKET" or not order.get("orderId")
+                    or (intent.get("exchange_order_id") and str(order["orderId"]) != str(intent["exchange_order_id"]))):
+                return at
+            created, updated = float(order["time"]) / 1000, float(order["updateTime"]) / 1000
+            qty, executed = Decimal(str(order["origQty"])), Decimal(str(order["executedQty"]))
+            status = order["status"]
+            if (not float(bound["submitted"]) - 1 <= created <= updated <= now + 5
+                    or not 0 < qty <= bound["requested"] or not 0 <= executed <= qty
+                    or status not in {"NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
+                    or (status == "FILLED" and executed != qty)):
+                return at
+            if not evidence.get("accepted") and status in {"NEW", "PARTIALLY_FILLED", "FILLED"}:
+                evidence["accepted"] = True
+                at = max(at, created)
+            amounts = evidence.setdefault("executed_by_order", {})
+            if executed > Decimal(str(amounts.get(order_id, "0"))):
+                amounts[order_id] = str(executed)
+                at = max(at, updated)
+            # A verified terminal state changes the reconciliation stage once per pair
+            # per episode. Repeated refused/zero-fill replacement orders earn no time.
+            if not evidence.get("terminal") and status in {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"}:
+                evidence["terminal"] = True
+                at = max(at, updated)
+            return min(now, at)
+        except (KeyError, TypeError, ValueError, ArithmeticError, OSError, RuntimeError, requests.RequestException):
+            # Missing/unverified evidence never refreshes the deadline or authorizes a sale.
+            return at
+
     def _stuck_recoverable_exit(self, snapshot: dict) -> tuple[bool, str]:
         if not snapshot.get("database"):
             return False, "runtime database absent"
@@ -1595,14 +1719,99 @@ class Guard:
             return False, "runtime state absent"
         runtime = json.loads(runtime_state_path.read_text(encoding="utf-8"))
         now = time.time()
-        states = list(runtime.get("pair_recovery", {}).items())
-        states.append(("PORTFOLIO", runtime.get("portfolio_recovery", {})))
-        for pair, state in states:
-            if state.get("phase") != EXITING:
+        tick = time.monotonic()
+        previous_tick = getattr(self, "_exit_watch_tick", None)
+        self._exit_watch_tick = (now, tick)
+        portfolio = PORTFOLIOS["FDUSD"]
+        states = {pair: runtime.get("pair_recovery", {}).get(pair, {}) for pair in portfolio.pairs}
+        states["PORTFOLIO"] = runtime.get("portfolio_recovery", {})
+        watches = self.state.setdefault("recoverable_exit_observations", {})
+        for name in list(watches):
+            if states.get(name, {}).get("phase") != EXITING:
+                del watches[name]
+        if not any(s.get("phase") == EXITING for s in states.values()):
+            return False, "no stuck recoverable exit"
+        try:
+            exchange = json.loads(runtime_state_path.with_name("grid_exchange_order_snapshot.json").read_text(encoding="utf-8"))
+            if not isinstance(exchange, dict):
+                exchange = {}
+        except (OSError, ValueError):
+            exchange = {}
+        due = []
+        for scope, recovery in states.items():
+            if recovery.get("phase") != EXITING:
                 continue
-            age = now - float(state.get("triggered_at") or now)
-            if age >= EMERGENCY_ESCALATION_SECONDS:
-                return True, f"recoverable {pair} exit remained incomplete for {age:.1f}s"
+            identity = {k: recovery.get(k) for k in ("triggered_at", "mechanism", "scope")}
+            watch = watches.get(scope)
+            if not watch or watch.get("episode") != identity:
+                trigger = recovery.get("triggered_at")
+                valid = type(trigger) in (int, float) and math.isfinite(trigger) and 0 < trigger <= now
+                # An old/legacy checkpoint without our observation history cannot prove a
+                # minute of inactivity. A newly seen, just-triggered episode has a known start.
+                start = trigger if valid and now - trigger <= EMERGENCY_ESCALATION_SECONDS else now
+                watch = watches[scope] = {"episode": identity, "last_progress_at": start,
+                                         "last_seen_at": now, "pairs": {}, "warned": False}
+            trigger = recovery.get("triggered_at")
+            verify_episode = type(trigger) in (int, float) and 0 < trigger <= now - EMERGENCY_ESCALATION_SECONDS
+            previous = watch["last_seen_at"]
+            if previous != now and (previous_tick is None or previous_tick[0] != previous
+                    or now < previous or abs((now - previous) - (tick - previous_tick[1])) > 2):
+                # Do not credit unobserved process downtime or jumps in wall time.
+                # Long, actually observed intervals on a steady clock still count.
+                elapsed = max(0, min(EXIT_TAKEOVER_SECONDS, previous - watch["last_progress_at"]))
+                watch["last_progress_at"] = now - elapsed
+            watch["last_seen_at"] = now
+            for pair in portfolio.pairs if scope == "PORTFOLIO" else (scope,):
+                evidence = watch["pairs"].setdefault(pair, {})
+                at = self._exit_book_progress(pair, runtime.get("ledgers", {}).get(pair, {}),
+                                              exchange, evidence, watch["last_progress_at"], now)
+                verifying = verify_episode or now - watch["last_progress_at"] >= EMERGENCY_ESCALATION_SECONDS
+                if verifying:
+                    at = max(at, self._original_exit_progress(Path(snapshot["database"]), pair, recovery, runtime,
+                                                              evidence, now, portfolio=scope == "PORTFOLIO"))
+                if at > watch["last_progress_at"]:
+                    watch.update(last_progress_at=at, warned=False)
+            elapsed = now - watch["last_progress_at"]
+            watch["status"] = ("takeover_due" if elapsed >= EXIT_TAKEOVER_SECONDS else
+                               "delayed" if elapsed >= EXIT_CRITICAL_SECONDS else
+                               "verifying" if verifying else "observing")
+            if elapsed >= EXIT_CRITICAL_SECONDS and not watch["warned"]:
+                try:
+                    self.audit("grid_recoverable_exit_delayed", bot=portfolio.bot_name,
+                               pair=scope, mechanism=identity["mechanism"] or "infrastructure_integrity_breaker",
+                               alert_id=canonical_sha256([scope, identity, watch["last_progress_at"]]),
+                               no_progress_seconds=round(elapsed, 3))
+                except (OSError, ValueError, TypeError) as exc:
+                    LOG.warning("Grid exit delay notification failed for %s: %s", scope, type(exc).__name__)
+                watch["warned"] = True
+            if elapsed >= EXIT_TAKEOVER_SECONDS:
+                due.append((scope, elapsed))
+        if due:
+            # Exchange/SQLite reads may overlap the native writer's completion. Do not
+            # latch a finished or replaced episode on the strength of our earlier copy.
+            latest = json.loads(runtime_state_path.read_text(encoding="utf-8"))
+            for scope, elapsed in due:
+                current = (latest.get("portfolio_recovery", {}) if scope == "PORTFOLIO"
+                           else latest.get("pair_recovery", {}).get(scope, {}))
+                if current.get("phase") == EXITING and all(
+                    current.get(k) == v for k, v in watches[scope]["episode"].items()
+                ):
+                    # Recheck an original order or fill that appeared during the read.
+                    # A changed request/heartbeat alone cannot hold off intervention.
+                    watch = watches[scope]
+                    for pair in portfolio.pairs if scope == "PORTFOLIO" else (scope,):
+                        old = (runtime.get("flatten_intents") or {}).get(pair) or {}
+                        new = (latest.get("flatten_intents") or {}).get(pair) or {}
+                        if any(new.get(k) != old.get(k) for k in ("order_id", "applied_trade_ids")):
+                            at = self._original_exit_progress(Path(snapshot["database"]), pair, current, latest,
+                                                              watch["pairs"][pair], now, portfolio=scope == "PORTFOLIO")
+                            if at > watch["last_progress_at"]:
+                                watch.update(last_progress_at=at, warned=False)
+                    elapsed = now - watch["last_progress_at"]
+                    if elapsed < EXIT_TAKEOVER_SECONDS:
+                        watch["status"] = "verifying"
+                        continue
+                    return True, f"recoverable {scope} exit remained incomplete for {elapsed:.1f}s"
         return False, "no stuck recoverable exit"
 
     def _effective_order_status(self, snapshot: dict) -> dict[str, dict[str, Any]]:

@@ -13,6 +13,7 @@ from stocks_runtime.adoption import recovery_state, wallet_evidence
 class LiveAdoptionTests(IsolatedAsyncioTestCase):
     async def test_pending_exit_waits_through_close_and_services_an_open_reprice(self):
         executor = object.__new__(BinanceStocksPositionExecutor)
+        executor._managed_store = Mock(return_value=None)
         executor._open_order = executor._take_profit_limit_order = executor._close_order = None
         executor.close_type = CloseType.TIME_LIMIT
         executor._current_retries = 0

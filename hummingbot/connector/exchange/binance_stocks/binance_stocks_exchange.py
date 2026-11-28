@@ -537,6 +537,8 @@ class BinanceStocksExchange(ExchangePyBase):
             )
         if session_market is not None:
             self._check_session_dispatch(payload)
+        if isinstance(self._position_provider, ManagedLedgerEquityPositionProvider):
+            await self._position_provider.mark_order_dispatch_started(order_id)
         try:
             response = await self._api_post(
                 path_url=CONSTANTS.ORDER_PLACE_PATH_URL,
@@ -611,7 +613,7 @@ class BinanceStocksExchange(ExchangePyBase):
                 and self._market_phase not in CONSTANTS.EXTENDED_OPEN_PHASES):
             raise PermissionError("Binance Stocks EXTENDED limit order requested outside an eligible session")
         status = self._trading_status.get(symbol, "UNKNOWN")
-        if status not in {"TRADING", "ACTIVE", "NORMAL"} and not (session_market and status == "TRADING_RESUMED"):
+        if status not in CONSTANTS.ACTIVE_TRADING_STATUSES:
             raise PermissionError(f"Binance Stocks {symbol} trading status is {status}")
         tradability = self._tradability.get(symbol, "NONE")
         allowed = {"BOTH", "BUY_SELL", "ALL", side.name}

@@ -1,5 +1,6 @@
 import unittest
 from decimal import Decimal
+from unittest.mock import patch
 
 from stocks_runtime.whitelist_market_data import (
     enabled_whitelist_symbols,
@@ -76,6 +77,23 @@ class WhitelistMarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("SPY", result.errors)
         self.assertEqual([{"symbol": "AAPL", "bidPrice": "100", "askPrice": "102"}], connector.events)
         self.assertEqual({"AAPL-USDC": Decimal("101")}, market_data.prices)
+
+    async def test_positive_stale_quotes_are_not_marks(self):
+        client = FakeClient()
+
+        async def expired(symbol):
+            return {"symbol": symbol, "bidPrice": "100", "askPrice": "102", "T": 1_785_000_000_000}
+
+        client.quote = expired
+        connector = FakeConnector()
+        with patch("stocks_runtime.whitelist_market_data.time.time", return_value=1_785_000_120):
+            result = await refresh_whitelist_quotes(
+                client=client, ledger=FakeLedger(), available_symbols={"AAPL"}, connector=connector,
+            )
+        self.assertEqual({}, result.prices)
+        self.assertEqual({}, result.observed_at)
+        self.assertIn("stale", result.errors["AAPL"])
+        self.assertEqual([], connector.events)
 
 
 if __name__ == "__main__":

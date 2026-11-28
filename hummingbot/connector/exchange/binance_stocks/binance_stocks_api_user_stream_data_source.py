@@ -33,6 +33,7 @@ class BinanceStocksAPIUserStreamDataSource(UserStreamTrackerDataSource):
         self._listen_key_initialized_event = asyncio.Event()
         self._manage_listen_key_task: Optional[asyncio.Task] = None
         self._last_listen_key_refresh = 0.0
+        self._ws_assistant: Optional[WSAssistant] = None
 
     async def _get_listen_key(self, listen_key: Optional[str] = None) -> str:
         assistant = await self._api_factory.get_rest_assistant()
@@ -47,7 +48,7 @@ class BinanceStocksAPIUserStreamDataSource(UserStreamTrackerDataSource):
         payload = extract_payload(response)
         key = payload.get("listenKey") if isinstance(payload, dict) else None
         if not key:
-            raise IOError(f"Binance Stocks listenKey response is invalid: {response}")
+            raise IOError("Binance Stocks listenKey response is invalid")
         return str(key)
 
     async def _manage_listen_key_loop(self):
@@ -68,6 +69,13 @@ class BinanceStocksAPIUserStreamDataSource(UserStreamTrackerDataSource):
         except Exception:
             self._current_listen_key = None
             self._listen_key_initialized_event.clear()
+            websocket = self._ws_assistant
+            self._ws_assistant = None
+            if websocket is not None:
+                try:
+                    await websocket.disconnect()
+                except Exception:
+                    pass
             raise
 
     async def _ensure_listen_key_task(self):
@@ -76,12 +84,27 @@ class BinanceStocksAPIUserStreamDataSource(UserStreamTrackerDataSource):
 
     async def _connected_websocket_assistant(self) -> WSAssistant:
         await self._ensure_listen_key_task()
-        await self._listen_key_initialized_event.wait()
+        if self._current_listen_key is None:
+            initialized = asyncio.create_task(self._listen_key_initialized_event.wait())
+            try:
+                await asyncio.wait(
+                    (initialized, self._manage_listen_key_task), return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                initialized.cancel()
+                await asyncio.gather(initialized, return_exceptions=True)
+        listen_key = self._current_listen_key
+        if listen_key is None:
+            raise IOError("Binance Stocks listenKey initialization failed")
         websocket = await self._api_factory.get_ws_assistant()
         await websocket.connect(
-            ws_url=f"{CONSTANTS.WS_URL}/ws/{self._current_listen_key}@orderReport",
+            ws_url=f"{CONSTANTS.WS_URL}/ws/{listen_key}@orderReport",
             ping_timeout=CONSTANTS.WS_HEARTBEAT_SECONDS,
         )
+        if self._current_listen_key != listen_key:
+            await websocket.disconnect()
+            raise ConnectionError("Binance Stocks listenKey expired while connecting")
+        self._ws_assistant = websocket
         return websocket
 
     async def _subscribe_channels(self, websocket_assistant: WSAssistant):
@@ -95,6 +118,8 @@ class BinanceStocksAPIUserStreamDataSource(UserStreamTrackerDataSource):
             queue.put_nowait(payload)
 
     async def _on_user_stream_interruption(self, websocket_assistant: Optional[WSAssistant]):
+        if websocket_assistant is self._ws_assistant:
+            self._ws_assistant = None
         if websocket_assistant is not None:
             await websocket_assistant.disconnect()
 
@@ -106,6 +131,7 @@ class BinanceStocksAPIUserStreamDataSource(UserStreamTrackerDataSource):
             except asyncio.CancelledError:
                 pass
             self._manage_listen_key_task = None
+        self._ws_assistant = None
         self._current_listen_key = None
         self._listen_key_initialized_event.clear()
         await super().stop()

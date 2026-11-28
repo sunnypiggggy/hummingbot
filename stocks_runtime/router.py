@@ -19,6 +19,7 @@ from stocks_runtime.policy import PolicyViolation
 from stocks_runtime.database_capacity import latest as latest_database_capacity
 from stocks_runtime.session_orders import principal_for
 from stocks_runtime.trade_desk import portfolio, ticket
+from stocks_runtime.whitelist_subscriptions import request_stream_subscription, stream_status
 
 
 router = APIRouter(prefix="/stocks", tags=["Binance Stocks Runtime"], dependencies=[Depends(auth_user)])
@@ -257,7 +258,14 @@ async def markets(request: Request) -> Any:
 
 @router.get("/whitelist")
 async def whitelist(request: Request) -> Dict[str, Any]:
-    return {"items": await request.app.state.stocks_ledger.whitelist_rows()}
+    connector = getattr(request.app.state, "stocks_connector", None)
+    rows = await request.app.state.stocks_ledger.whitelist_rows()
+    return {
+        "items": [
+            dict(row, market_stream_status=stream_status(connector, row["symbol"])) if row["enabled"] else row
+            for row in rows
+        ]
+    }
 
 
 @router.put("/whitelist/{symbol}")
@@ -275,6 +283,10 @@ async def put_whitelist(symbol: str, payload: WhitelistUpdate, request: Request)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except LedgerLimitExceeded as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if payload.enabled:
+        connector = getattr(request.app.state, "stocks_connector", None)
+        status = await request_stream_subscription(connector, symbol)
+        row = dict(row, market_stream_status=status)
     return {"updated": True, "item": row}
 
 
@@ -292,8 +304,8 @@ async def delete_whitelist(symbol: str, request: Request) -> Dict[str, Any]:
 async def limits(request: Request) -> Dict[str, Any]:
     ledger = request.app.state.stocks_ledger
     active = await ledger.active_limits()
-    usage = await ledger.capital_usage(request.app.state.stocks_policy.prices)
     try:
+        usage = await ledger.capital_usage(request.app.state.stocks_policy.prices)
         maximum = await ledger.maximum_settable_capital()
     except LedgerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

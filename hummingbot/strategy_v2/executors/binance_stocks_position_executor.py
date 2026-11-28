@@ -4,10 +4,11 @@ from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 from typing import Optional
 
+from hummingbot.connector.exchange.binance_stocks import binance_stocks_constants as CONSTANTS
 from hummingbot.connector.exchange.binance_stocks.binance_stocks_order_context import position_order_context
 
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
-from hummingbot.core.event.events import OrderCancelledEvent, OrderFilledEvent
+from hummingbot.core.event.events import MarketOrderFailureEvent, OrderCancelledEvent, OrderFilledEvent
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
@@ -61,6 +62,9 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         self._pending_close_type: Optional[CloseType] = None
         self._close_order_extended = False
         self._close_order_submitted_at = 0.0
+        self._cancel_requested_at: dict[str, float] = {}
+        self._restore_requested_at: dict[str, float] = {}
+        self._terminal_events: dict[str, bool] = {}
         self._entry_filled_backup = Decimal("0")
         self._entry_quote_backup = Decimal("0")
         self._exit_filled_backup = Decimal("0")
@@ -150,13 +154,20 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         return self.open_filled_amount == 0 or self.amount_to_close < self.trading_rules.min_order_size
 
     async def control_task(self):
+        if self.status == RunnableStatus.RUNNING:
+            store = self._managed_store()
+            if store is not None:
+                if self._terminal_events:
+                    await self._reconcile_managed_orders(store, terminal_events_only=True)
+                self._live_exit_capacity = await store.live_exit_capacity(
+                    self.config.id, self.config.trading_pair.split("-")[0]
+                ) if self.open_filled_amount else None
+        await super().control_task()
+
+    def _managed_store(self):
         connector = self.connectors[self.config.connector_name]
         store = getattr(getattr(connector, "_position_provider", None), "_store", None)
-        if getattr(store, "SCHEMA", None) == "binance_stocks" and self.open_filled_amount:
-            self._live_exit_capacity = await store.live_exit_capacity(
-                self.config.id, self.config.trading_pair.split("-")[0]
-            )
-        await super().control_task()
+        return store if getattr(store, "SCHEMA", None) == "binance_stocks" else None
 
     def _can_submit_exit(self):
         connector = self.connectors[self.config.connector_name]
@@ -164,7 +175,7 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         return (
             connector.market_phase in {"MARKET_OPEN", "PRE_MARKET", "POST_MARKET"}
             and connector.latest_quote(symbol) is not None
-            and connector._trading_status.get(symbol) in {"TRADING", "ACTIVE", "NORMAL"}
+            and connector._trading_status.get(symbol) in CONSTANTS.ACTIVE_TRADING_STATUSES
             and connector._tradability.get(symbol) in {"BOTH", "BUY_SELL", "ALL", "SELL"}
             and (self._live_exit_capacity is None or self.amount_to_close <= self._live_exit_capacity)
         )
@@ -195,41 +206,160 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         """Cancel only unfilled entry risk; existing protective exits remain active."""
         self._external_entry_frozen = True
         if self._open_order and self._open_order.order and self._open_order.order.is_open:
-            self._strategy.cancel(
-                connector_name=self.config.connector_name,
-                trading_pair=self.config.trading_pair,
-                order_id=self._open_order.order_id,
-            )
+            self.cancel_open_order()
 
     def process_order_filled_event(self, _, market, event: OrderFilledEvent):
         super().process_order_filled_event(_, market, event)
         if self._open_order and event.order_id == self._open_order.order_id and self._first_fill_timestamp is None:
             self._first_fill_timestamp = self._strategy.current_timestamp
 
+    def _record_terminal_order_fills(self, order_id: str) -> None:
+        for attr in ("_open_order", "_close_order", "_take_profit_limit_order"):
+            tracked = getattr(self, attr)
+            if not tracked or tracked.order_id != order_id:
+                continue
+            if tracked.order is None:
+                tracked.order = self.get_in_flight_order(self.config.connector_name, order_id)
+            if tracked.order is not None:
+                self._add_terminal_fills(
+                    attr == "_open_order", tracked.executed_amount_base,
+                    tracked.executed_amount_quote, tracked.cum_fees_quote,
+                )
+            self._cancel_requested_at.pop(order_id, None)
+            return
+
+    def _add_terminal_fills(self, is_entry, base, quote, fee):
+        if is_entry:
+            self._entry_filled_backup += base
+            self._entry_quote_backup += quote
+        else:
+            self._exit_filled_backup += base
+            self._exit_quote_backup += quote
+        self._fees_quote_backup += fee
+
     def process_order_canceled_event(self, _, market, event: OrderCancelledEvent):
-        if self._open_order and event.order_id == self._open_order.order_id and self._open_order.order:
-            filled = self._open_order.order.executed_amount_base
-            if filled > 0:
-                self._entry_filled_backup += filled
-                self._entry_quote_backup += self._open_order.order.executed_amount_quote
-                self._fees_quote_backup += self._open_order.cum_fees_quote
-        if self._close_order and event.order_id == self._close_order.order_id and self._close_order.order:
-            filled = self._close_order.order.executed_amount_base
-            if filled > 0:
-                self._exit_filled_backup += filled
-                self._exit_quote_backup += self._close_order.order.executed_amount_quote
-                self._fees_quote_backup += self._close_order.cum_fees_quote
-        elif (
-            self._take_profit_limit_order
-            and event.order_id == self._take_profit_limit_order.order_id
-            and self._take_profit_limit_order.order
-        ):
-            filled = self._take_profit_limit_order.order.executed_amount_base
-            if filled > 0:
-                self._exit_filled_backup += filled
-                self._exit_quote_backup += self._take_profit_limit_order.order.executed_amount_quote
-                self._fees_quote_backup += self._take_profit_limit_order.cum_fees_quote
+        if self._managed_store() is not None:
+            self._remember_terminal_event(event.order_id, failed=False)
+            return
+        self._record_terminal_order_fills(event.order_id)
         super().process_order_canceled_event(_, market, event)
+
+    def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
+        if self._managed_store() is not None:
+            self._remember_terminal_event(event.order_id, failed=True)
+            return
+        self._record_terminal_order_fills(event.order_id)
+        super().process_order_failed_event(_, market, event)
+
+    def _remember_terminal_event(self, order_id, failed):
+        if any(tracked and tracked.order_id == order_id
+               for tracked in (self._open_order, self._close_order, self._take_profit_limit_order)):
+            self._terminal_events[order_id] = self._terminal_events.get(order_id, False) or failed
+
+    async def _reconcile_managed_orders(self, store, terminal_events_only=False):
+        from stocks_runtime.ledger import TERMINAL_ORDER_STATES
+
+        tracked_orders = {"_open_order": self._open_order, "_close_order": self._close_order,
+                          "_take_profit_limit_order": self._take_profit_limit_order}
+        unresolved = {}
+        for attr, tracked in tracked_orders.items():
+            if tracked is None:
+                continue
+            if tracked.order is None:
+                tracked.order = self.get_in_flight_order(self.config.connector_name, tracked.order_id)
+            if tracked.order_id in self._terminal_events or (
+                    not terminal_events_only and (tracked.order is None or not tracked.order.is_open)):
+                unresolved.setdefault(tracked.order_id, (attr, tracked))
+        if not unresolved:
+            return False
+
+        record = await store.executor_record(self.config.id)
+        if record is None:
+            return True
+        rows = {row["client_order_id"]: row for row in record["orders"]}
+        symbol = self.config.trading_pair.split("-")[0]
+        awaiting_confirmation = False
+        for order_id, (attr, tracked) in unresolved.items():
+            row = rows.get(order_id)
+            is_entry = attr == "_open_order"
+            if row is not None and (row["symbol"] != symbol or row["side"] != ("BUY" if is_entry else "SELL")):
+                awaiting_confirmation = True
+                continue
+            # Registration commits before the network request. A local failure
+            # and an absent row can therefore only represent a pre-submit failure.
+            pre_submit_failure = (
+                row is None and self._terminal_events.get(order_id) is True
+                and not tracked.executed_amount_base and not getattr(tracked.order, "exchange_order_id", None)
+            )
+            if not pre_submit_failure and (row is None or row["status"] not in TERMINAL_ORDER_STATES):
+                if (tracked.order is None and row is not None and row["exchange_order_id"]
+                        and row["status"] in {"NEW", "ACCEPTED", "OPEN", "PARTIALLY_FILLED"}):
+                    await self._restore_working_order(tracked, row)
+                awaiting_confirmation |= (
+                    tracked.order is None or not tracked.order.is_open or order_id in self._terminal_events
+                )
+                continue
+            if row is not None:
+                local_exchange_id = getattr(tracked.order, "exchange_order_id", None)
+                if ((local_exchange_id is not None and row["exchange_order_id"] != local_exchange_id)
+                        or row["cumulative_base"] < tracked.executed_amount_base
+                        or row["cumulative_quote"] < tracked.executed_amount_quote
+                        or row["cumulative_fee"] < tracked.cum_fees_quote):
+                    awaiting_confirmation = True
+                    continue
+                self._add_terminal_fills(
+                    is_entry, row["cumulative_base"], row["cumulative_quote"], row["cumulative_fee"],
+                )
+                if is_entry and row["cumulative_base"] > 0:
+                    self._recovered_entry_frozen = True
+                    if self._first_fill_timestamp is None:
+                        self._first_fill_timestamp = (row["first_fill_at"] or row["created_at"]).timestamp()
+            if self._terminal_events.pop(order_id, False) and attr in {"_open_order", "_close_order"}:
+                self._current_retries += 1
+            for name in tracked_orders:
+                current = getattr(self, name)
+                if current is not None and current.order_id == order_id:
+                    setattr(self, name, None)
+            self._cancel_requested_at.pop(order_id, None)
+            self._restore_requested_at.pop(order_id, None)
+        return awaiting_confirmation
+
+    async def _restore_working_order(self, tracked, row):
+        from stocks_runtime.adoption import track_confirmed_order
+
+        now = self._strategy.current_timestamp
+        previous = self._restore_requested_at.get(tracked.order_id)
+        if previous is not None and now - previous < self.EXIT_REPRICE_SECONDS:
+            return
+        self._restore_requested_at[tracked.order_id] = now
+        connector = self.connectors[self.config.connector_name]
+        try:
+            detail = await connector._request_order_detail(client_order_id=tracked.order_id)
+            tracked.order = await track_confirmed_order(connector, self.config.trading_pair, row, detail)
+        except (IOError, ValueError) as exc:
+            self.logger().warning(
+                "Stock order %s still awaits reconciliation (%s)", tracked.order_id, type(exc).__name__,
+            )
+
+    def _request_cancel(self, tracked):
+        if tracked is None:
+            return
+        now = self._strategy.current_timestamp
+        previous = self._cancel_requested_at.get(tracked.order_id)
+        if previous is not None and now - previous < self.EXIT_REPRICE_SECONDS:
+            return
+        self._cancel_requested_at[tracked.order_id] = now
+        self._strategy.cancel(
+            connector_name=self.config.connector_name,
+            trading_pair=self.config.trading_pair,
+            order_id=tracked.order_id,
+        )
+
+    def cancel_open_order(self):
+        self._request_cancel(self._open_order)
+
+    def cancel_take_profit(self):
+        self._request_cancel(self._take_profit_limit_order)
 
     def place_close_order_and_cancel_open_orders(self, close_type: CloseType, price: Decimal = Decimal("NaN")):
         self.cancel_open_orders()
@@ -277,27 +407,38 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         self._close_order_submitted_at = self._strategy.current_timestamp
 
     async def control_shutdown_process(self):
-        # Waiting for a session, wallet update, or cancel acknowledgement does
-        # not consume an exchange failure retry. Poll an actual working close
-        # even while it is open so an extended-hours limit can be repriced.
-        for tracked in (self._open_order, self._take_profit_limit_order, self._close_order):
-            if tracked and not tracked.order:
-                tracked.order = self.get_in_flight_order(self.config.connector_name, tracked.order_id)
-                if tracked.order is None:
-                    return
-        if any(order and order.order.is_open for order in (self._open_order,self._take_profit_limit_order)):
+        store = self._managed_store()
+        if store is not None:
+            awaiting_confirmation = await self._reconcile_managed_orders(store)
+        else:
+            orders = (self._open_order, self._take_profit_limit_order, self._close_order)
+            for tracked in orders:
+                if tracked and tracked.order is None:
+                    tracked.order = self.get_in_flight_order(self.config.connector_name, tracked.order_id)
+            awaiting_confirmation = any(tracked and tracked.order is None for tracked in orders)
+        if any(order and order.is_open for order in (self._open_order, self._take_profit_limit_order)):
             self.cancel_open_orders()
+            return
+        if awaiting_confirmation:
             return
         close = self._close_order
         if self.close_type == CloseType.POSITION_HOLD:
             if close and close.order.is_open:
-                self._strategy.cancel(self.config.connector_name,self.config.trading_pair,close.order_id)
+                self._request_cancel(close)
             else:
                 self.stop()
             return
         if close and close.order.is_open:
             await self.control_close_order()
             return
+        if store is not None:
+            symbol = self.config.trading_pair.split("-")[0]
+            remaining = await store.managed_lot_total(self.config.id, symbol)
+            if remaining is None and self.amount_to_close > 0:
+                return
+            if remaining is not None:
+                self.synchronize_managed_remaining(remaining)
+            self._live_exit_capacity = await store.live_exit_capacity(self.config.id, symbol)
         if self.open_and_close_volume_match():
             self.stop()
             return
@@ -305,25 +446,29 @@ class BinanceStocksPositionExecutor(PositionExecutor):
             self._exit_filled_backup += close.order.executed_amount_base
             self._exit_quote_backup += close.order.executed_amount_quote
             self._fees_quote_backup += close.cum_fees_quote
+            self._cancel_requested_at.pop(close.order_id, None)
             self._close_order = None
         await self.control_close_order()
 
     async def control_close_order(self):
         connector = self.connectors[self.config.connector_name]
+        symbol = self.config.trading_pair.split("-")[0]
         open_orders = [self._open_order, self._take_profit_limit_order]
         if any(order and order.order and order.order.is_open for order in open_orders):
             self.cancel_open_orders()
             return
         if self._close_order and self._close_order.order and self._close_order.order.is_open:
-            age = self._strategy.current_timestamp - self._close_order_submitted_at
+            now = self._strategy.current_timestamp
+            age = now - self._close_order_submitted_at
             must_switch_to_market = self._close_order_extended and connector.market_phase == "MARKET_OPEN"
-            must_reprice = self._close_order_extended and age >= self.EXIT_REPRICE_SECONDS
+            must_reprice = (
+                self._close_order_extended
+                and connector.market_phase in {"PRE_MARKET", "POST_MARKET"}
+                and connector.latest_quote(symbol) is not None
+                and age >= self.EXIT_REPRICE_SECONDS
+            )
             if must_switch_to_market or must_reprice:
-                self._strategy.cancel(
-                    connector_name=self.config.connector_name,
-                    trading_pair=self.config.trading_pair,
-                    order_id=self._close_order.order_id,
-                )
+                self._request_cancel(self._close_order)
                 return
         if self._close_order is None:
             self._submit_session_appropriate_close()
@@ -373,6 +518,8 @@ class BinanceStocksPositionExecutor(PositionExecutor):
             "exit_only": self._exit_only,
             "external_exit_filled": str(self._external_exit_filled),
             "current_retries": self._current_retries,
+            "cancel_requested_at": self._cancel_requested_at.copy(),
+            "terminal_events": self._terminal_events.copy(),
         }
 
     def restore_recovery_checkpoint(self, state):
@@ -381,7 +528,7 @@ class BinanceStocksPositionExecutor(PositionExecutor):
                 return None
             value = TrackedOrder(order_id=order_id)
             value.order = self.get_in_flight_order(self.config.connector_name, order_id)
-            return value if value.order is not None else None
+            return value
 
         self._open_order = tracked(state.get("open_order_id"))
         self._close_order = tracked(state.get("close_order_id"))
@@ -403,6 +550,12 @@ class BinanceStocksPositionExecutor(PositionExecutor):
         self._exit_only = self._exit_only or bool(state.get("exit_only", False))
         self._external_exit_filled = Decimal(str(state.get("external_exit_filled", "0")))
         self._current_retries = int(state.get("current_retries", 0))
+        ids = {order.order_id for order in (self._open_order, self._close_order, self._take_profit_limit_order)
+               if order is not None}
+        self._cancel_requested_at = {order_id: float(at) for order_id, at in
+                                     (state.get("cancel_requested_at") or {}).items() if order_id in ids}
+        self._terminal_events = {order_id: bool(failed) for order_id, failed in
+                                 (state.get("terminal_events") or {}).items() if order_id in ids}
         status = str(state.get("status", "RUNNING"))
         self._status = RunnableStatus[status] if status in RunnableStatus.__members__ else RunnableStatus.RUNNING
         close_type = state.get("close_type")

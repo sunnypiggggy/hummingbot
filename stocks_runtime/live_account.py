@@ -73,10 +73,14 @@ class LiveStocksAccount:
                 snapshot = await self.client.funding_snapshot()
             except Exception:
                 self.snapshot = self.ledger.funding_snapshot = None
+                self.valuation = None
+                self._publish_balances(None)
                 raise
             self.snapshot = self.ledger.funding_snapshot = snapshot
-            if snapshot["usdc_total"] is not None and snapshot["usdc_available"] is not None:
-                self.ledger.set_quote_balances(snapshot["usdc_total"], snapshot["usdc_available"])
+            previous_marks = self.valuation.marks if self.valuation is not None else {}
+            current = self.current
+            self.valuation = self._value_wallet(current, previous_marks.get)
+            self._publish_balances(current)
             return snapshot
 
     def position_response(self):
@@ -109,34 +113,51 @@ class LiveStocksAccount:
         valuation = self._current_valuation(snapshot, int(time.time() * 1000))
         return valuation.marks if valuation is not None else None
 
-    async def record_equity(self, connector):
-        snapshot = self.current
+    def _value_wallet(self, snapshot, get_mark):
         if snapshot is None or snapshot["usdc_total"] is None:
-            self.valuation = None
-            return
+            return None
+        observed_at = int(time.time() * 1000)
         positions = _wallet_positions(snapshot)
         marks = {}
         market_value = Decimal(0)
         for symbol, quantity in positions.items():
             market_symbol = account_quote_symbol(symbol)
-            mark = marks.get(market_symbol) or position_mark(connector, market_symbol)
-            if mark is None:
-                self.valuation = None
-                return
+            mark = marks.get(market_symbol) or get_mark(market_symbol)
+            if mark is None or not 0 <= observed_at - mark[1] <= self.mark_max_age_ms:
+                return None
             marks[market_symbol] = mark
             market_value += quantity * mark[0]
-        observed_at = int(time.time() * 1000)
-        cash = snapshot["usdc_total"]
-        self.valuation = _EquityValuation(
-            observed_at, snapshot["observed_at_ms"], cash, positions, marks, market_value,
+        return _EquityValuation(
+            observed_at, snapshot["observed_at_ms"], snapshot["usdc_total"], positions, marks, market_value,
         )
-        sample_ms = observed_at // 60_000 * 60_000
+
+    def _publish_balances(self, snapshot):
+        if snapshot is None or snapshot["usdc_total"] is None or snapshot["usdc_available"] is None:
+            self.ledger.set_quote_balances(Decimal(0), Decimal(0), timestamp=0, account_equity=None)
+            return
+        valuation = self.valuation
+        expiry_ms = snapshot["observed_at_ms"] + self.max_age_ms
+        if valuation is not None and valuation.marks:
+            expiry_ms = min(expiry_ms, min(stamp for _, stamp in valuation.marks.values()) + self.mark_max_age_ms)
+        self.ledger.set_quote_balances(
+            snapshot["usdc_total"], snapshot["usdc_available"], timestamp=snapshot["observed_at_ms"] / 1000,
+            account_equity=valuation.cash + valuation.market_value if valuation is not None else None,
+            equity_valid_until=expiry_ms / 1000,
+        )
+
+    async def record_equity(self, connector):
+        snapshot = self.current
+        valuation = self.valuation = self._value_wallet(snapshot, lambda symbol: position_mark(connector, symbol))
+        self._publish_balances(snapshot)
+        if valuation is None:
+            return
+        sample_ms = valuation.observed_at_ms // 60_000 * 60_000
         async with self.ledger._pool.acquire() as connection:
             await connection.execute(
                 f"INSERT INTO {self.ledger.SCHEMA}.account_equity_snapshots "
                 "(sample_ms,wallet_usdc,equity,valuation_basis) VALUES($1,$2,$3,'BID') "
                 "ON CONFLICT (sample_ms) DO NOTHING",
-                sample_ms, cash, cash + market_value,
+                sample_ms, valuation.cash, valuation.cash + valuation.market_value,
             )
 
     async def performance(self, seconds, *, include_history=False, snapshot=None):

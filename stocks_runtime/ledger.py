@@ -6,12 +6,12 @@ import re
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from datetime import datetime
 from typing import Any, Dict, Optional
 
 from hummingbot.connector.exchange.binance_stocks.binance_stocks_position_provider import EquityPosition
-from stocks_runtime.account_costs import LEGACY_EQUITY_LISTINGS
+from stocks_runtime.account_costs import LEGACY_EQUITY_LISTINGS, account_quote_symbol
 from stocks_runtime.executor_config import session_round_owner
 
 
@@ -26,6 +26,7 @@ ACTIVE_INTENT_STATES = {
 }
 TERMINAL_ORDER_STATES = {"FILLED", "CANCELED", "EXPIRED", "REJECTED", "FAILED"}
 LEGACY_WALLET_SYMBOL = {listing: legacy for legacy, listing in LEGACY_EQUITY_LISTINGS.items()}
+_CASH_ONLY_EQUITY = object()
 
 
 def _decode_jsonb_fields(row: Any, *fields: str) -> Optional[Dict[str, Any]]:
@@ -133,9 +134,11 @@ class PostgresManagedLedger:
         self.freshness_seconds = freshness_seconds
         self._pool = None
         self._leader_connection = None
-        self._quote_total = Decimal("0")
+        self._quote_wallet_total = Decimal("0")
+        self._quote_total: Optional[Decimal] = None
         self._quote_available = Decimal("0")
         self._quote_updated_at = 0.0
+        self._equity_valid_until = 0.0
         self.funding_snapshot = None
 
     async def initialize(self) -> None:
@@ -203,6 +206,9 @@ class PostgresManagedLedger:
             )
             await connection.execute(
                 f"ALTER TABLE {self.SCHEMA}.managed_orders ADD COLUMN IF NOT EXISTS verified_terminal_base NUMERIC"
+            )
+            await connection.execute(
+                f"ALTER TABLE {self.SCHEMA}.managed_orders ADD COLUMN IF NOT EXISTS dispatch_started BOOLEAN"
             )
             await connection.execute(
                 f"""
@@ -351,13 +357,27 @@ class PostgresManagedLedger:
             await self._pool.close()
             self._pool = None
 
-    def set_quote_balances(self, total: Decimal, available: Decimal, timestamp: Optional[float] = None) -> None:
-        self._quote_total = Decimal(total)
+    def set_quote_balances(
+        self, total: Decimal, available: Decimal, timestamp: Optional[float] = None, *,
+        account_equity: Optional[Decimal] | object = _CASH_ONLY_EQUITY, equity_valid_until: Optional[float] = None,
+    ) -> None:
+        """Publish cash and marked equity. The default describes an all-cash account."""
+        self._quote_wallet_total = Decimal(total)
         self._quote_available = Decimal(available)
         self._quote_updated_at = timestamp if timestamp is not None else time.time()
+        if account_equity is _CASH_ONLY_EQUITY:
+            account_equity = self._quote_wallet_total
+        self._quote_total = Decimal(account_equity) if account_equity is not None else None
+        self._equity_valid_until = min(
+            self._quote_updated_at + self.freshness_seconds,
+            equity_valid_until if equity_valid_until is not None else float("inf"),
+        )
 
     async def quote_balances(self) -> tuple[Decimal, Decimal]:
-        return self._quote_total, self._quote_available
+        return self._quote_wallet_total, self._quote_available
+
+    def _fresh_account_equity(self) -> Optional[Decimal]:
+        return self._quote_total if self._quote_updated_at <= time.time() <= self._equity_valid_until else None
 
     async def is_fresh(self) -> bool:
         if self._pool is None or time.time() - self._quote_updated_at > self.freshness_seconds:
@@ -495,11 +515,10 @@ class PostgresManagedLedger:
         return self.limits
 
     async def maximum_settable_capital(self) -> Decimal:
-        if time.time() - self._quote_updated_at > self.freshness_seconds:
-            raise LedgerUnavailable("trusted account capital is stale")
-        if self._quote_total <= 0:
+        equity = self._fresh_account_equity()
+        if equity is None or equity <= 0:
             raise LedgerUnavailable("trusted account capital is unavailable")
-        return self._quote_total
+        return equity
 
     async def managed_symbol_exposure(
         self, symbol: str, price: Decimal, exclude_executor_id: Optional[str] = None
@@ -536,13 +555,17 @@ class PostgresManagedLedger:
         return Decimal(value or 0)
 
     async def managed_total(self, owner_id: str, symbol: str) -> Decimal:
+        return await self.managed_lot_total(owner_id, symbol) or Decimal(0)
+
+    async def managed_lot_total(self, owner_id: str, symbol: str) -> Optional[Decimal]:
+        """Distinguish a verified closed lot from missing ownership evidence."""
         async with self._pool.acquire() as connection:
             value = await connection.fetchval(
                 f"SELECT total_base FROM {self.SCHEMA}.inventory_lots WHERE owner_id=$1 AND symbol=$2",
                 owner_id,
                 symbol,
             )
-        return Decimal(value or 0)
+        return Decimal(value) if value is not None else None
 
     async def _wallet_sell_remaining(self, db, symbol, excluded_id=None):
         s = self.SCHEMA
@@ -726,9 +749,8 @@ class PostgresManagedLedger:
                         symbol, list(ACTIVE_INTENT_STATES),
                     ) or 0
                 )
-                if session_order is not None and side == "BUY":
-                    if pending_principal + pending_fees + estimated_notional + fee_reserve > self._quote_available:
-                        raise LedgerLimitExceeded("可用 USDC 不足以冻结本笔预算及费用")
+                if side == "BUY" and pending_principal + pending_fees + estimated_notional + fee_reserve > self._quote_available:
+                    raise LedgerLimitExceeded("可用 USDC 不足以冻结本笔预算及费用")
                 if side == "BUY" and Decimal(positions_mtm) + pending_principal + estimated_notional > limits.max_managed_exposure:
                     raise LedgerLimitExceeded(
                         f"managed exposure would exceed {limits.max_managed_exposure} USDC"
@@ -741,11 +763,13 @@ class PostgresManagedLedger:
                     raise LedgerLimitExceeded(
                         f"managed {symbol} exposure would exceed {effective_symbol_limit} USDC"
                     )
-                if side == "BUY" and (
-                    Decimal(positions_mtm) + pending_principal + estimated_notional
-                    + pending_fees + fee_reserve > self._quote_total
-                ):
-                    raise LedgerLimitExceeded("account equity is insufficient for principal and fee reserves")
+                if side == "BUY":
+                    equity = self._fresh_account_equity()
+                    if equity is None:
+                        raise LedgerUnavailable("等待核实账户权益")
+                    risk = Decimal(positions_mtm) + pending_principal + estimated_notional + pending_fees + fee_reserve
+                    if risk > equity:
+                        raise LedgerLimitExceeded("account equity is insufficient for principal and fee reserves")
                 if side == "SELL":
                     owner = source_owner or "unassigned"
                     if owner.startswith(":round:") and (
@@ -929,6 +953,19 @@ class PostgresManagedLedger:
             )
         return Decimal(value or 0)
 
+    @staticmethod
+    def _require_mark_price(prices: Dict[str, Decimal], symbol: str) -> Decimal:
+        raw = prices.get(symbol)
+        if raw is None:
+            raw = prices.get(account_quote_symbol(symbol))
+        try:
+            mark = Decimal(raw)
+        except (TypeError, InvalidOperation, ValueError) as exc:
+            raise LedgerUnavailable(f"missing fresh mark price for held {symbol}") from exc
+        if not mark.is_finite() or mark <= 0:
+            raise LedgerUnavailable(f"missing fresh mark price for held {symbol}")
+        return mark
+
     async def managed_pnl(self, prices: Dict[str, Decimal]) -> Decimal:
         """Realized + unrealized managed PnL after all USDC fees."""
         async with self._pool.acquire() as connection:
@@ -938,9 +975,13 @@ class PostgresManagedLedger:
             )
         pnl = Decimal("0")
         for row in rows:
-            mark = Decimal(prices.get(str(row["symbol"]), 0))
+            total_base = Decimal(row["total_base"])
             pnl += Decimal(row["realized_pnl_quote"])
-            pnl += Decimal(row["total_base"]) * mark - Decimal(row["cost_quote"])
+            if total_base > 0:
+                mark = self._require_mark_price(prices, str(row["symbol"]))
+                pnl += total_base * mark - Decimal(row["cost_quote"])
+            else:
+                pnl -= Decimal(row["cost_quote"])
             pnl -= Decimal(row["fees_quote"])
         return pnl
 
@@ -970,20 +1011,20 @@ class PostgresManagedLedger:
                 exclude_executor_id,
             )
         mtm = sum(
-            (Decimal(row["total"]) * Decimal(prices.get(str(row["symbol"]), 0)) for row in lots),
+            (Decimal(row["total"]) * self._require_mark_price(prices, str(row["symbol"])) for row in lots),
             Decimal("0"),
         )
         return mtm + Decimal(pending or 0)
 
     async def capital_usage(
-        self, prices: Dict[str, Decimal], exclude_executor_id: Optional[str] = None
+        self, prices: Dict[str, Decimal], exclude_executor_id: Optional[str] = None, *, value_positions: bool = True,
     ) -> Dict[str, Any]:
         """Return principal/MTM and fees separately for limits and funding checks."""
         async with self._pool.acquire() as connection:
             lots = await connection.fetch(
                 f"SELECT symbol,SUM(total_base) AS total FROM {self.SCHEMA}.inventory_lots "
                 "GROUP BY symbol HAVING SUM(total_base)>0"
-            )
+            ) if value_positions else ()
             pending = await connection.fetch(
                 f"""
                 SELECT i.symbol,
@@ -1005,7 +1046,7 @@ class PostgresManagedLedger:
         positions = Decimal("0")
         for row in lots:
             symbol = str(row["symbol"])
-            value = Decimal(row["total"]) * Decimal(prices.get(symbol, 0))
+            value = Decimal(row["total"]) * self._require_mark_price(prices, symbol)
             positions += value
             by_symbol[symbol] = by_symbol.get(symbol, Decimal("0")) + value
             positions_by_symbol[symbol] = value
@@ -1018,13 +1059,13 @@ class PostgresManagedLedger:
             fee_reserve += Decimal(row["fees"] or 0)
             by_symbol[symbol] = by_symbol.get(symbol, Decimal("0")) + principal
         return {
-            "positions_mtm": positions,
+            "positions_mtm": positions if value_positions else None,
             "pending_buy_principal": pending_principal,
             "fee_reserve": fee_reserve,
-            "principal_and_mtm": positions + pending_principal,
+            "principal_and_mtm": positions + pending_principal if value_positions else None,
             "by_symbol": by_symbol,
             "positions_by_symbol": positions_by_symbol,
-            "quote_total": self._quote_total,
+            "quote_total": self._fresh_account_equity(),
             "quote_available": self._quote_available,
         }
 
@@ -1057,12 +1098,13 @@ class PostgresManagedLedger:
 
     async def _finish_session_order(self, db, key, status, reason=None):
         row = await db.fetchrow(f"""SELECT s.client_order_id,s.state,o.status AS venue_status,
-            o.exchange_order_id FROM {self.SCHEMA}.session_orders s
+            o.exchange_order_id,o.dispatch_started FROM {self.SCHEMA}.session_orders s
             LEFT JOIN {self.SCHEMA}.managed_orders o USING(client_order_id) WHERE s.id=$1 FOR UPDATE OF s""", key)
         if row is None or row["state"] in TERMINAL_ORDER_STATES:
             return
+        locally_rejected = status == "REJECTED" and row["dispatch_started"] is False
         if row["venue_status"] is not None and (
-            row["venue_status"] != status or not row["exchange_order_id"]
+            row["venue_status"] != status or (not row["exchange_order_id"] and not locally_rejected)
         ):
             raise LedgerConflict("订单已登记，必须先核实交易所终态")
         if status not in {"CANCELED", "REJECTED", "FILLED", "EXPIRED"}:
@@ -1287,13 +1329,15 @@ class PostgresManagedLedger:
                 await connection.execute(
                     f"""
                     UPDATE {self.SCHEMA}.executor_intents SET
-                      status=$2,
+                      status=CASE WHEN release_requested IS NULL AND status=ANY($6::text[])
+                                  THEN $2 ELSE status END,
                       config=COALESCE($3::jsonb,config),
                       requested_base=COALESCE($4,requested_base),
                       estimated_notional=COALESCE($5,estimated_notional),updated_at=now()
                     WHERE executor_id=$1
                     """,
                     row["executor_id"], intent_status, config_json, requested_shares, estimated_notional,
+                    list(ACTIVE_INTENT_STATES),
                 )
                 return _decode_jsonb_fields(
                     await connection.fetchrow(
@@ -1304,15 +1348,47 @@ class PostgresManagedLedger:
                 )
 
     async def terminalize_schedule(self, schedule_id: str, status: str, reason: str) -> Optional[Dict[str, Any]]:
-        row = await self.scheduled_record(schedule_id)
-        if row is None:
-            return None
-        if str(row["status"]) in {"CANCELED", "EXPIRED", "REJECTED", "FAILED", "ACTIVE"}:
-            return row
-        await self.release_intent(str(row["executor_id"]), status)
-        return await self.transition_schedule(
-            schedule_id, status, expected=set(SCHEDULED_INTENT_STATES), reason=reason
-        )
+        async with self._pool.acquire() as connection:
+            async with connection.transaction():
+                await connection.execute("SELECT pg_advisory_xact_lock($1)", self.TX_LOCK_ID)
+                row = await connection.fetchrow(
+                    f"SELECT * FROM {self.SCHEMA}.scheduled_executors WHERE schedule_id=$1 FOR UPDATE",
+                    schedule_id,
+                )
+                if row is None:
+                    return None
+                if str(row["status"]) in {"CANCELED", "EXPIRED", "REJECTED", "FAILED", "ACTIVE"}:
+                    return _decode_jsonb_fields(row, "request_payload", "executor_config")
+                executor_id = str(row["executor_id"])
+                intent = await connection.fetchrow(
+                    f"SELECT * FROM {self.SCHEMA}.executor_intents WHERE executor_id=$1 FOR UPDATE",
+                    executor_id,
+                )
+                if self.SCHEMA == "binance_stocks" and await connection.fetchval(
+                    f"""SELECT EXISTS(SELECT 1 FROM {self.SCHEMA}.managed_orders WHERE executor_id=$1)""",
+                    executor_id,
+                ):
+                    # Registration and terminalization share this lock. If a
+                    # child won the race, only its executor can cancel it.
+                    return dict(_decode_jsonb_fields(row, "request_payload", "executor_config"), executor_active=True)
+                if intent is not None and intent["status"] in ACTIVE_INTENT_STATES:
+                    await self._finish_intent(connection, intent, status)
+                await connection.execute(
+                    f"""
+                    UPDATE {self.SCHEMA}.scheduled_executors SET
+                      status=$2,last_block_reason=COALESCE($3,last_block_reason),
+                      terminal_at=now(),version=version+1,updated_at=now()
+                    WHERE schedule_id=$1
+                    """,
+                    schedule_id, status, reason,
+                )
+                return _decode_jsonb_fields(
+                    await connection.fetchrow(
+                        f"SELECT * FROM {self.SCHEMA}.scheduled_executors WHERE schedule_id=$1", schedule_id
+                    ),
+                    "request_payload",
+                    "executor_config",
+                )
 
     async def is_managed_order(self, client_order_id: str) -> bool:
         async with self._pool.acquire() as connection:
@@ -1354,6 +1430,7 @@ class PostgresManagedLedger:
         requested_base: Decimal,
         order_type: str,
         quote_notional: Optional[Decimal] = None,
+        track_dispatch: bool = False,
     ) -> None:
         if not client_order_id.startswith(self.order_prefix):
             raise LedgerConflict("connector generated an order outside the dedicated Stocks namespace")
@@ -1397,8 +1474,8 @@ class PostgresManagedLedger:
             await connection.execute(
                 f"""
                 INSERT INTO {self.SCHEMA}.managed_orders
-                (client_order_id, executor_id, symbol, side, order_type, requested_base)
-                VALUES($1,$2,$3,$4,$5,$6)
+                (client_order_id, executor_id, symbol, side, order_type, requested_base, dispatch_started)
+                VALUES($1,$2,$3,$4,$5,$6,$7)
                 ON CONFLICT(client_order_id) DO UPDATE SET updated_at=now()
                 """,
                 client_order_id,
@@ -1407,6 +1484,7 @@ class PostgresManagedLedger:
                 side.upper(),
                 order_type,
                 Decimal(requested_base),
+                False if track_dispatch else None,
             )
             if self.SCHEMA == "binance_stocks" and side == "SELL" and not intent["source_owner"]:
                 await connection.execute(
@@ -1491,6 +1569,17 @@ class PostgresManagedLedger:
               FROM {s}.inventory_lots WHERE symbol=$2""", owner, symbol, observed)
             return min(free, row["owned_available"]) if total >= row["assigned"] and not row["pending"] else Decimal(0)
 
+    async def mark_order_dispatch_started(self, client_order_id: str) -> None:
+        """Claim the registered client ID before any economic request can leave the connector."""
+        async with self._pool.acquire() as connection:
+            updated = await connection.execute(f"""
+                UPDATE {self.SCHEMA}.managed_orders SET dispatch_started=TRUE,updated_at=now()
+                WHERE client_order_id=$1 AND dispatch_started IS FALSE AND status='PENDING'
+                  AND exchange_order_id IS NULL
+            """, client_order_id)
+        if updated != "UPDATE 1":
+            raise LedgerConflict("Stock order dispatch is already claimed or no longer pending")
+
     async def bind_exchange_order(self, client_order_id: str, exchange_order_id: str) -> None:
         async with self._pool.acquire() as connection:
             updated = await connection.execute(
@@ -1509,12 +1598,13 @@ class PostgresManagedLedger:
         self,
         *,
         client_order_id: str,
-        exchange_order_id: str,
+        exchange_order_id: Optional[str],
         cumulative_base: Decimal,
         cumulative_quote: Decimal,
         cumulative_fee: Decimal,
         status: str,
         terminal_buy_proof: Optional[TerminalBuyProof] = None,
+        unsubmitted_observed_ms: Optional[int] = None,
     ) -> None:
         async with self._pool.acquire() as connection:
             async with connection.transaction():
@@ -1525,6 +1615,19 @@ class PostgresManagedLedger:
                 )
                 if order is None:
                     raise LedgerConflict(f"fill for unmanaged Stocks order {client_order_id}")
+                locally_unsubmitted = unsubmitted_observed_ms is not None
+                if locally_unsubmitted:
+                    if (exchange_order_id is not None or status != "REJECTED" or terminal_buy_proof is not None
+                            or order["dispatch_started"] is not False or order["exchange_order_id"]
+                            or any((cumulative_base, cumulative_quote, cumulative_fee, order["cumulative_base"],
+                                    order["cumulative_quote"], order["cumulative_fee"]))):
+                        raise LedgerConflict("Cannot release a stock order that may have been dispatched")
+                    if order["status"] == "REJECTED":
+                        return
+                    if order["status"] != "PENDING":
+                        raise LedgerConflict("Unsubmitted stock order is no longer pending")
+                elif not exchange_order_id:
+                    raise LedgerConflict("A trade receipt must identify its exchange order")
                 if order["exchange_order_id"] and str(order["exchange_order_id"]) != str(exchange_order_id):
                     raise LedgerConflict("Exchange order ID does not match registered stock order")
                 status = str(status).upper()
@@ -1576,7 +1679,7 @@ class PostgresManagedLedger:
                     raise LedgerConflict("24H 固定股数委托的成交金额或终态数量无法核对")
                 wallet_sell = (order["side"] == "SELL"
                                and _decode_jsonb_fields(intent, "config")["config"].get("wallet_sell") is True)
-                if wallet_sell:
+                if wallet_sell and not locally_unsubmitted:
                     await self._record_wallet_sell(connection, order, Decimal(cumulative_base),
                                                    Decimal(cumulative_fee), delta_quote)
                 elif delta_base > 0:
@@ -1670,7 +1773,17 @@ class PostgresManagedLedger:
                     Decimal(cumulative_fee),
                     status,
                 )
-                if terminal_buy_proof is not None:
+                if locally_unsubmitted:
+                    await connection.execute(f"""
+                        INSERT INTO {self.SCHEMA}.audit_events(event_id,event_type,severity,payload)
+                        VALUES('unsent-order-not-found:' || $1, 'UNSENT_MANAGED_ORDER_NOT_FOUND', 'INFO',
+                            jsonb_build_object('clientOrderId',$1::text,'symbol',$2::text,'side',$3::text,
+                                'time',$4::bigint,'reason','dispatch_not_started'))
+                        ON CONFLICT DO NOTHING
+                    """, client_order_id, order["symbol"], order["side"], unsubmitted_observed_ms)
+                if locally_unsubmitted and intent["executor_type"] == "session_limit":
+                    await self._finish_session_order(connection, intent["executor_id"], "REJECTED", "原委托未送出")
+                elif terminal_buy_proof is not None:
                     await self._finish_session_order(connection, intent["executor_id"], "FILLED")
                 elif (intent.get("release_requested") and intent["status"] in ACTIVE_INTENT_STATES
                         and status in TERMINAL_ORDER_STATES):
@@ -1814,7 +1927,7 @@ class PostgresManagedLedger:
                 symbol: {"total": str(position.total), "available": str(position.available)}
                 for symbol, position in positions.items()
             },
-            "quote_total": str(self._quote_total),
+            "quote_total": str(self._quote_wallet_total),
             "quote_available": str(self._quote_available),
             "fresh": await self.is_fresh(),
         }

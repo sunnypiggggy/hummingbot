@@ -149,6 +149,81 @@ def test_overlapping_legacy_and_grid_paths_rejected_before_model_load(tmp_path, 
     assert result.value.code == 2 and not path.exists()
 
 
+@pytest.fixture
+def revisable_model(monkeypatch):
+    market = pd.DataFrame({"volume": [10., 10., 10.]}, index=[CLOSE - HOUR, CLOSE, CLOSE + HOUR])
+    model = live.FrozenSignal.__new__(live.FrozenSignal)
+    model.release_sha256 = RELEASE
+    model.seed = model.market = market.iloc[:1].copy()
+    model.manifest = {"models": {name: {"fold": 1, "thresholds": {}} for name in ("weak", "backstop")},
+                      "policy": {}}
+    model.history = model.frozen_history = {
+        name: pd.DataFrame({"score": [0.1], "fold": [1]}, index=model.seed.index)
+        for name in ("weak", "backstop")
+    }
+
+    def state(_market, weak, _backstop, _policy):
+        return pd.DataFrame({"grid": weak.score.ge(.5), "dca": weak.score.ge(.5)})
+
+    monkeypatch.setattr(live, "decision_path", state)
+    monkeypatch.setattr(live, "persistence_features", lambda frame: frame)
+    monkeypatch.setattr(live, "btc_features", lambda frame: frame)
+    model._score = lambda _name, matrix, times: matrix.loc[times, "volume"] / 100
+    model.state = state(model.market, model.history["weak"], None, None)
+    return model, market
+
+
+def test_late_candle_correction_rebuilds_future_without_replacing_active_signal(revisable_model):
+    model, market = revisable_model
+    provisional = market.copy()
+    provisional.at[CLOSE, "volume"] = 60
+    model._fetch = lambda start, stop: provisional.loc[start:stop]
+    clock = Clock(CLOSE + 1)
+    publisher = live.SignalPublisher(model, True, clock)
+    publisher.prepare()
+    assert publisher.snapshots()[1]["next_signal"]["risk_off"] == {"grid": True, "dca": True}
+    clock.now = CLOSE + DELAY
+    active, _ = publisher.snapshots()
+    assert active["signal_ts"] == CLOSE and active["risk_off"]["grid"] is True
+
+    calls = []
+
+    def fetch(start, stop):
+        calls.append((start, stop))
+        return market.loc[start:stop]
+
+    model._fetch = fetch
+    clock.now = CLOSE + HOUR + 3
+    publisher.prepare()
+    legacy, grid = publisher.snapshots()
+    assert calls == [(CLOSE, CLOSE + HOUR), (CLOSE - HOUR, CLOSE + HOUR)]
+    assert legacy == {**active, "generated_at": clock.now}
+    assert grid["next_signal"]["risk_off"] == {"grid": False, "dca": False}
+    pd.testing.assert_frame_equal(model.market, market)
+    assert model.history["weak"].loc[CLOSE, "score"] == 0.1
+    clock.now = CLOSE + HOUR + DELAY
+    assert publisher.snapshots()[0]["signal_ts"] == CLOSE + HOUR
+    assert publisher.snapshots()[0]["healthy"] is True
+
+
+def test_correction_cannot_replace_signed_seed_and_failed_rebuild_leaves_cache_intact(revisable_model):
+    model, market = revisable_model
+    original = market.copy()
+    original.at[CLOSE, "volume"] = 60
+    model._fetch = lambda start, stop: original.loc[start:stop]
+    model.advance(CLOSE)
+    previous_market, previous_state = model.market, model.state
+    conflicting = market.copy()
+    conflicting.at[CLOSE - HOUR, "volume"] = 20
+    model._fetch = lambda start, stop: conflicting.loc[start:stop]
+
+    with pytest.raises(live.CandleOverlapError) as exc:
+        model.advance(CLOSE + HOUR)
+    assert exc.value.close_ts == CLOSE - HOUR
+    assert model.market is previous_market and model.state is previous_state
+    assert model.decision(CLOSE)["risk_off"]["grid"] is True
+
+
 def test_frozen_incremental_scores_match_release_and_preserve_order(monkeypatch):
     root = ROOT / "results/backtests/v23_btc_persistence_20261122/live_liquidation_release"
     if not (root / "manifest.json").is_file():

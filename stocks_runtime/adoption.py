@@ -359,27 +359,32 @@ class LiveAdoptions:
 
 
 async def _track_confirmed_order(app, connector, pair, row):
+    detail = await app.state.stocks_read_client.order_detail(client_order_id=row["client_order_id"])
+    return await track_confirmed_order(connector, pair, row, detail)
+
+
+async def track_confirmed_order(connector, pair, row, detail):
     from hummingbot.connector.exchange.binance_stocks.binance_stocks_constants import ORDER_STATE
     from hummingbot.core.data_type.common import OrderType, TradeType
     from hummingbot.core.data_type.in_flight_order import InFlightOrder
 
     cid = row["client_order_id"]
-    detail = await app.state.stocks_read_client.order_detail(client_order_id=cid)
     oid = row["exchange_order_id"]
+    status = detail.get("orderStatus", detail.get("status"))
     if (
         not oid
         or detail.get("orderId") != oid
         or detail.get("clientOrderId") != cid
         or detail.get("side") != row["side"]
         or detail.get("symbol") != row["symbol"]
-        or detail.get("status") not in {"NEW", "ACCEPTED", "PARTIALLY_FILLED"}
+        or status not in {"NEW", "ACCEPTED", "OPEN", "PARTIALLY_FILLED"}
     ):
         raise ValueError("Existing stock order has not reached a confirmed open state")
     if cid in connector.in_flight_orders:
         tracked = connector.in_flight_orders[cid]
         if tracked.exchange_order_id != oid or tracked.trading_pair != pair:
             raise ValueError("Tracked stock order identity mismatch")
-        return
+        return tracked
     price = decimal_value(detail.get("price"), positive=True) if row["order_type"] == "LIMIT" else Decimal("NaN")
     tracked = InFlightOrder(
         client_order_id=cid,
@@ -390,13 +395,19 @@ async def _track_confirmed_order(app, connector, pair, row):
         price=price,
         amount=row["requested_base"],
         creation_timestamp=row["created_at"].timestamp(),
-        initial_state=ORDER_STATE[detail["status"]],
+        initial_state=ORDER_STATE[status],
     )
     # Seed the connector's counters from signed cumulative fills. This writes
     # only confirmed deltas in the idempotent ledger, with no exchange request.
     for update in await connector._trade_updates_from_detail(tracked, detail):
         tracked.update_with_trade_update(update)
+    existing = connector.in_flight_orders.get(cid)
+    if existing is not None:
+        if existing.exchange_order_id != oid or existing.trading_pair != pair:
+            raise ValueError("Tracked stock order identity mismatch")
+        return existing
     connector._order_tracker.start_tracking_order(tracked)
+    return tracked
 
 
 def recovery_state(record, orders):
@@ -503,7 +514,8 @@ async def start_or_resume_adopted(app, record):
         ("close_order_id", "_close_order"),
         ("take_profit_order_id", "_take_profit_limit_order"),
     ):
-        if role in pending and getattr(executor, attr) is None:
+        tracked = getattr(executor, attr)
+        if role in pending and (tracked is None or tracked.order is None):
             raise ValueError("Confirmed working order could not be attached to executor")
     executor.synchronize_managed_remaining(await manager.ledger.managed_total(executor_id, symbol))
     await manager.mark_recovery(executor_id, "ACTIVE")

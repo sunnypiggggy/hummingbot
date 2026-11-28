@@ -5,7 +5,7 @@ import pytest
 
 from scripts.dca_live_common import base_fee_correction, trade_pnl_from_rows
 from live_guard.dca_live_report import row_metrics
-from live_guard.telegram_notifications import _format_inventory_impact
+from live_guard.telegram_notifications import build_event, format_event
 
 
 def fill(side="BUY", token="ETH", fee="0.00000720"):
@@ -42,7 +42,15 @@ def test_legacy_rows_are_not_guessed_and_invalid_evidence_is_rejected():
         base_fee_correction((*fill()[:5], "broken", "ETH-USDT"))
 
 
-def test_deficit_message_does_not_claim_normal_trading():
-    text = _format_inventory_impact({"ownership_deficit": "0.00000552", "runtime": {"trading_normal": True}})
+def test_deficit_message_reports_the_restricted_action():
+    event = build_event(
+        source="test", strategy="account", bot="shared-binance-spot", pair="BTC-USDT",
+        mechanism="account_inventory", transition="INVENTORY_OWNERSHIP_DEFICIT",
+        reason="confirmed_strategy_ownership_exceeds_exchange_balance", severity="warning",
+        action="fail_closed_no_liquidation", correlation_id="fee-related-deficit",
+        details={"ownership_deficit": "0.00000552", "runtime": {"trading_normal": False}},
+    )
+    text = format_event(event)
+    assert "差额 0.00000552 BTC" in text
+    assert "暂停这项余额卖出" in text
     assert "交易正常" not in text
-    assert "禁止按此账本执行无归属清仓" in text

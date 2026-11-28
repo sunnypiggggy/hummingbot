@@ -159,6 +159,10 @@ class PairLedger:
     open_order_ids: set[str] = field(default_factory=set)
     peak_equity: Decimal = Decimal("0")
     episode_equity_baseline: Decimal = Decimal("0")
+    episode_base_baseline: Decimal = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.episode_base_baseline = self.initial_base
 
     @classmethod
     def create(cls, trading_pair: str, initial_base: Decimal) -> "PairLedger":
@@ -188,7 +192,7 @@ class PairLedger:
             if initial_base > 0
             else Decimal("0")
         )
-        return cls(
+        ledger = cls(
             trading_pair=str(payload["trading_pair"]),
             initial_quote=initial_quote,
             initial_base=initial_base,
@@ -208,6 +212,14 @@ class PairLedger:
                 budget_for_pair(str(payload["trading_pair"])).pair_budget,
             ))),
         )
+        # Older checkpoints establish the signed startup amount only. Current
+        # holdings can include ordinary Grid fills long after the last reentry.
+        if "episode_base_baseline" in payload:
+            baseline = Decimal(str(payload["episode_base_baseline"]))
+            if not baseline.is_finite() or baseline < 0:
+                raise ValueError("invalid Grid episode base baseline")
+            ledger.episode_base_baseline = baseline
+        return ledger
 
     def equity(self, price: Decimal) -> Decimal:
         return self.quote + self.base * price
@@ -234,7 +246,7 @@ class PairLedger:
         self.fees_quote += fee_quote
 
     def inventory_delta(self) -> Decimal:
-        return self.base - self.initial_base
+        return self.base - self.episode_base_baseline
 
     def average_base_cost(self) -> Decimal:
         if self.base <= 0:

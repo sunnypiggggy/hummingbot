@@ -311,7 +311,8 @@ class SessionOrders:
     async def get(self, key):
         async with self.ledger._pool.acquire() as db:
             row = await db.fetchrow(f"""SELECT s.*,o.client_order_id AS registered_id,o.exchange_order_id,
-                o.status AS venue_status,o.cumulative_base,o.cumulative_quote,o.cumulative_fee,o.verified_terminal_base
+                o.status AS venue_status,o.cumulative_base,o.cumulative_quote,o.cumulative_fee,
+                o.verified_terminal_base,o.dispatch_started
                 FROM {self.table} s LEFT JOIN {self.ledger.SCHEMA}.managed_orders o
                 ON s.client_order_id=o.client_order_id WHERE s.id=$1""", key)
         if not row:
@@ -319,7 +320,9 @@ class SessionOrders:
         result = dict(row)
         if isinstance(result["request"], str):
             result["request"] = json.loads(result["request"])
-        locally_unsent = not result["registered_id"] and result["state"] in TERMINAL
+        locally_unsent = ((not result["registered_id"] and result["state"] in TERMINAL)
+                          or (result["state"] == result["venue_status"] == "REJECTED"
+                              and result["dispatch_started"] is False and not result["exchange_order_id"]))
         verified = bool(result["exchange_order_id"] and
                         result["venue_status"] in TERMINAL | {"NEW", "ACCEPTED", "PARTIALLY_FILLED"})
         if verified and result["venue_status"] == "FILLED":

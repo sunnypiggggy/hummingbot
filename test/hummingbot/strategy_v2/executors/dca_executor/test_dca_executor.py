@@ -1,7 +1,7 @@
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from test.logger_mixin_for_test import LoggerMixinForTest
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
@@ -38,6 +38,14 @@ class TestDCAExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         strategy.cancel.return_value = None
         connector = MagicMock(spec=ExchangePyBase)
         type(connector).trading_rules = PropertyMock(return_value={"ETH-USDT": TradingRule(trading_pair="ETH-USDT")})
+        def quantize(pair, amount):
+            step = connector.trading_rules[pair].min_base_amount_increment
+            with localcontext() as context:
+                context.prec = 80
+                return (amount // step) * step
+        connector.quantize_order_amount.side_effect = quantize
+        connector._order_tracker = MagicMock()
+        connector._order_tracker.fetch_order.return_value = None
         strategy.connectors = {
             "binance": connector,
         }
@@ -359,6 +367,13 @@ class TestDCAExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
             initial_state=OrderState.OPEN
         )
         await executor.control_task()
+        self.assertFalse(executor.active_close_orders)
+        self.strategy.cancel.assert_called_with(connector_name="binance", trading_pair="ETH-USDT", order_id="OID-BUY-2")
+        connector = executor.connectors["binance"]
+        connector.exchange_symbol_associated_to_pair = AsyncMock(return_value="ETHUSDT")
+        connector._api_get = AsyncMock(return_value={"symbol": "ETHUSDT", "side": "BUY", "orderId": "EOID5",
+                                                     "status": "CANCELED", "executedQty": "0"})
+        await executor.control_task()
         self.assertEqual(executor.active_close_orders[0].order_id, "OID-SELL-1")
 
     @patch.object(DCAExecutor, "get_price")
@@ -492,6 +507,9 @@ class TestDCAExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         )
         await executor.control_task()
         await executor.control_task()
+        self.assertFalse(executor.active_close_orders)
+        executor.active_open_orders[1].order.current_state = OrderState.FILLED
+        await executor.control_task()
         self.assertEqual(executor.active_close_orders[0].order_id, "OID-SELL-1")
 
     def test_process_order_failed_event_open_order_increments_retries(self):
@@ -515,7 +533,8 @@ class TestDCAExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         executor._open_orders.append(tracked_order)
 
         failure_event = MarketOrderFailureEvent(
-            order_id=open_order_id, timestamp=1640001112.223, order_type=OrderType.LIMIT
+            order_id=open_order_id, timestamp=1640001112.223, order_type=OrderType.LIMIT,
+            error_type="ValueError", error_message="Order notional below minimum. The order will not be created."
         )
         executor.process_order_failed_event(1, self.strategy.connectors["binance"], failure_event)
 
@@ -591,7 +610,8 @@ class TestDCAExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         failure_event = MarketOrderFailureEvent(
             order_id=open_order_id,
             timestamp=1640001112.223,
-            order_type=OrderType.LIMIT
+            order_type=OrderType.LIMIT,
+            error_type="ValueError", error_message="Order notional below minimum. The order will not be created."
         )
         executor.process_order_failed_event(1, self.strategy.connectors["binance"], failure_event)
 
@@ -629,7 +649,8 @@ class TestDCAExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         failure_event = MarketOrderFailureEvent(
             order_id=close_order_id,
             timestamp=1640001112.223,
-            order_type=OrderType.MARKET
+            order_type=OrderType.MARKET,
+            error_type="ValueError", error_message="Order notional below minimum. The order will not be created."
         )
         executor.process_order_failed_event(1, self.strategy.connectors["binance"], failure_event)
 

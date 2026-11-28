@@ -984,7 +984,7 @@ class GridLiveRuntimeRiskTest(unittest.TestCase):
             with closing(sqlite3.connect(database)) as connection, connection:
                 connection.execute(
                     'CREATE TABLE "Order" '
-                    '(id TEXT, last_status TEXT, exchange_order_id TEXT)'
+                    '(id TEXT, last_status TEXT, exchange_order_id TEXT, amount INTEGER)'
                 )
                 connection.execute(
                     "CREATE TABLE TradeFill "
@@ -998,8 +998,8 @@ class GridLiveRuntimeRiskTest(unittest.TestCase):
             strategy._forget_order("durable-reentry")
             with closing(sqlite3.connect(database)) as connection, connection:
                 connection.execute(
-                    'INSERT INTO "Order" VALUES(?,?,?)',
-                    ("durable-reentry", "COMPLETED", "exchange-order"),
+                    'INSERT INTO "Order" VALUES(?,?,?,?)',
+                    ("durable-reentry", "COMPLETED", "exchange-order", 1250),
                 )
                 connection.execute(
                     "INSERT INTO TradeFill VALUES(?,?,?,?,?,?,?)",

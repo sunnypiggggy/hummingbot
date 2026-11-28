@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
+import time
 from decimal import Decimal
 from typing import Any, Dict, Optional
 
-from stocks_runtime.ledger import LedgerLimitExceeded, PostgresManagedLedger
+from hummingbot.connector.exchange.binance_stocks.binance_stocks_constants import QUOTE_STALE_SECONDS
+from stocks_runtime.ledger import LedgerLimitExceeded, LedgerUnavailable, PostgresManagedLedger
 from stocks_runtime.executor_config import equity_fee_reserve, order_type_name, principal_for, session_round_owner, trade_side_name
 
 
@@ -29,7 +31,8 @@ class StocksExecutorPolicy:
         self.mode = mode
         self.live_authorized = live_authorized
         self.symbols: set[str] = set()
-        self.prices: Dict[str, Decimal] = {}
+        self._prices: Dict[str, Decimal] = {}
+        self._price_times: Dict[str, float] = {}
         self.trading_date: Optional[str] = None
         self.live_account = None
         self.history = None
@@ -40,10 +43,25 @@ class StocksExecutorPolicy:
             and self.history.ready and not self.history.external_latched
         )
 
-    def update_market(self, symbols: set[str], prices: Dict[str, Decimal], trading_date: Optional[str] = None) -> None:
+    @property
+    def prices(self) -> Dict[str, Decimal]:
+        now = time.time()
+        return {symbol: price for symbol, price in self._prices.items()
+                if 0 <= now - self._price_times[symbol] <= QUOTE_STALE_SECONDS}
+
+    def update_market(
+        self, symbols: set[str], prices: Dict[str, Decimal], trading_date: Optional[str] = None,
+        *, price_times: Optional[Dict[str, float]] = None,
+    ) -> None:
         self.symbols = symbols
-        self.prices = prices
+        self._prices = dict(prices)
+        self._price_times = dict(price_times) if price_times is not None else dict.fromkeys(prices, time.time())
         self.trading_date = trading_date
+
+    def update_price(self, symbol: str, price: Decimal, observed_at: float) -> None:
+        if observed_at >= self._price_times.get(symbol, 0):
+            self._prices[symbol] = price
+            self._price_times[symbol] = observed_at
 
     @staticmethod
     def _enum(value: Any) -> str:
@@ -128,7 +146,8 @@ class StocksExecutorPolicy:
         amount = Decimal(str(config.get("amount", "0")))
         if amount <= 0 and session_request is None:
             raise ValueError("amount must be positive base shares")
-        price = Decimal(str(config.get("price") or config.get("entry_price") or self.prices.get(symbol, 0)))
+        prices = self.prices
+        price = Decimal(str(config.get("price") or config.get("entry_price") or prices.get(symbol, 0)))
         market_budget = None
         if config.get("market_total_budget") is not None:
             market_budget = Decimal(str(config["market_total_budget"]))
@@ -159,16 +178,17 @@ class StocksExecutorPolicy:
                 if value not in {"LIMIT", "MARKET"}:
                     raise ValueError(f"{field} supports LIMIT or MARKET only")
         limits = await self.ledger.active_limits()
-        current_pnl = await self.ledger.managed_pnl(self.prices)
-        if self.trading_date and (reserve or prepare_reservation or session_request is None and not wallet_sell):
-            await self.ledger.set_trading_date(self.trading_date, current_pnl)
-        daily_pnl = await self.ledger.daily_pnl(current_pnl)
-        if side == "BUY" and daily_pnl <= -limits.daily_loss_limit:
-            raise PolicyViolation(
-                "日亏损限额已触发", "当前交易日净亏损已达到运行限额，暂不允许新增BUY",
-                requested="BUY", current=str(-daily_pnl), available="0",
-                limit=str(limits.daily_loss_limit),
-            )
+        if side == "BUY":
+            current_pnl = await self.ledger.managed_pnl(prices)
+            if self.trading_date and (reserve or prepare_reservation or session_request is None):
+                await self.ledger.set_trading_date(self.trading_date, current_pnl)
+            daily_pnl = await self.ledger.daily_pnl(current_pnl)
+            if daily_pnl <= -limits.daily_loss_limit:
+                raise PolicyViolation(
+                    "日亏损限额已触发", "当前交易日净亏损已达到运行限额，暂不允许新增BUY",
+                    requested="BUY", current=str(-daily_pnl), available="0",
+                    limit=str(limits.daily_loss_limit),
+                )
         estimated_notional = session_principal if session_principal is not None else amount * price
         if market_budget is not None:
             estimated_notional = principal_for(market_budget)
@@ -185,16 +205,21 @@ class StocksExecutorPolicy:
                 fee_reserve = Decimal(session_request["quote_budget"]) - estimated_notional
         if market_budget is not None:
             fee_reserve = market_budget - estimated_notional
-        usage = await self.ledger.capital_usage(self.prices, exclude_executor_id=exclude_executor_id)
+        usage = await self.ledger.capital_usage(
+            prices, exclude_executor_id=exclude_executor_id, value_positions=side == "BUY",
+        )
         extra_principal = sum(map(principal_for, additional_buy_budgets), Decimal(0))
         buy_principal = estimated_notional + extra_principal
         buy_fees = fee_reserve + sum(additional_buy_budgets, Decimal(0)) - extra_principal
-        if (session_request is not None or market_budget is not None) and side == "BUY":
+        trusted_equity = usage["quote_total"]
+        if side == "BUY":
+            if trusted_equity is None:
+                raise LedgerUnavailable("等待核实账户权益")
             available = Decimal(usage["quote_available"]) - usage["pending_buy_principal"] - usage["fee_reserve"]
             if available < buy_principal + buy_fees:
                 raise PolicyViolation("资金不足", "可用现金不足以覆盖本金与费用",
                                       requested=str(buy_principal + buy_fees), available=str(max(0, available)))
-        exposure = Decimal(usage["principal_and_mtm"])
+        exposure = usage["principal_and_mtm"] if side == "BUY" else None
         if side == "BUY" and exposure + buy_principal > limits.max_managed_exposure:
             raise PolicyViolation(
                 "超过总本金限额", "持仓MTM与未成交BUY本金合计将超过总运行限额",
@@ -206,16 +231,14 @@ class StocksExecutorPolicy:
             limits.max_symbol_exposure,
             Decimal(str(whitelist.get("max_position_notional"))) if whitelist else limits.max_symbol_exposure,
         )
-        symbol_exposure = Decimal(usage["by_symbol"].get(symbol, 0))
+        symbol_exposure = Decimal(usage["by_symbol"].get(symbol, 0)) if side == "BUY" else None
         if side == "BUY" and symbol_exposure + buy_principal > symbol_limit:
             raise PolicyViolation(
                 "超过单股票本金限额", f"{symbol}持仓MTM与未成交BUY本金将超过单股票限额",
                 requested=str(buy_principal), current=str(symbol_exposure),
                 available=str(max(Decimal("0"), symbol_limit - symbol_exposure)), limit=str(symbol_limit),
             )
-        capital_with_fees = exposure + buy_principal + Decimal(usage["fee_reserve"]) + buy_fees
-        trusted_equity = Decimal(usage["quote_total"])
-        if side == "BUY" and capital_with_fees > trusted_equity:
+        if side == "BUY" and exposure + buy_principal + Decimal(usage["fee_reserve"]) + buy_fees > trusted_equity:
             raise PolicyViolation(
                 "资金不足", "总风险本金与费用预留超过已核实账户权益",
                 requested=str(buy_principal + buy_fees),
@@ -256,11 +279,11 @@ class StocksExecutorPolicy:
             "fee_reserve": str(fee_reserve),
             "symbol_limit": str(symbol_limit),
             "total_limit": str(limits.max_managed_exposure),
-            "current_total_principal": str(exposure),
-            "current_symbol_principal": str(symbol_exposure),
+            "current_total_principal": str(exposure) if exposure is not None else None,
+            "current_symbol_principal": str(symbol_exposure) if symbol_exposure is not None else None,
             "current_fee_reserve": str(usage["fee_reserve"]),
             "available_cash": str(usage["quote_available"]),
-            "trusted_equity": str(usage["quote_total"]),
+            "trusted_equity": str(trusted_equity) if trusted_equity is not None else None,
             "preflight_only": not reserve,
         }
         if not reserve and not prepare_reservation:
@@ -275,7 +298,7 @@ class StocksExecutorPolicy:
             fee_reserve=fee_reserve,
             config=session_request if session_request is not None else config,
             source_owner=source_owner,
-            positions_mtm=Decimal(usage["positions_mtm"]),
+            positions_mtm=Decimal(usage["positions_mtm"]) if side == "BUY" else Decimal(0),
             symbol_position_mtm=Decimal(usage["positions_by_symbol"].get(symbol, 0)),
             max_symbol_limit=symbol_limit,
         )

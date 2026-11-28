@@ -2011,7 +2011,7 @@ class LivePortfolioGrid(StrategyV2Base):
                 )
         base_asset = pair.split("-", 1)[0]
         sell_budget = min(
-            max(ledger.base, Decimal("0")), ledger.initial_base,
+            max(ledger.base, Decimal("0")), ledger.episode_base_baseline,
             self._available_balance(base_asset),
         )
         sell_orders: List[tuple[Decimal, Decimal]] = []
@@ -2321,11 +2321,14 @@ class LivePortfolioGrid(StrategyV2Base):
     def _process_inventory_exit_policy(
         self, prices: Dict[str, Decimal], active_orders: list,
     ) -> bool:
-        """Maintain extra-inventory timers and execute only the 48h excess exit."""
+        """Maintain the 48h excess timer against the last completed inventory episode."""
         active_ids = {order.client_order_id for order in active_orders}
         owned = self._owned_active_orders(active_orders)
         action_pending = False
         for pair, ledger in self.ledgers.items():
+            if self.pair_recovery[pair].get("phase") == REENTRY or self.portfolio_recovery.get("phase") == REENTRY:
+                # Partial reentry fills belong to the new, as-yet unconfirmed baseline.
+                continue
             was_pending = pair in self.pending_inventory_exit
             extra = max(ledger.inventory_delta(), Decimal("0"))
             if extra <= 0:
@@ -2873,17 +2876,15 @@ class LivePortfolioGrid(StrategyV2Base):
                 )
             if state.get("reentry_allowed"):
                 if self._reenter_pair(pair, prices[pair]):
+                    self._reset_pair_reentry_baselines(pair, prices[pair])
                     self.pair_recovery[pair] = mark_reentry_complete(
                         state, now=self.current_timestamp,
-                        baseline={"equity": self.ledgers[pair].equity(prices[pair])},
+                        baseline={"equity": self.ledgers[pair].equity(prices[pair]),
+                                  "base": self.ledgers[pair].episode_base_baseline},
                     )
-                    self.ledgers[pair].halted = False
-                    self.ledgers[pair].episode_equity_baseline = self.ledgers[pair].equity(prices[pair])
-                    self._request_pair_order_refresh(pair, reason="risk_reentry_complete")
-                    self._record_runtime_event(
-                        "risk_reentry_complete", pair=pair,
-                        recovery=self.pair_recovery[pair],
-                    )
+                    self._commit_risk_events([("risk_reentry_complete", {
+                        "pair": pair, "recovery": self.pair_recovery[pair],
+                    })])
         portfolio = self.portfolio_recovery
         portfolio_blocked = portfolio.get("phase") != ACTIVE
         if portfolio.get("phase") != ACTIVE:
@@ -2912,23 +2913,39 @@ class LivePortfolioGrid(StrategyV2Base):
                     equity = self.config.reserve_quote + sum(
                         ledger.equity(prices[pair]) for pair, ledger in self.ledgers.items()
                     )
+                    for pair in self.config.trading_pairs:
+                        self._reset_pair_reentry_baselines(pair, prices[pair])
+                        self.pair_recovery[pair] = active_state()
                     self.portfolio_recovery = mark_reentry_complete(
                         portfolio, now=self.current_timestamp, baseline={"equity": equity},
-                    )
-                    self._record_runtime_event(
-                        "risk_reentry_complete", pair=",".join(self.config.trading_pairs),
-                        recovery=self.portfolio_recovery,
                     )
                     self.portfolio_tripped = False
                     self.peak_equity = equity
                     self.portfolio_episode_baseline = equity
-                    for pair, ledger in self.ledgers.items():
-                        ledger.halted = False
-                        ledger.peak_equity = ledger.equity(prices[pair])
-                        ledger.episode_equity_baseline = ledger.equity(prices[pair])
-                        self.pair_recovery[pair] = active_state()
-                        self._request_pair_order_refresh(pair, reason="risk_reentry_complete")
+                    self._commit_risk_events([("risk_reentry_complete", {
+                        "pair": ",".join(self.config.trading_pairs), "recovery": self.portfolio_recovery,
+                    })])
         return portfolio_blocked
+
+    def _reset_pair_reentry_baselines(self, pair: str, price: Decimal) -> None:
+        ledger = self.ledgers[pair]
+        ledger.halted = False
+        ledger.peak_equity = ledger.episode_equity_baseline = ledger.equity(price)
+        intent = getattr(self, "reentry_intents", {}).get(pair, {})
+        recovery = self.pair_recovery[pair]
+        if recovery.get("phase") == ACTIVE:
+            recovery = self.portfolio_recovery
+        residual = recovery.get("remaining_base", {}).get(pair)
+        verified_buy = (intent.get("episode_id") == self._reentry_episode_id(pair)
+                        and intent.get("state") in {"COMPLETED", "PARTIAL_TERMINAL"}
+                        and Decimal(str(intent.get("applied_amount", "0"))) > 0)
+        # A legacy no-order reentry may already hold more than the target.
+        # Only an evidenced buy or the unchanged, verified exit residual can rebase it.
+        if verified_buy or (recovery.get("exit_completed_at") is not None and residual is not None
+                            and Decimal(str(residual)) == ledger.base):
+            ledger.episode_base_baseline = ledger.base
+            self.excess_inventory_started_at[pair] = None
+        self._request_pair_order_refresh(pair, reason="risk_reentry_complete")
 
     def _reenter_pair(self, pair: str, price: Decimal) -> bool:
         if not self._continuous_entry_allowed(pair):
@@ -3082,6 +3099,7 @@ class LivePortfolioGrid(StrategyV2Base):
             "reentry_intents", "reentry_order_ids", "flatten_intents", "flatten_order_ids",
             "pair_recovery", "portfolio_recovery", "portfolio_tripped", "exit_fill_receipts",
             "continuous_risk_states", "continuous_risk", "runtime_events",
+            "excess_inventory_started_at", "order_build_status",
         ):
             if hasattr(self, field):
                 state[field] = getattr(self, field)
@@ -3128,7 +3146,7 @@ class LivePortfolioGrid(StrategyV2Base):
         state = str(intent.get("state", "UNKNOWN")).upper()
         if state in {
             "SUBMITTING", "SUBMITTED", "PARTIALLY_FILLED", "UNKNOWN",
-            "SUBMISSION_UNKNOWN", "TERMINAL_PENDING_RECONCILIATION",
+            "SUBMISSION_UNKNOWN", "TERMINAL_PENDING_RECONCILIATION", "COMPLETED", "PARTIAL_TERMINAL",
         }:
             order_id = str(intent.get("order_id") or "")
             if order_id and order_id in self._owned_order_ids():
@@ -3139,17 +3157,22 @@ class LivePortfolioGrid(StrategyV2Base):
                 return "pending"
             connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)
             try:
+                connection.execute("BEGIN")
                 rows = connection.execute(
                     "SELECT price, amount, trade_fee_in_quote, trade_fee, "
                     "exchange_trade_id FROM TradeFill WHERE order_id=? "
                     "ORDER BY timestamp, rowid", (order_id,),
                 ).fetchall()
                 order = connection.execute(
-                    'SELECT last_status, exchange_order_id FROM "Order" WHERE id=?',
+                    'SELECT last_status, exchange_order_id, amount FROM "Order" WHERE id=?',
                     (order_id,),
                 ).fetchone()
             finally:
                 connection.close()
+            scale = Decimal("1000000")
+            fill_ids = {str(row[4]) for row in rows if row[4] is not None and str(row[4]).strip()}
+            if len(fill_ids) != len(rows):
+                raise RuntimeError("reentry fills need distinct exchange trade identities")
             applied = set(str(value) for value in intent.get("applied_trade_ids", []))
             applied_fingerprints = list(
                 str(value) for value in intent.get("applied_fill_fingerprints", [])
@@ -3159,7 +3182,6 @@ class LivePortfolioGrid(StrategyV2Base):
                 trade_key = str(trade_id)
                 if trade_key in applied:
                     continue
-                scale = Decimal("1000000")
                 fill_price = Decimal(raw_price) / scale
                 fill_amount = Decimal(raw_amount) / scale
                 fee_quote = Decimal(raw_fee or 0) / scale
@@ -3192,20 +3214,31 @@ class LivePortfolioGrid(StrategyV2Base):
             if order:
                 intent["exchange_order_id"] = order[1]
                 status = str(order[0]).upper()
-                if "COMPLETED" in status or "FILLED" in status:
-                    intent["state"] = "COMPLETED"
+                # OrderFilled is also emitted for individual partial fills.
+                # Advance only on a terminal order with its recorded executions.
+                completed = status in {"BUYORDERCOMPLETED", "COMPLETED", "FILLED"}
+                stopped = status in {"FAILED", "ORDERFAILURE", "REJECTED", "CANCELED", "CANCELLED",
+                                     "ORDERCANCELED", "ORDERCANCELLED", "EXPIRED", "ORDEREXPIRED", "EXPIRED_IN_MATCH"}
+                if completed or (stopped and (rows or applied)):
+                    ordered = Decimal(str(order[2])) / scale
+                    filled = sum((Decimal(row[1]) / scale for row in rows), Decimal("0"))
+                    if (not order[1] or not 0 < filled <= ordered <= Decimal(str(intent["requested_amount"]))
+                            or (completed and filled != ordered)
+                            or filled != Decimal(str(intent.get("applied_gross_amount", "0")))):
+                        intent["state"] = "TERMINAL_PENDING_RECONCILIATION"
+                        self._persist_reentry_intent_checkpoint()
+                        return "pending"
+                    intent["state"] = "COMPLETED" if completed else "PARTIAL_TERMINAL"
                     intent["reconciled_at"] = float(self.current_timestamp)
                     self._persist_reentry_intent_checkpoint()
                     return "complete"
-                if "FAILED" in status or "CANCEL" in status or "EXPIRED" in status:
-                    intent["state"] = "PARTIAL_TERMINAL" if rows else "FAILED"
+                if stopped:
+                    intent["state"] = "FAILED"
                     self._persist_reentry_intent_checkpoint()
-                    return "complete" if rows else "failed"
+                    return "failed"
             intent["state"] = "PARTIALLY_FILLED" if rows else "UNKNOWN"
             self._persist_reentry_intent_checkpoint()
             return "pending"
-        if state in {"COMPLETED", "PARTIAL_TERMINAL"}:
-            return "complete"
         return "failed"
 
     def cancel_owned_orders(

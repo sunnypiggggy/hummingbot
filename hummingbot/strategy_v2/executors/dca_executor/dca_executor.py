@@ -1,12 +1,15 @@
 import asyncio
+import json
 import logging
-import math
+import time
 from decimal import Decimal
 from typing import Dict, List, Optional, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.connector.exchange.binance import binance_constants as BINANCE
 from hummingbot.connector.markets_recorder import MarketsRecorder
 from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCreatedEvent,
@@ -58,6 +61,12 @@ class DCAExecutor(ExecutorBase):
         self._open_orders: List[TrackedOrder] = []
         self._close_orders: List[TrackedOrder] = []  # for now will be just one order but we can have multiple
         self._failed_orders: List[TrackedOrder] = []
+        self._settled_orders = set()
+        self._cancel_requested_at = {}
+        self._last_order_check = {}
+        self._unconfirmed_open_failures = set()
+        self._close_submission_unknown = False
+        self._dust_residual = Decimal("0")
         self._management_level_orders = {}
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
 
@@ -74,7 +83,7 @@ class DCAExecutor(ExecutorBase):
 
     @property
     def active_close_orders(self) -> List[TrackedOrder]:
-        return self._close_orders
+        return [tracked for tracked in self._close_orders if not self._order_settled(tracked)]
 
     @property
     def open_order_type(self) -> OrderType:
@@ -94,11 +103,27 @@ class DCAExecutor(ExecutorBase):
 
     @property
     def close_filled_amount(self) -> Decimal:
-        return sum([order.executed_amount_base for order in self.active_close_orders])
+        return sum((order.executed_amount_base for order in self._close_orders), Decimal("0"))
+
+    @property
+    def close_target_amount(self) -> Decimal:
+        gross = self.open_filled_amount
+        if self.config.side != TradeType.BUY or self.is_perpetual_connector(self.config.connector_name):
+            return gross
+        base = self.config.trading_pair.split("-")[0]
+        # Include an actual base commission on a partial closing sale as well.
+        fee = Decimal("0")
+        for tracked in self._open_orders + self._close_orders:
+            if tracked.order:
+                for fill in tracked.order.order_fills.values():
+                    fee += sum(charge.amount for charge in fill.fee.flat_fees if charge.token == base)
+                    if fill.fee.percent_token == base:
+                        fee += fill.fill_base_amount * fill.fee.percent
+        return gross - fee
 
     @property
     def close_filled_amount_quote(self) -> Decimal:
-        return self.close_filled_amount * self.close_price
+        return sum((order.executed_amount_quote for order in self._close_orders), Decimal("0"))
 
     @property
     def filled_amount(self) -> Decimal:
@@ -185,9 +210,8 @@ class DCAExecutor(ExecutorBase):
         This method is responsible for getting the close price, if the executor is active, it will return the current
         market price, otherwise it will return the average price of the closed orders
         """
-        if self.status == RunnableStatus.TERMINATED and len(self._close_orders) > 0:
-            # for now we will consider just one close order, in the future we can have multiple close orders
-            return self._close_orders[0].average_executed_price
+        if self.status == RunnableStatus.TERMINATED and self.close_filled_amount > 0:
+            return self.close_filled_amount_quote / self.close_filled_amount
         else:
             return self.current_market_price
 
@@ -298,7 +322,10 @@ class DCAExecutor(ExecutorBase):
         This task is responsible for creating and closing position executors
         """
         if self.status == RunnableStatus.RUNNING:
-            self.control_open_order_process()
+            if self._unconfirmed_open_failures:
+                await self._reconcile_open_failures()
+            if not self._unconfirmed_open_failures and self._current_retries < self._max_retries:
+                self.control_open_order_process()
             self.control_barriers()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
             await self.control_shutdown_process()
@@ -435,7 +462,7 @@ class DCAExecutor(ExecutorBase):
             self.close_type = CloseType.POSITION_HOLD
             self.cancel_open_orders()
             self.stop()
-        else:
+        elif self.status != RunnableStatus.SHUTTING_DOWN:
             self.close_type = CloseType.EARLY_STOP
             self.place_close_order_and_cancel_open_orders()
 
@@ -458,10 +485,10 @@ class DCAExecutor(ExecutorBase):
         """
         This method is responsible for placing the close order
         """
-        self.cancel_open_orders()
-        self.place_close_order(price)
         self._status = RunnableStatus.SHUTTING_DOWN
         self.close_timestamp = self._strategy.current_timestamp
+        self.cancel_open_orders()
+        self.place_close_order(price)
 
     def close_execution_by(self, close_type):
         self.close_type = close_type
@@ -477,23 +504,55 @@ class DCAExecutor(ExecutorBase):
                 )
 
     def place_close_order(self, price):
-        delta_amount_to_close = self.open_filled_amount - self.close_filled_amount
-        min_order_size = self.connectors[self.config.connector_name].trading_rules[self.config.trading_pair].min_order_size
-        if delta_amount_to_close >= min_order_size:
+        if (self._close_submission_unknown or any(not self._order_settled(order) for order in self._open_orders)
+                or self.active_close_orders):
+            return
+        remaining = self.close_target_amount - self.close_filled_amount
+        if remaining <= 0:
+            self.close_execution_by(self.close_type)
+            return
+        connector = self.connectors[self.config.connector_name]
+        rule = self.get_trading_rules(self.config.connector_name, self.config.trading_pair)
+        amount = connector.quantize_order_amount(self.config.trading_pair, remaining)
+        if not amount.is_finite() or amount < 0 or amount > remaining:
+            raise ValueError("Invalid quantized DCA close quantity")
+        if amount > 0 and amount >= rule.min_order_size and rule.min_notional_size > 0:
+            reference = self.current_market_price
+            if not reference.is_finite() or reference <= 0:
+                return  # Missing quotes cannot establish dust.
+            below_notional = amount * reference < rule.min_notional_size
+        else:
+            below_notional = False
+        if amount <= 0 or amount < rule.min_order_size or below_notional:
+            self._dust_residual = remaining
+            self.close_execution_by(self.close_type)
+            return
+        # A submission with no client ID cannot be repeated safely.
+        self._close_submission_unknown = True
+        try:
             order_id = self.place_order(
                 connector_name=self.config.connector_name,
                 trading_pair=self.config.trading_pair,
                 order_type=OrderType.MARKET,
-                amount=delta_amount_to_close,
+                amount=amount,
                 price=price,
                 side=TradeType.SELL if self.config.side == TradeType.BUY else TradeType.BUY,
                 position_action=PositionAction.CLOSE,
             )
+        except Exception:
+            self.logger().exception("DCA close submission has an unknown outcome for %s", self.config.id)
+            return
+        if order_id:
             self._close_orders.append(TrackedOrder(order_id=order_id))
+            self._close_submission_unknown = False
 
     def cancel_open_orders(self):
+        now = time.monotonic()
         for tracked_order in self._open_orders:
-            if tracked_order.order and tracked_order.order.is_open:
+            order = tracked_order.order
+            if (order and order.is_open and not order.is_pending_cancel_confirmation and not self._order_settled(tracked_order)
+                    and now - self._cancel_requested_at.get(tracked_order.order_id, float("-inf")) >= 5):
+                self._cancel_requested_at[tracked_order.order_id] = now
                 self._strategy.cancel(connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
                                       order_id=tracked_order.order_id)
 
@@ -521,38 +580,122 @@ class DCAExecutor(ExecutorBase):
                 max_price_to_sell = order_price * (1 + activation_bounds[0])
                 return min_price_to_sell < close_price < max_price_to_sell
 
-    async def control_shutdown_process(self):
-        """
-        This method is responsible for shutting down the process, ensuring that all orders are completed.
-        """
-        if math.isclose(self.open_filled_amount, self.close_filled_amount):
-            self.close_execution_by(self.close_type)
-        elif len(self.active_close_orders) > 0:
-            connector = self.connectors[self.config.connector_name]
-            await connector._update_orders_with_error_handler(
-                orders=[order.order for order in self.active_close_orders if order.order],
-                error_handler=connector._handle_update_error_for_active_order
+    def _order_settled(self, tracked):
+        if tracked.order_id in self._settled_orders:
+            return True
+        order = tracked.order
+        if order is None:
+            return False
+        if self.config.connector_name not in {"binance", "binance_us"}:
+            return order.is_done
+        if order.current_state not in {OrderState.FILLED, OrderState.COMPLETED}:
+            return False
+        # A FILLED status can arrive before the fee-bearing trade updates.
+        has_full_amount = (order.is_filled if order.current_state == OrderState.COMPLETED
+                           else order.executed_amount_base == order.amount)
+        return has_full_amount and sum(fill.fill_base_amount for fill in order.order_fills.values()) == order.executed_amount_base
+
+    async def _settle_binance_order(self, tracked, connector):
+        """Verify partially filled and cancelled orders by their original exchange identity."""
+        symbol = await connector.exchange_symbol_associated_to_pair(trading_pair=self.config.trading_pair)
+        exchange_id = tracked.order.exchange_order_id if tracked.order else None
+        identity = {"orderId": exchange_id} if exchange_id else {"origClientOrderId": tracked.order_id}
+        row = await connector._api_get(path_url=BINANCE.ORDER_PATH_URL,
+                                       params={"symbol": symbol, **identity},
+                                       is_auth_required=True, limit_id=BINANCE.ORDER_PATH_URL)
+        close_side = TradeType.SELL if self.config.side == TradeType.BUY else TradeType.BUY
+        side = self.config.side if tracked in self._open_orders else close_side
+        if (row["symbol"] != symbol or row["side"] != side.name
+                or (exchange_id and exchange_id != str(row["orderId"]))
+                or (not exchange_id and row["clientOrderId"] != tracked.order_id)):
+            raise ValueError("Original DCA order identity mismatch")
+        state = BINANCE.ORDER_STATE[row["status"]]
+        if tracked.order is None:
+            tracked.order = InFlightOrder(
+                client_order_id=tracked.order_id, exchange_order_id=str(row["orderId"]),
+                trading_pair=self.config.trading_pair, trade_type=side, order_type=OrderType[row["type"]],
+                price=Decimal(row["price"]), amount=Decimal(row["origQty"]), creation_timestamp=row["time"] / 1000,
+                initial_state=state,
             )
-            for order in self.active_close_orders:
-                self.update_tracked_orders_with_order_id(order.order_id)
-                if order.order and order.order.is_done and order.executed_amount_base == Decimal("0"):
-                    self.logger().error(
-                        f"Close order {order.order_id} is done, might be an error with this update. Cancelling the order and placing it again.")
-                    self._strategy.cancel(connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
-                                          order_id=order.order_id)
-                    self._close_orders.remove(order)
-                    self._failed_orders.append(order)
-        else:
-            self.logger().info(
-                f"Open amount: {self.open_filled_amount}, Close amount: {self.close_filled_amount}, Back up filled amount {self._total_executed_amount_backup}")
-            self.place_close_order_and_cancel_open_orders()
-            self._current_retries += 1
+        order = tracked.order
+        if state not in {OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED}:
+            if not order.is_open:
+                tracked.order = InFlightOrder.from_json(order.to_json())
+                tracked.order.current_state = state
+            return
+        executed = Decimal(row["executedQty"])
+        if not executed.is_finite() or executed < 0:
+            raise ValueError("Invalid cumulative execution on original DCA order")
+        previous_fills = sum((fill.fill_base_amount for fill in order.order_fills.values()), Decimal("0"))
+        if executed != order.executed_amount_base or executed != previous_fills:
+            # Binance's status reply can lead myTrades. Do not size a replacement from an incomplete list.
+            if order.exchange_order_id is None:
+                order.update_exchange_order_id(str(row["orderId"]))
+            fills = {fill.trade_id: fill for fill in await connector._all_trade_updates_for_order(order)}
+            if (any(fill.client_order_id != tracked.order_id or fill.exchange_order_id != str(row["orderId"])
+                    or fill.trading_pair not in {symbol, self.config.trading_pair}
+                    for fill in fills.values()) or sum(fill.fill_base_amount for fill in fills.values()) != executed
+                    or not set(order.order_fills).issubset(fills)):
+                return
+            if previous_fills != order.executed_amount_base:
+                # A restored aggregate without its fill details needs an exact private reconstruction.
+                restored = order.to_json()
+                restored.update(executed_amount_base="0", executed_amount_quote="0", order_fills={})
+                order = InFlightOrder.from_json(restored)
+            notify_tracker = order is tracked.order
+            for fill in fills.values():
+                if notify_tracker:
+                    connector._order_tracker.process_trade_update(fill)
+                order.update_with_trade_update(fill)
+            tracked.order = order
+        if order.executed_amount_base == executed:
+            self._settled_orders.add(tracked.order_id)
+
+    async def _check_original_order(self, tracked):
+        if tracked.order is None:
+            self.update_tracked_orders_with_order_id(tracked.order_id)
+        if self._order_settled(tracked):
+            return
+        connector = self.connectors[self.config.connector_name]
+        if self.config.connector_name in {"binance", "binance_us"}:
+            now = time.monotonic()
+            if now - self._last_order_check.get(tracked.order_id, float("-inf")) >= 2:
+                self._last_order_check[tracked.order_id] = now
+                try:
+                    await self._settle_binance_order(tracked, connector)
+                except (OSError, ValueError, KeyError) as exc:
+                    self.logger().warning("Waiting for confirmed DCA order %s (%s)", tracked.order_id, type(exc).__name__)
+        elif tracked.order is not None:
+            await connector._update_orders_with_error_handler(
+                orders=[tracked.order], error_handler=connector._handle_update_error_for_active_order)
+
+    async def _reconcile_open_failures(self):
+        for tracked in self._open_orders.copy():
+            if tracked.order_id in self._unconfirmed_open_failures:
+                await self._check_original_order(tracked)
+                if self._order_settled(tracked):
+                    self._unconfirmed_open_failures.discard(tracked.order_id)
+                    if tracked.executed_amount_base == 0:
+                        self._open_orders.remove(tracked)
+                        self._failed_orders.append(tracked)
+                        self._current_retries += 1
+
+    async def control_shutdown_process(self):
+        for tracked in self._open_orders + self._close_orders:
+            await self._check_original_order(tracked)
+            if (tracked in self._close_orders and self._order_settled(tracked)
+                    and tracked.executed_amount_base == 0 and tracked not in self._failed_orders):
+                self._failed_orders.append(tracked)
+                self._current_retries += 1
+        self.cancel_open_orders()
+        if self._current_retries < self._max_retries:
+            self.place_close_order(Decimal("NaN"))
         await asyncio.sleep(max(0.2, float(self.config.shutdown_retry_seconds)))
 
     def update_tracked_orders_with_order_id(self, order_id: str):
         all_orders = self._open_orders + self._close_orders
         active_order = next((order for order in all_orders if order.order_id == order_id), None)
-        if active_order:
+        if active_order and order_id not in self._settled_orders:
             in_flight_order = self.get_in_flight_order(self.config.connector_name, order_id)
             if in_flight_order:
                 active_order.order = in_flight_order
@@ -575,18 +718,38 @@ class DCAExecutor(ExecutorBase):
         This method is responsible for processing the order failed event. Here we will add the InFlightOrder to the
         failed orders list.
         """
-        open_order = next((order for order in self._open_orders if order.order_id == event.order_id), None)
-        if open_order:
-            self._failed_orders.append(open_order)
-            self._open_orders.remove(open_order)
+        for orders in (self._open_orders, self._close_orders):
+            tracked = next((order for order in orders if order.order_id == event.order_id), None)
+            if tracked is None or tracked in self._failed_orders:
+                continue
+            if self.config.connector_name in {"binance", "binance_us"} and (
+                    tracked.executed_amount_base > 0 or (tracked.order and tracked.order.exchange_order_id)
+                    or not self._rejected_before_execution(event)):
+                # A timeout or a lost-order event can precede a real fill. Keep the
+                # original client identity available for exchange reconciliation.
+                if orders is self._open_orders and self.status == RunnableStatus.RUNNING:
+                    self._unconfirmed_open_failures.add(tracked.order_id)
+                return
+            self._failed_orders.append(tracked)
+            self._settled_orders.add(tracked.order_id)
+            if tracked.executed_amount_base == 0 and self.status != RunnableStatus.SHUTTING_DOWN:
+                orders.remove(tracked)
             self._current_retries += 1
-            self.logger().error(f"Order {event.order_id} failed.")
-        close_order = next((order for order in self._close_orders if order.order_id == event.order_id), None)
-        if close_order:
-            self._failed_orders.append(close_order)
-            self._close_orders.remove(close_order)
-            self.logger().error(f"Order {event.order_id} failed.")
-            self._current_retries += 1
+            self.logger().error("Order %s failed.", event.order_id)
+
+    @staticmethod
+    def _rejected_before_execution(event):
+        message = event.error_message or ""
+        if event.error_type == "ValueError" and "will not be created" in message:
+            return True
+        try:
+            error = json.loads(message.partition("Error: ")[2])
+        except ValueError:
+            return False
+        if not isinstance(error, dict):
+            return False
+        insufficient = error.get("code") == -2010 and error.get("msg") == "Account has insufficient balance for requested action."
+        return error.get("code") in {-1013, -1111} or insufficient
 
     def evaluate_max_retries(self):
         """
@@ -628,6 +791,8 @@ class DCAExecutor(ExecutorBase):
             "current_position_average_price": self.current_position_average_price,
             "target_position_average_price": self.target_position_average_price,
             "filled_amount": self.filled_amount,
+            "dust_residual": self._dust_residual,
+            "close_submission_unknown": self._close_submission_unknown,
             "filled_amount_quote": self.filled_amount_quote,
             "max_amount_quote": self.max_amount_quote,
             "min_price": self.min_price,

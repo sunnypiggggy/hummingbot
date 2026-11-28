@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from typing import Any, Dict, Optional
 
+from hummingbot.connector.exchange.binance_stocks.binance_stocks_constants import ACTIVE_TRADING_STATUSES
 from stocks_runtime.executor_config import normalize_executor_config, order_type_name, trade_side_name
 from stocks_runtime.ledger import SCHEDULED_INTENT_STATES
 
@@ -174,10 +175,29 @@ class AsyncStocksOrderScheduler:
                 return {"schedule": row, "executor_active": True, "cancel_route": "executor"}
             if status in TERMINAL_STATES:
                 return {"schedule": row, "idempotent_replay": True}
+            recovered = await self._recover_activation(row)
+            if recovered is not None:
+                return {"schedule": recovered, "executor_active": True, "cancel_route": "executor"}
             canceled = await self.ledger.terminalize_schedule(
                 schedule_id, "CANCELED", "canceled_by_operator"
             )
+            if canceled and (canceled["status"] == "ACTIVE" or canceled.get("executor_active")):
+                return {"schedule": canceled, "executor_active": True, "cancel_route": "executor"}
             return {"schedule": canceled, "idempotent_replay": False}
+
+    async def _recover_activation(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        executor_id = str(row["executor_id"])
+        runtime = await self.app.state.executor_service.get_executor(executor_id)
+        record = await self.ledger.executor_record(executor_id)
+        # A terminal runtime with zero orders can be re-queued. Any registered
+        # economic order belongs to the original executor and its recovery path.
+        if not _runtime_executor_is_active(runtime) and not (record and record.get("orders")):
+            return None
+        recovered = await self.ledger.transition_schedule(
+            str(row["schedule_id"]), "ACTIVE", expected={str(row["status"])},
+            reason="executor_recovered", resulting_executor_id=executor_id,
+        )
+        return recovered or row
 
     async def _activation_config(self, row: Dict[str, Any], symbol: str) -> tuple[Dict[str, Any], Decimal]:
         config = dict(row["executor_config"])
@@ -192,10 +212,12 @@ class AsyncStocksOrderScheduler:
         budget = Decimal(str(row["quote_budget"]))
         raw_amount = budget / ask
         pair = str(config["trading_pair"])
+        rules = getattr(connector, "trading_rules", None)
+        if rules is None:
+            rules = getattr(connector, "_trading_rules", None)
+        if isinstance(rules, dict) and pair not in rules:
+            raise PermissionError(f"Binance Stocks trading rules for {symbol} are temporarily unavailable")
         amount = connector.quantize_order_amount(pair, raw_amount)
-        # A conservative fallback for a connector whose rules are still warming.
-        if amount <= 0:
-            amount = raw_amount.quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
         notional = amount * ask
         if amount <= 0 or notional <= 0 or notional > budget:
             raise ValueError("fixed quote budget cannot produce a valid order quantity")
@@ -212,7 +234,7 @@ class AsyncStocksOrderScheduler:
             raise PermissionError("Binance Stocks connector is not ready")
         side = trade_side_name(config.get("side"))
         status = str(getattr(connector, "_trading_status", {}).get(symbol, "UNKNOWN")).upper()
-        if status not in {"TRADING", "ACTIVE", "NORMAL"}:
+        if status not in ACTIVE_TRADING_STATUSES:
             raise PermissionError(f"Binance Stocks {symbol} trading status is {status}")
         direction = str(getattr(connector, "_tradability", {}).get(symbol, "NONE")).upper()
         if direction not in {"BOTH", "BUY_SELL", "ALL", side}:
@@ -233,6 +255,9 @@ class AsyncStocksOrderScheduler:
         status = str(row["status"])
         if status not in SCHEDULED_INTENT_STATES:
             return
+        if status == "ACTIVATING" or str(row.get("last_block_reason", "")).startswith("activation_retry:"):
+            if await self._recover_activation(row) is not None:
+                return
         if row.get("cancel_requested"):
             await self.ledger.terminalize_schedule(schedule_id, "CANCELED", "canceled_by_operator")
             return
@@ -296,16 +321,7 @@ class AsyncStocksOrderScheduler:
         if claimed is None:
             return
         executor_id = str(row["executor_id"])
-        existing_runtime = await self.app.state.executor_service.get_executor(executor_id)
-        record = await self.ledger.executor_record(executor_id)
-        # A previously failed, zero-fill Executor may be explicitly re-queued
-        # with the same stable ID after its pre-order cause is fixed. A terminal
-        # history row is audit evidence, not an active economic order.
-        if _runtime_executor_is_active(existing_runtime) or (record and record.get("orders")):
-            await self.ledger.transition_schedule(
-                schedule_id, "ACTIVE", expected={"ACTIVATING"}, reason="executor_recovered",
-                resulting_executor_id=executor_id,
-            )
+        if await self._recover_activation(claimed) is not None:
             return
         try:
             created = await self.app.state.stocks_raw_create(
@@ -320,8 +336,8 @@ class AsyncStocksOrderScheduler:
             # No terminal failure is inferred from a single transport or process
             # error.  The next loop first reconciles the deterministic executor ID.
             await self.ledger.transition_schedule(
-                schedule_id, "WAITING_PREFLIGHT", expected={"ACTIVATING"},
-                reason=f"activation_retry:{exc}", next_attempt_seconds=10,
+                schedule_id, "ACTIVATING", expected={"ACTIVATING"},
+                reason=f"activation_retry:{type(exc).__name__}", next_attempt_seconds=10,
             )
 
     async def tick(self) -> None:

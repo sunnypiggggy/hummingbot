@@ -752,7 +752,7 @@ class GridLiveSafetyTest(unittest.TestCase):
         guard.flatten_deltas("FDUSD", snapshot, {})
         self.assertEqual([("BTC-FDUSD", "SELL", Decimal("0.0022"))], orders)
 
-    def test_guard_escalates_recoverable_exit_after_three_seconds(self):
+    def test_guard_does_not_stop_on_legacy_exit_first_seen_after_three_seconds(self):
         with tempfile.TemporaryDirectory() as directory:
             data = Path(directory)
             database = data / "bot.sqlite"
@@ -764,10 +764,10 @@ class GridLiveSafetyTest(unittest.TestCase):
                 "portfolio_recovery": {"phase": "ACTIVE"},
             }), encoding="utf-8")
             guard = Guard.__new__(Guard)
+            guard.state = {}
             with patch("live_guard.grid_live_guard.time.time", return_value=104):
-                stuck, reason = guard._stuck_recoverable_exit({"database": str(database)})
-            self.assertTrue(stuck)
-            self.assertIn("BTC-FDUSD", reason)
+                stuck, _ = guard._stuck_recoverable_exit({"database": str(database)})
+            self.assertFalse(stuck)
 
     def test_guard_emergency_stop_cancels_exchange_and_stops_container(self):
         guard = Guard.__new__(Guard)

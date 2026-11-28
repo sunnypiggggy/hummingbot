@@ -507,6 +507,172 @@ class GridExitCheckpointTest(unittest.TestCase):
         self.assertFalse(s.pair_recovery["BTC-FDUSD"]["reentry_allowed"])
         self.assertEqual(COOLDOWN, s.portfolio_recovery["phase"])
 
+    def _complete_legacy_btc_reentry(self, price, amount_micros):
+        pair = "BTC-FDUSD"
+        s = self.strategy
+        self.prices[pair] = price
+        s.ledgers[pair].base = s.ledgers[pair].base_cost_quote = Decimal("0")
+        s.ledgers[pair].quote = Decimal("200")
+        s.ledgers[pair].halted = True
+        s.pair_recovery[pair].update(phase=REENTRY, scope="technical", mechanism="v22_weekly_buy_gate",
+                                     triggered_at=1, exit_completed_at=2)
+        self.seed()
+        legacy = json.loads(self.path.read_text())
+        for row in legacy["ledgers"].values():
+            del row["episode_base_baseline"]
+        legacy["excess_inventory_started_at"] = {pair: 1}
+        self.path.write_text(json.dumps(legacy))
+        self.restart()
+        s = self.strategy
+        self.assertEqual(Decimal(".002"), s.ledgers[pair].episode_base_baseline)
+        s.config.risk_auto_reentry_enabled = True
+        submitted = []
+        s.buy = lambda *args: submitted.append(args) or "reentry-btc"
+        s._advance_risk_recovery(self.prices, [])
+        self.assertEqual(1, len(submitted))
+        self.assertEqual(OrderType.MARKET, submitted[0][3])
+        self.assertEqual(REENTRY, s.pair_recovery[pair]["phase"])
+        gross = Decimal(amount_micros) / 1_000_000
+        base_fee = gross * Decimal(".001")
+        def insert_fill(db, quantity, trade_id):
+            fee = Decimal(quantity) / 1_000_000 * Decimal(".001")
+            db.execute('INSERT INTO TradeFill VALUES (?, ?, ?, ?, ?, ?, ?)', (
+                "reentry-btc", int(price * 1_000_000), quantity, int(fee * price * 1_000_000),
+                json.dumps({"flat_fees": [{"token": "BTC", "amount": str(fee)}]}), trade_id, 1_000_000,
+            ))
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute('CREATE TABLE "Order" (id TEXT, last_status TEXT, exchange_order_id TEXT, amount INTEGER)')
+            db.execute('CREATE TABLE TradeFill (order_id TEXT, price INTEGER, amount INTEGER, '
+                       'trade_fee_in_quote INTEGER, trade_fee TEXT, exchange_trade_id TEXT, timestamp INTEGER)')
+            db.execute('INSERT INTO "Order" VALUES (?, ?, ?, ?)', ("reentry-btc", "OrderFilled", "sim-order", amount_micros))
+            insert_fill(db, amount_micros - 100, "sim-first")
+        s._forget_order("reentry-btc")
+        s._advance_risk_recovery(self.prices, [])
+        self.assertEqual(REENTRY, s.pair_recovery[pair]["phase"])
+        self.assertEqual(Decimal(".002"), s.ledgers[pair].episode_base_baseline)
+        self.assertFalse(s._process_inventory_exit_policy(self.prices, []))
+        # Old processes could label an OrderFilled row as completed; recheck the original.
+        s.reentry_intents[pair]["state"] = "COMPLETED"
+        s._advance_risk_recovery(self.prices, [])
+        self.assertEqual(REENTRY, s.pair_recovery[pair]["phase"])
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute('UPDATE "Order" SET last_status = ?', ("BuyOrderCompleted",))
+        s._advance_risk_recovery(self.prices, [])
+        self.assertEqual(REENTRY, s.pair_recovery[pair]["phase"])
+        self.assertEqual("TERMINAL_PENDING_RECONCILIATION", s.reentry_intents[pair]["state"])
+        self.restart()
+        s = self.strategy
+        s.config.risk_auto_reentry_enabled = True
+        s.buy = lambda *args: self.fail("restart must reconcile the outstanding reentry")
+        self.assertEqual(Decimal(".002"), s.ledgers[pair].episode_base_baseline)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            insert_fill(db, 100, "sim-final")
+        s._advance_risk_recovery(self.prices, [])
+        expected = gross - base_fee
+        self.assertEqual(ACTIVE, s.pair_recovery[pair]["phase"])
+        self.assertEqual(expected, s.ledgers[pair].episode_base_baseline)
+        self.assertEqual(expected, s.ledgers[pair].base)
+        self.assertEqual(Decimal(".002"), s.ledgers[pair].initial_base)
+        self.assertEqual(1, len(submitted))
+        self.assertIsNone(s.excess_inventory_started_at[pair])
+        # Crash immediately after reentry, before any ordinary end-of-tick persistence.
+        self.restart()
+        self.assertEqual(ACTIVE, self.strategy.pair_recovery[pair]["phase"])
+        self.assertEqual(expected, self.strategy.ledgers[pair].episode_base_baseline)
+        self.assertEqual(Decimal(".002"), self.strategy.ledgers[pair].initial_base)
+        self.assertIsNone(self.strategy.excess_inventory_started_at[pair])
+        return expected
+
+    def test_price_drop_reentry_rebuilds_base_and_limits_only_later_excess(self):
+        pair = "BTC-FDUSD"
+        price = Decimal("35000")  # The signed initial .002 BTC was worth 100 at 50000.
+        baseline = self._complete_legacy_btc_reentry(price, 2857)
+        s = self.strategy
+        s.connector.books[pair] = {fixtures.PriceType.BestBid: price-1, fixtures.PriceType.BestAsk: price+1,
+                                   fixtures.PriceType.MidPrice: price}
+        (self.root / "grid_exchange_order_snapshot.json").write_text(json.dumps({
+            "schema": "grid-exchange-orders-v1", "account_fingerprint": "sim",
+            "pairs": {pair: {"sampled_at": s.current_timestamp, "orders": []}},
+        }))
+        bids, asks = [], []
+        s.buy = lambda _, __, amount, kind, level: bids.append(amount * level) or f"bid-{len(bids)}"
+        s.sell = lambda _, __, amount, kind, level: asks.append(amount) or f"ask-{len(asks)}"
+        s._place_pair_grid(pair, price, Decimal("200"))
+        self.assertGreater(sum(bids), Decimal("9.99"))
+        self.assertLessEqual(sum(bids), Decimal("10.000001"))
+        self.assertAlmostEqual(baseline, sum(asks), places=10)
+        s._set_current_timestamp(s.current_timestamp + 49*3600)
+        self.assertFalse(s._process_inventory_exit_policy(self.prices, []))
+        extra = Decimal(".0003")
+        s.ledgers[pair].apply_fill("BUY", price, extra, Decimal("0"))
+        self.assertFalse(s._process_inventory_exit_policy(self.prices, []))
+        s._set_current_timestamp(s.current_timestamp + 48*3600)
+        sold = []
+        s.sell = lambda _, __, amount, kind: sold.append((amount, kind)) or "sim-exit"
+        self.assertTrue(s._process_inventory_exit_policy(self.prices, []))
+        self.assertEqual([(extra, OrderType.MARKET)], sold)
+
+    def test_price_rise_reentry_does_not_treat_old_base_deficit_as_buy_capacity(self):
+        baseline = self._complete_legacy_btc_reentry(Decimal("80000"), 1250)
+        row = self.strategy.ledgers["BTC-FDUSD"]
+        self.assertLess(baseline, row.initial_base)
+        self.assertEqual(Decimal(0), row.inventory_delta())
+        row.apply_fill("BUY", Decimal("80000"), Decimal(".000125"), Decimal(0))
+        self.assertEqual(Decimal(10), row.inventory_delta() * Decimal("80000"))
+
+    def test_portfolio_base_changes_only_after_every_leg_verifies_and_survives_restart(self):
+        s = self.strategy
+        s.config.risk_auto_reentry_enabled = True
+        s.portfolio_recovery.update(phase=REENTRY, scope="portfolio", mechanism="portfolio_loss_breaker")
+        s.portfolio_tripped = True
+        s.reentry_intents = {}
+        for row in s.ledgers.values():
+            row.halted = True
+            row.base = row.initial_base * 2
+            s.excess_inventory_started_at[row.trading_pair] = s.current_timestamp - 49*3600
+            s.reentry_intents[row.trading_pair] = {"episode_id": s._reentry_episode_id(row.trading_pair),
+                                                   "state": "COMPLETED", "applied_amount": str(row.base)}
+        s._reenter_pair = lambda pair, _: pair == "BTC-FDUSD"
+        s._advance_risk_recovery(self.prices, [])
+        self.assertEqual(REENTRY, s.portfolio_recovery["phase"])
+        self.assertFalse(s._process_inventory_exit_policy(self.prices, []))
+        self.assertTrue(all(row.initial_base == row.episode_base_baseline for row in s.ledgers.values()))
+        s._reenter_pair = lambda *_: True
+        s._advance_risk_recovery(self.prices, [])
+        self.restart()
+        self.assertEqual(ACTIVE, self.strategy.portfolio_recovery["phase"])
+        for row in self.strategy.ledgers.values():
+            self.assertEqual(row.initial_base * 2, row.episode_base_baseline)
+            self.assertEqual(Decimal("0"), row.inventory_delta())
+            self.assertIsNone(self.strategy.excess_inventory_started_at[row.trading_pair])
+
+    def test_legacy_active_inventory_is_never_adopted_as_a_reentry(self):
+        state = json.loads(self.path.read_text())
+        for row in state["ledgers"].values():
+            del row["episode_base_baseline"]
+            row["base"] = str(Decimal(row["initial_base"]) * 2)
+        self.path.write_text(json.dumps(state))
+        self.restart()
+        for row in self.strategy.ledgers.values():
+            self.assertEqual(row.initial_base, row.episode_base_baseline)
+            self.assertEqual(row.initial_base, row.inventory_delta())
+        # An old REENTRY with no attributable buy or matching exit residual
+        # cannot make unrelated surplus ordinary fills part of the baseline.
+        s = self.strategy
+        s.config.risk_auto_reentry_enabled = True
+        s.pair_recovery["BTC-FDUSD"].update(phase=REENTRY, scope="technical", mechanism="v22_weekly_buy_gate")
+        s.buy = lambda *args: self.fail("the old inventory already covers the target")
+        s._advance_risk_recovery(self.prices, [])
+        self.assertEqual(ACTIVE, s.pair_recovery["BTC-FDUSD"]["phase"])
+        self.assertEqual(Decimal(".002"), s.ledgers["BTC-FDUSD"].episode_base_baseline)
+        for invalid in ("NaN", "-0.01", "Infinity", None):
+            with self.subTest(invalid=invalid):
+                state["ledgers"]["BTC-FDUSD"]["episode_base_baseline"] = invalid
+                self.path.write_text(json.dumps(state))
+                restored = self.make_strategy()
+                restored._restore_state()
+                self.assertTrue(restored.state_invalid_reason)
+
     def test_partial_terminal_order_sells_only_remaining_owned_amount_after_full_reconciliation(self):
         self.exit()
         s = self.strategy

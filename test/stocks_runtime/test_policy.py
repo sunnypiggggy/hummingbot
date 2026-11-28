@@ -45,7 +45,7 @@ class FakeLedger:
     async def managed_exposure(self, _):
         return Decimal("100")
 
-    async def capital_usage(self, _prices, exclude_executor_id=None):
+    async def capital_usage(self, _prices, exclude_executor_id=None, *, value_positions=True):
         return self.usage
 
     async def managed_symbol_exposure(self, _symbol, _price):

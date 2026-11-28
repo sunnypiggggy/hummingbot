@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from hashlib import file_digest
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -24,6 +25,13 @@ from v23_btc_only_gate import price_conditions, score_to_state
 
 
 PUBLIC_URLS = ("https://data-api.binance.vision/api/v3/klines", "https://api.binance.com/api/v3/klines")
+LOGGER = logging.getLogger(__name__)
+
+
+class CandleOverlapError(ValueError):
+    def __init__(self, close_ts):
+        super().__init__(f"BTC-FDUSD candle differs at close_ts={close_ts}")
+        self.close_ts = close_ts
 
 
 def sha(path):
@@ -94,6 +102,7 @@ class FrozenSignal:
         self.state = decision_path(self.seed, self.history["weak"], self.history["backstop"], self.manifest["policy"])
         pd.testing.assert_frame_equal(self.state, verified, check_dtype=False)
         self._verify_latest_models()
+        self.frozen_history = self.history.copy()
         self.release_sha256 = release_sha256
         self.session = requests.Session()
 
@@ -149,35 +158,50 @@ class FrozenSignal:
                 continue
         raise ValueError("Completed BTC-FDUSD candles unavailable")
 
+    def _market_through(self, market, target):
+        cursor = int(market.index[-1])
+        previous = market.iloc[-1].to_numpy()
+        additions = []
+        while cursor < target:
+            stop = min(target, cursor + 999*HOUR)
+            batch = self._fetch(cursor, stop)
+            if not np.allclose(batch.iloc[0].to_numpy(), previous, rtol=1e-12, atol=1e-10):
+                raise CandleOverlapError(cursor)
+            additions.append(batch.iloc[1:])
+            previous = batch.iloc[-1].to_numpy()
+            cursor = stop
+        if additions:
+            return pd.concat([market, *additions], verify_integrity=True)
+        return market
+
     def advance(self, target):
-        """Extend the rollout through one already closed hour, retaining each inference."""
+        """Extend closed-hour decisions, rebuilding the live tail on a corrected candle."""
         if target <= int(self.state.index[-1]):
             return
-        last_close = int(self.market.index[-1])
-        if target > last_close:
-            # Verify the join against an already observed candle and fetch only
-            # closed K-lines. The full seed keeps the training feature warmup.
-            additions = []
-            cursor = last_close
-            previous = self.market.iloc[-1].to_numpy()
-            while cursor < target:
-                stop = min(target, cursor + 999*HOUR)
-                batch = self._fetch(cursor, stop)
-                np.testing.assert_allclose(batch.iloc[0].to_numpy(), previous, rtol=1e-12, atol=1e-10)
-                additions.append(batch.iloc[1:])
-                previous = batch.iloc[-1].to_numpy()
-                cursor = stop
-            self.market = pd.concat([self.market, *additions], verify_integrity=True)
-        market = self.market.loc[:target]
-        future = np.arange(int(self.history["weak"].index[-1])+HOUR, target+HOUR, HOUR)
+        history = self.history
+        repaired_close = None
+        try:
+            market = self._market_through(self.market, target)
+        except CandleOverlapError as error:
+            if error.close_ts <= int(self.seed.index[-1]):
+                raise
+            # A corrected live candle invalidates derived features through the
+            # target hour. Rebuild once from the signed anchor and verify every join.
+            repaired_close = error.close_ts
+            market = self._market_through(self.seed, target)
+            history = self.frozen_history
+        market = market.loc[:target]
+        future = np.arange(int(history["weak"].index[-1])+HOUR, target+HOUR, HOUR)
         projected = {}
         for name, compute in (("weak", persistence_features), ("backstop", btc_features)):
             spec = self.manifest["models"][name]
             row = pd.DataFrame({"score": self._score(name, compute(market), future),
                                 "fold": spec["fold"], **spec["thresholds"]}, index=pd.Index(future, name="signal_ts"))
-            projected[name] = pd.concat([self.history[name], row], verify_integrity=True)
+            projected[name] = pd.concat([history[name], row], verify_integrity=True)
         state = decision_path(market, projected["weak"], projected["backstop"], self.manifest["policy"])
-        self.history, self.state = projected, state
+        self.market, self.history, self.state = market, projected, state
+        if repaired_close is not None:
+            LOGGER.warning("BTC v23 rebuilt live candle history after a corrected close_ts=%s", repaired_close)
 
     def decision(self, target):
         if target not in self.state.index:
@@ -220,8 +244,12 @@ class SignalPublisher:
             decision = self.model.decision(hour)
         # A failed inference must not terminate the worker or mask the other hour.
         except Exception as error:
+            failure = (hour, type(error).__name__)
             with self.lock:
-                self.failure = (hour, type(error).__name__)
+                previous, self.failure = self.failure, failure
+            if previous != failure:
+                LOGGER.warning("BTC v23 could not prepare close_ts=%s: %s", hour,
+                               str(error) if isinstance(error, CandleOverlapError) else failure[1])
             return False
         with self.lock:
             self.ready[hour] = (decision, int(self.clock()))

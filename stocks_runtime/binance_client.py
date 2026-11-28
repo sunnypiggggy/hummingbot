@@ -10,6 +10,19 @@ from urllib.parse import urlencode
 import aiohttp
 
 
+class BinanceOrderNotFoundError(IOError):
+    """Raised when Binance explicitly reports an order does not exist."""
+
+
+def _is_order_not_found(status: int, payload: Any) -> bool:
+    if status not in {200, 400, 404} or not isinstance(payload, dict):
+        return False
+    if payload.get("code") in (-2013, "-2013"):
+        return True
+    message = str(payload.get("msg", payload.get("message", ""))).strip().lower().rstrip(".")
+    return message in {"order does not exist", "order not found"}
+
+
 class BinanceStocksReadClient:
     """Small read-only client for runtime reconciliation.
 
@@ -55,11 +68,15 @@ class BinanceStocksReadClient:
         try:
             async with self._session.request(method, f"{self.rest_url}{path}", params=query, headers=headers) as response:
                 payload = await response.json(content_type=None)
+                if path == "/sapi/v1/equity/order/detail" and _is_order_not_found(response.status, payload):
+                    raise BinanceOrderNotFoundError(f"Binance Stocks {path} order not found")
                 if response.status >= 400:
                     raise IOError(f"Binance Stocks {path} failed HTTP {response.status}")
                 if isinstance(payload, dict) and str(payload.get("status", "S")).upper() == "F":
                     raise IOError(f"Binance Stocks {path} rejected request")
                 return payload
+        except BinanceOrderNotFoundError:
+            raise
         except (aiohttp.ClientError, TimeoutError, ValueError):
             # Transport exceptions may contain the full signed URL.
             raise IOError(f"Binance Stocks {path} did not return a usable response") from None

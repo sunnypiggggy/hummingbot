@@ -32,7 +32,7 @@ class BinanceStocksRuntimeDeploymentTests(TestCase):
 
     def test_market_stream_subscribes_to_approved_symbols_and_refreshes_holdings(self):
         source = (ROOT / "stocks_runtime" / "app.py").read_text(encoding="utf-8")
-        self.assertIn('whitelist_pairs = [f"{symbol}-USDC"', source)
+        self.assertIn("whitelist_pairs = await initial_stream_pairs(ledger, default_whitelist, direct_symbols)", source)
         self.assertIn("trading_pairs=whitelist_pairs", source)
         self.assertIn("_start_whitelist_order_book_tracker(connector)", source)
         self.assertIn("tracker.start()", source)
