@@ -1085,10 +1085,15 @@ class LivePortfolioGrid(StrategyV2Base):
 
     def _pair_minimum_order_quote(self, pair: str) -> Decimal:
         configured = Decimal(str(self._pair_params(pair)["minimum_order_quote"]))
+        return max(configured, self._exchange_minimum_order_quote(pair))
+
+    def _pair_trading_rule(self, pair: str):
         rules = getattr(self.connector, "trading_rules", {}) or {}
-        rule = rules.get(pair) if isinstance(rules, Mapping) else None
-        exchange_minimum = Decimal(str(getattr(rule, "min_notional_size", "0") or "0"))
-        return max(configured, exchange_minimum)
+        return rules.get(pair) if isinstance(rules, Mapping) else None
+
+    def _exchange_minimum_order_quote(self, pair: str) -> Decimal:
+        rule = self._pair_trading_rule(pair)
+        return Decimal(str(getattr(rule, "min_notional_size", "0") or "0"))
 
     @staticmethod
     def _empty_order_build_status() -> Dict[str, Any]:
@@ -1155,8 +1160,7 @@ class LivePortfolioGrid(StrategyV2Base):
             })
 
     def _pair_amount_filters(self, pair: str) -> tuple[Decimal, Decimal]:
-        rules = getattr(self.connector, "trading_rules", {}) or {}
-        rule = rules.get(pair) if isinstance(rules, Mapping) else None
+        rule = self._pair_trading_rule(pair)
         step = Decimal(str(
             getattr(rule, "min_base_amount_increment", "0") or "0"
         ))
@@ -1509,11 +1513,20 @@ class LivePortfolioGrid(StrategyV2Base):
                 price = Decimal(str(layer["original_price"]))
                 amount = Decimal(str(layer["amount"]))
                 try:
-                    best_bid, best_ask, _ = self._maker_book_snapshot(pair)
+                    best_bid, best_ask, mid_price = self._maker_book_snapshot(pair)
                     minimum = self._pair_minimum_order_quote(pair)
                     amount_step, minimum_amount = self._pair_amount_filters(pair)
                     normalized_price = self._quantized_price(pair, price)
                     normalized_amount = self._quantized_amount(pair, amount)
+                    meets_minimum = amount * price >= minimum
+                    if side == "BUY" and not meets_minimum and self._is_btc_buy_rounding_remainder(
+                        pair, price, amount, minimum,
+                    ):
+                        budget = self._pair_buy_budget(pair, mid_price, self._available_balance(self.config.quote_asset))
+                        meets_minimum = (
+                            budget >= minimum and amount * max(price, mid_price) <= budget
+                            and self._pair_order_counts(pair, active_orders)[0] == 0
+                        )
                     balance_ok = (
                         normalized_amount * normalized_price <= self._available_balance(self.config.quote_asset)
                         if side == "BUY" else
@@ -1523,7 +1536,7 @@ class LivePortfolioGrid(StrategyV2Base):
                         normalized_price == price and normalized_amount == amount
                         and amount >= minimum_amount
                         and (amount_step <= 0 or amount % amount_step == 0)
-                        and amount * price >= minimum and balance_ok
+                        and meets_minimum and balance_ok
                         and self._maker_price_is_safe(
                             side, price, best_bid=best_bid, best_ask=best_ask,
                         )
@@ -1574,13 +1587,31 @@ class LivePortfolioGrid(StrategyV2Base):
             lambda amount: self._quantized_amount(pair, amount),
         )
 
+    def _is_btc_buy_rounding_remainder(
+        self, pair: str, price: Decimal, amount: Decimal, strategy_minimum: Decimal,
+    ) -> bool:
+        if pair != "BTC-FDUSD" or price <= 0 or amount <= 0:
+            return False
+        rule = self._pair_trading_rule(pair)
+        tick = Decimal(str(getattr(rule, "min_price_increment", "0") or "0"))
+        exchange_minimum = self._exchange_minimum_order_quote(pair)
+        step, minimum_amount = self._pair_amount_filters(pair)
+        notional = price * amount
+        return (
+            tick.is_finite() and tick > 0 and price % tick == 0
+            and step > 0 and amount >= minimum_amount and amount % step == 0
+            and exchange_minimum.is_finite() and 0 < exchange_minimum <= notional
+            and 0 < strategy_minimum - notional < price * step
+        )
+
     def _build_buy_orders(
-        self, pair: str, levels: List[Decimal], buy_budget: Decimal,
+        self, pair: str, levels: List[Decimal], buy_budget: Decimal, *,
+        reference_price: Decimal | None = None,
     ) -> List[tuple[Decimal, Decimal]]:
         """Build nearest BUY layers using upward amount-step normalization."""
         minimum = self._pair_minimum_order_quote(pair)
         amount_step, minimum_amount = self._pair_amount_filters(pair)
-        return clip_quantized_buy_levels(
+        orders = clip_quantized_buy_levels(
             levels,
             buy_budget,
             minimum,
@@ -1589,6 +1620,32 @@ class LivePortfolioGrid(StrategyV2Base):
             amount_step=amount_step,
             minimum_amount=minimum_amount,
         )
+        if (orders or pair != "BTC-FDUSD" or not levels or reference_price is None
+                or not minimum <= buy_budget < 2 * minimum):
+            return orders
+        price = self._quantized_price(pair, max(levels))
+        if price <= 0:
+            return []
+        valuation_price = max(price, reference_price)
+        amount = self._quantized_amount(pair, min(minimum / price, buy_budget / valuation_price))
+        # The single layer met the strategy's nominal minimum before rounding.
+        # Only the exchange's lot step may reduce it, within the same funding and inventory limits.
+        if (amount * valuation_price <= buy_budget
+                and self._is_btc_buy_rounding_remainder(pair, price, amount, minimum)):
+            return [(price, amount)]
+        return []
+
+    def _pair_buy_budget(self, pair: str, mid_price: Decimal, remaining_quote: Decimal) -> Decimal:
+        ledger = self.ledgers[pair]
+        budget = min(max(ledger.quote, Decimal("0")), self.config.side_budget_quote, remaining_quote)
+        if self.config.inventory_exit_enabled:
+            inventory_delta = ledger.inventory_delta()
+            extra_quote = max(inventory_delta, Decimal("0")) * mid_price
+            baseline_deficit_quote = max(-inventory_delta, Decimal("0")) * mid_price
+            budget = min(budget, max(
+                baseline_deficit_quote + self.config.max_extra_inventory_quote - extra_quote, Decimal("0"),
+            ))
+        return budget
 
     def _wait_for_order_reconciliation(self, pair: str, reason: str) -> None:
         """Preserve the grid and cancel cursor while waiting for exchange proof."""
@@ -1982,22 +2039,14 @@ class LivePortfolioGrid(StrategyV2Base):
                 self.grid_states[pair] = state
         lower_levels = [level for level in state.levels if level < mid_price]
         upper_levels = [level for level in state.levels if level > mid_price]
-        buy_limits = [max(ledger.quote, Decimal("0")), self.config.side_budget_quote]
-        if self.config.inventory_exit_enabled:
-            extra_quote = max(ledger.inventory_delta(), Decimal("0")) * mid_price
-            baseline_deficit_quote = max(-ledger.inventory_delta(), Decimal("0")) * mid_price
-            buy_limits.append(max(
-                baseline_deficit_quote + self.config.max_extra_inventory_quote - extra_quote,
-                Decimal("0"),
-            ))
-        buy_budget = min(*buy_limits, remaining_quote)
+        buy_budget = self._pair_buy_budget(pair, mid_price, remaining_quote)
         minimum_order_quote = self._pair_minimum_order_quote(pair)
         amount_step, _ = self._pair_amount_filters(pair)
         buy_orders: List[tuple[Decimal, Decimal]] = []
         buy_build_error: Optional[str] = None
         if (lower_levels and self.technical_buy_enabled_by_pair.get(pair, False)
                 and self._continuous_entry_allowed(pair)):
-            buy_orders = self._build_buy_orders(pair, lower_levels, buy_budget)
+            buy_orders = self._build_buy_orders(pair, lower_levels, buy_budget, reference_price=mid_price)
             if buy_budget >= minimum_order_quote and not buy_orders:
                 status = self._order_status(pair)
                 status.update({

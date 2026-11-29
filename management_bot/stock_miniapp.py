@@ -1,8 +1,10 @@
 """Same-origin HTTP surface behind the operator's HTTPS reverse proxy."""
 
+import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import threading
 import time
@@ -11,7 +13,40 @@ from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 from management_bot.clients import ServiceError, StocksClient
-from management_bot.stock_desk import ACTIONS, SYMBOL, order_input, preset_order
+from management_bot.stock_desk import ACTIONS, IDENTIFIER, SYMBOL, order_input, preset_order
+
+
+ORDER_PAGE_SIZE = 20
+ORDER_FEED_KEY = re.compile(r"[a-z]+:[A-Za-z0-9_.-]{1,128}\Z")
+
+
+def _order_feed_cursor(token, view, round_id):
+    if not token:
+        return None, None
+    try:
+        if len(token) > 2048:
+            raise ValueError
+        saved = json.loads(base64.b64decode(token, altchars=b"-_", validate=True))
+        if not isinstance(saved, list) or len(saved) != 4 or saved[:2] != [view, round_id]:
+            raise ValueError
+        runtime, draft = saved[2:]
+        if runtime is not None and (not isinstance(runtime, str) or not 0 < len(runtime) <= 1024):
+            raise ValueError
+        if draft is not None and (
+            not isinstance(draft, list) or len(draft) != 2 or type(draft[0]) is not int
+            or not isinstance(draft[1], str) or not ORDER_FEED_KEY.fullmatch(draft[1])
+        ):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ValueError("订单分页无效，请刷新后重新查询") from None
+    return runtime, tuple(draft) if draft else None
+
+
+def _receipt_reference(receipt):
+    payload = receipt["payload"]
+    if receipt["action"] == "reduce":
+        return "reduce-" + receipt["id"]
+    return payload.get("target") or payload.get("id")
 
 
 def verified_admin_fields(raw, token, admin_id, now):
@@ -124,6 +159,56 @@ class MiniApp:
             raise PermissionError("会话已过期，请从管理 Bot 私聊重新打开")
         return row["owner"]
 
+    def _read_order_feed(self, client, owner, query):
+        view = query.get("view", ["all"])[0]
+        round_id = query.get("round_id", [None])[0]
+        if view not in {"all", "pending", "filled"} or (
+            round_id and (len(round_id) < 8 or not IDENTIFIER.fullmatch(round_id))
+        ):
+            raise ValueError("订单筛选无效")
+        runtime_cursor, draft_cursor = _order_feed_cursor(query.get("cursor", [None])[0], view, round_id)
+        receipts = self.desk.order_feed_receipts(owner, view=view) if not round_id and view != "filled" else []
+        references = {_receipt_reference(receipt) for receipt in receipts}
+        params = {"view": view}
+        if runtime_cursor:
+            params["cursor"] = runtime_cursor
+        if round_id:
+            params["round_id"] = round_id
+        ids = sorted(ref for ref in references if isinstance(ref, str) and IDENTIFIER.fullmatch(ref))
+        if ids:
+            params["intent_ids"] = ",".join(ids)
+        result = client.desk_read("order-feed", **params)
+        matched = set(result.get("matched_intent_ids", []))
+        entries = [((row["sort_at_ms"], row["key"]), False, row) for row in result["items"]]
+        for receipt in receipts:
+            if receipt["mode"] != result["runtime_mode"]:
+                continue
+            if receipt["state"] != "READY" and _receipt_reference(receipt) in matched:
+                continue
+            point = (int(receipt["created"] * 1000), "draft:" + receipt["id"])
+            if draft_cursor is not None and point >= draft_cursor:
+                continue
+            if receipt["state"] in {"QUEUED", "ACCEPTED", "PARTIAL"}:
+                receipt["state"] = "UNKNOWN"
+            entries.append((point, True, {**receipt, "order_feed_at_ms": point[0], "order_feed_key": point[1]}))
+        entries.sort(key=lambda entry: entry[0], reverse=True)
+        items, drafts = [], []
+        for point, is_draft, row in entries[:ORDER_PAGE_SIZE]:
+            if is_draft:
+                drafts.append(row)
+                draft_cursor = point
+            else:
+                items.append(row)
+                runtime_cursor = row["cursor"]
+        next_cursor = None
+        if len(entries) > ORDER_PAGE_SIZE or result.get("next_cursor"):
+            state = [view, round_id, runtime_cursor, draft_cursor]
+            next_cursor = base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
+        return {
+            "items": items, "drafts": drafts, "next_cursor": next_cursor,
+            "runtime_mode": result["runtime_mode"], "warnings": result.get("warnings", []),
+        }
+
     def read(self, client, owner, route, query):
         if route == "status":
             health = client.health()
@@ -135,6 +220,13 @@ class MiniApp:
             return self.desk.recent(owner)
         if route.startswith("intents/"):
             return self.desk.reconcile(client, owner, route.split("/", 1)[1])
+        if route == "order-feed":
+            return self._read_order_feed(client, owner, query)
+        if route.startswith("order-feed/"):
+            key = route.split("/", 1)[1]
+            if not ORDER_FEED_KEY.fullmatch(key):
+                raise ValueError("订单编号无效")
+            return client.order_feed_detail(key)
         if route in {"positions", "managed", "whitelist", "limits", "executors", "scheduled"}:
             return getattr(
                 client,

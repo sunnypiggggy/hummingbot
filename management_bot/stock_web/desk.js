@@ -92,7 +92,7 @@ function safeLink(url, title){
 const sheet=$("sheet");
 let session=sessionStorage.getItem("stockSession")||"", health={}, port=null, roundData=[], ticket=null, editor=null;
 let tab=Object.hasOwn(pages,location.hash.slice(1))?location.hash.slice(1):"holdings";
-let pageVersion=0, sheetVersion=0, selectedRound=null, orderKind="intents", orderSelection=null, tradeFilter="全部", equityWindow="24h", editingStrategy=false;
+let pageVersion=0, sheetVersion=0, selectedRound=null, orderKind="all", orderSelection=null, tradeFilter="全部", equityWindow="24h", editingStrategy=false;
 let viewReceipt=null, returnDraft=null, confirmBusy=false;
 let riskNotice="", statusError="", syncingStatus=false, loadingPage=false;
 const permissionReasons={
@@ -515,12 +515,17 @@ async function prepare(form,back=null){
   if(version!==sheetVersion)return;
   returnDraft=back;receipt(intent);
 }
-async function queryIntent(id){
+async function queryIntent(id,pendingProof=false){
   const version=++sheetVersion;
   openSheet("查询订单状态",hint("正在按原编号查询…"));
   try{const result=await api("intents/"+encodeURIComponent(id));
-    if(version===sheetVersion&&sheet.open)receipt(result);
-  }catch(err){if(version===sheetVersion)openSheet("查询订单状态",el("div","",hint("意向编号 "+id),hint(err.message)),[btn("按原编号重查",()=>queryIntent(id))]);}
+    if(version===sheetVersion&&sheet.open){
+      receipt(result);
+      if(pendingProof&&!terminalRoundStates.includes(result.state))
+        $("sheetBody").prepend(orderWarning("状态待核对 · 已保存回执"));
+    }
+  }catch(err){if(version===sheetVersion)openSheet("查询订单状态",el("div","",hint("意向编号 "+id),hint(err.message)),
+    [btn("按原编号重查",()=>queryIntent(id,pendingProof))]);}
 }
 function receipt(v){
   viewReceipt=v;
@@ -986,7 +991,7 @@ function roundCard(r){
     ["下一档预算",finite(p.next?.budget)?decimal(p.next.budget)+" USDC":"—"],
     ...(r.state==="COMPLETED"?[["本轮净收益",decimal(r.net_profit)+" USDC"]]:[])]));
   if(r.reason||p.reason)card.append(hint(r.reason||p.reason));
-  const controls=el("div","actions",btn("查看关联委托",()=>{orderSelection=r.id;orderKind="session-orders";return navigate("orders");}));
+  const controls=el("div","actions",btn("查看关联委托",()=>openRoundOrders(r.id)));
   if(r.state==="PAUSED"&&!r.stop_buys)controls.append(btn("继续等待",()=>prepare({action:"round_resume",target:r.id})));
   if(!["COMPLETED","RECONCILING"].includes(r.state)&&!r.stop_buys)controls.append(btn("停止新增买入",()=>prepare({action:"round_stop",target:r.id})));
   if(health.runtime_mode==="LIVE"&&r.state!=="COMPLETED"&&!r.force_close)
@@ -1074,186 +1079,270 @@ function renderStrategy(){
   return root;
 }
 
-const orderKinds={intents:"意向与回执","session-orders":"限价委托",open:"未结委托",scheduled:"排队",orders:"历史委托",trades:"成交",executors:"执行中"};
+const orderKinds={all:"全部",pending:"待处理",filled:"成交"};
 const orderStates={
-  WAITING_QUOTE:"等待可交易盘口", LOCKED:"已锁价 · 待提交", WAITING_BAND:"等待价带",
-  WAITING_SESSION:"等待交易时段", WAITING_PREFLIGHT:"等待执行条件", ACTIVATING:"激活中",
-  CANCEL_PENDING:"撤单核对中", NEW:"已挂单"
+  WAITING_QUOTE:"等待可交易盘口",LOCKED:"已锁价 · 待提交",WAITING_BAND:"等待价带",
+  WAITING_SESSION:"等待交易时段",WAITING_PREFLIGHT:"等待执行条件",ACTIVATING:"激活中",
+  CANCEL_PENDING:"撤单核对中",NEW:"已挂单",PENDING:"待核对",FAILED:"失败",ACTIVE:"执行中",RUNNING:"执行中",
 };
 const orderReasons={
   "Waiting for the confirmed trading session":"等待已确认的交易时段",
   "Waiting for a verified Binance overnight transition":"等待币安确认夜盘已开启",
-  waiting_for_market_open:"等待盘中开市", waiting_for_extended:"等待可交易时段",
-  quote_stale:"当前盘口已过期"
+  waiting_for_market_open:"等待盘中开市",waiting_for_extended:"等待可交易时段",
+  quote_stale:"当前盘口已过期",
 };
-const orderMetric=(title,value)=>el("div","",el("dt","",title),el("dd","",value));
-const moneyUSDC=(amount)=>decimal(amount)+" USDC";
-const orderPrice=(amount)=>moneyUSDC(amount)+" / 股";
-const stockShares=(amount)=>shares(amount)+" 股";
-const receiptKey=(action,id)=>action+":"+id;
-const hasRuntimeReceipt=r=>["session_order","session_round"].includes(r.action)
-  && !["READY","PREVIEW_ONLY"].includes(r.state);
-let orderRows=[],orderSnapshots=new Map(),orderError="",roundError="";
+const orderCache=new Map(), orderDetailCache=new Map();
+let orderCacheSession=null,roundError="";
 
-function intentRecord(v){
-  const latest=orderSnapshots.get(receiptKey(v.action,v.payload?.id??v.id));
-  const pre=v.preview||{},saved=v.result||{}, result=latest??saved;
-  const operation=Boolean(v.payload?.target);
-  const context=result.schedule||result.ledger||result.executor||result;
-  const terms={...pre.target_terms,...pre.request,...result.request,...v.payload};
-  const stage=!operation&&hasRuntimeReceipt(v)?(result.state||v.state):v.state;
-  const kind=terms.order_type??terms.kind??(v.action==="session_order"?"LIMIT":null);
-  const session=terms.session??pre.desk?.ticket?.session??result.target_session??context.target_session??pre.target_session;
-  const symbol=terms.symbol??result.symbol??context.symbol??pre.symbol;
-  const round=v.action==="session_round";
-  const intentAction=round||operation||!terms.side?label(v.action):label(terms.side);
-  const header=el("div","intent-title",el("strong","",symbol?symbol+" · "+intentAction:intentAction),
-    el("span","badge intent-state",orderStates[stage]??intentState(v.action,stage)));
-  const metrics=el("dl","intent-metrics");
-  const add=(title,value)=>{if(value!=null&&value!=="")metrics.append(orderMetric(title,value));};
-  if(session||kind)add(round?"交易时段":"委托方式",[session==="MARKET_OPEN"?"盘中":session&&label(session),kind&&label(kind)].filter(Boolean).join(" · "));
-  if(round&&finite(terms.first_amount)){
-    const addCount=Number(terms.adds);
-    const parallel=terms.buy_dispatch==="PARALLEL_LIMITS", budget=roundBuyBudget(terms);
-    for(const [title,value] of roundDispatchDetails(terms,budget))add(title,value);
-    if(!parallel&&finite(budget))add("策略预算上限",moneyUSDC(budget));
-    add("首买规则",finite(terms.first_drop)?(parallel?"限价低于基准 ":"跌 ")+terms.first_drop+"% · "+moneyUSDC(terms.first_amount):null);
-    if(addCount>0&&finite(terms.spacing)&&finite(terms.add_amount)){
-      add("后续补仓",(parallel?"限价每档再低 ":"每再跌 ")+terms.spacing+" 个百分点 · "+moneyUSDC(terms.add_amount)+" · 最多 "+addCount+" 次");
+function orderContext(){
+  if(orderCacheSession!==session){
+    orderCache.clear();orderDetailCache.clear();orderCacheSession=session;
+  }
+  return {session,mode:health.runtime_mode,view:orderKind,round:orderSelection};
+}
+function orderCacheKey({mode,view,round}){return JSON.stringify([mode,view,round]);}
+function orderRequestCurrent(context,version){
+  return tab==="orders"&&version===pageVersion&&context.session===session&&
+    context.mode===health.runtime_mode&&context.view===orderKind&&context.round===orderSelection;
+}
+function orderEntrySort(a,b){
+  return b.at-a.at||(a.key<b.key?1:a.key>b.key?-1:0);
+}
+async function readOrderPage(context,cursor){
+  const params=new URLSearchParams({view:context.view});
+  if(context.round)params.set("round_id",context.round);
+  if(cursor)params.set("cursor",cursor);
+  const result=await api("order-feed?"+params);
+  if(result.runtime_mode!==context.mode||!Array.isArray(result.items)||!Array.isArray(result.drafts))
+    throw Error("订单回执格式或交易模式待核对");
+  const entries=new Map();
+  for(const draft of result.drafts){
+    if(draft?.mode!==context.mode||!draft.id)continue;
+    const key=draft.order_feed_key??"intent:"+draft.id;
+    entries.set(key,{key,at:Number(draft.order_feed_at_ms??Number(draft.created)*1000)||0,draft});
+  }
+  for(const record of result.items){
+    if(!record?.key)continue;
+    entries.set(record.key,{key:record.key,at:Number(record.sort_at_ms)||0,record});
+  }
+  return {entries:[...entries.values()].sort(orderEntrySort),cursor:result.next_cursor||null,
+    warnings:Array.isArray(result.warnings)?result.warnings:[],error:""};
+}
+function setOrderPageError(context,error){
+  const key=orderCacheKey(context);
+  if([401,403].includes(error.status)){orderCache.clear();orderDetailCache.clear();}
+  const previous=orderCache.get(key);
+  orderCache.set(key,{...previous,error:error.message});
+}
+async function refreshOrders(version){
+  const context=orderContext(),key=orderCacheKey(context);
+  try{
+    const page=await readOrderPage(context);
+    if(!orderRequestCurrent(context,version))return;
+    if(page.warnings.length){
+      const keys=new Set(page.entries.map(entry=>entry.key));
+      const prior=orderCache.get(key)?.entries??[];
+      page.entries.push(...prior.filter(entry=>entry.record?.source==="external"&&!keys.has(entry.key))
+        .map(entry=>({...entry,stale:true})));
+      page.entries.sort(orderEntrySort);
     }
-    if(finite(terms.take_value)){
-      add("止盈规则",terms.take_mode==="NET"?"净赚 "+moneyUSDC(terms.take_value):
-        terms.take_mode==="PERCENT"?"较含费均价上涨 "+terms.take_value+"%":null);
-    }
-    const progress=result.projection;
-    if(progress?.accounting_verified===true&&finite(progress.qty))add("本轮剩余持股",stockShares(progress.qty));
-    if(progress?.next&&finite(progress.next.price))add("下一档买价",orderPrice(progress.next.price)+
-      (finite(progress.next.budget)?" · "+moneyUSDC(progress.next.budget):""));
-    if(finite(progress?.target))add("当前目标卖价",orderPrice(progress.target));
-    for(const [title,value] of takeProfitDetails(progress))add(title,value);
-    if(result.state==="COMPLETED"&&finite(result.net_profit))add("本轮实际净收益",moneyUSDC(result.net_profit));
-    else{
-      const simulated=["READY","PREVIEW_ONLY"].includes(v.state);
-      const view=simulated?pre.projection:progress;
-      for(const [title,value] of estimatedExitDetails(view?.estimated_exit,view,simulated))add(title,value);
-    }
+    orderCache.set(key,page);
+  }catch(err){
+    if(orderRequestCurrent(context,version))setOrderPageError(context,err);
+  }
+}
+async function loadMoreOrders(){
+  const context=orderContext(),version=pageVersion,key=orderCacheKey(context),previous=orderCache.get(key);
+  if(!previous?.cursor||previous.error)return;
+  try{
+    const page=await readOrderPage(context,previous.cursor);
+    if(!orderRequestCurrent(context,version))return;
+    const oldKeys=new Set(previous.entries.map(entry=>entry.key));
+    const firstAdditional=page.entries.find(entry=>!oldKeys.has(entry.key))?.key;
+    const entries=new Map([...previous.entries,...page.entries].map(entry=>[entry.key,entry]));
+    orderCache.set(key,{...page,entries:[...entries.values()].sort(orderEntrySort),
+      warnings:[...new Set([...previous.warnings,...page.warnings])]});
+    paint();
+    const firstCard=[...$("screen").querySelectorAll("[data-order-key]")].find(card=>card.dataset.orderKey===firstAdditional);
+    (firstCard?.querySelector("button")||$("screen").querySelector("[data-order-more]")||
+      $("screen").querySelector(".order-filters [aria-pressed='true']"))?.focus();
+  }catch(err){
+    if(!orderRequestCurrent(context,version))return;
+    setOrderPageError(context,err);
+    paint();
+    $("screen").querySelector("[data-order-retry]")?.focus();
+  }
+}
+function orderTitle(r){
+  if(r.kind==="round")return text(r.symbol)+" · 单轮策略";
+  const description=r.side?label(r.side):r.kind==="schedule"?"排队委托":"委托";
+  return r.symbol?r.symbol+" · "+description:description;
+}
+function orderState(r){
+  if(["CANCELED","CANCELLED"].includes(r.state)&&r.filled)return "已撤销 · 部分成交";
+  return orderStates[r.state]??(r.state?label(r.state):"状态待核对");
+}
+const orderAmount=(v)=>finite(v)?decimal(v)+" USDC":null;
+const orderQuantity=(v)=>finite(v)?shares(v)+" 股":null;
+function orderUnitPrice(v){
+  return finite(v)?Number(v).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:8})+" USDC / 股":null;
+}
+function orderCountLabel(r){
+  return [finite(r.order_count)?r.order_count+" 笔委托":null,
+    finite(r.execution_count)?r.execution_count+" 笔成交":null].filter(Boolean).join(" · ");
+}
+function orderWarning(message){
+  const warning=el("p","error order-warning",message);
+  warning.setAttribute("role","status");return warning;
+}
+function orderMetrics(pairs){
+  const valid=pairs.filter(([,v])=>v!=null&&v!=="—");
+  return valid.length?el("dl","intent-metrics order-metrics",...valid.map(([k,v])=>
+    el("div","",el("dt","",k),el("dd","",v)))):null;
+}
+function orderHeading(record){
+  const r=record, complete=r.state==="COMPLETED", round=r.kind==="round";
+  const name=el("div","order-name",el("strong","identity",orderTitle(r)),
+    r.source==="external"?el("small","order-source","币安账户委托"):null);
+  return [
+    el("div","intent-title",name,el("span","badge intent-state",orderState(r))),
+    round?orderMetrics([
+      ["累计买入",orderQuantity(r.bought)],["累计卖出",orderQuantity(r.sold)],
+      [complete?"完成时间":"剩余持仓",complete?when(r.completed_at_ms??r.sort_at_ms):orderQuantity(r.remaining)],
+      ["实际净收益",complete?orderAmount(r.net_profit):null],
+    ]):orderMetrics([
+      ["委托股数",orderQuantity(r.quantity)],["累计已成",orderQuantity(r.filled_qty)],
+      [r.pending?"剩余股数":"未成交股数",orderQuantity(r.remaining_qty)],["每股价格",orderUnitPrice(r.price)],
+    ]),
+    !round&&finite(r.sort_at_ms)?el("p","meta",when(r.sort_at_ms)):null,
+    r.pending&&r.reason?el("p","intent-note",orderReasons[r.reason]??r.reason):null,
+  ];
+}
+function orderControls(record,stale=false){
+  if(stale||statusError||liveBlock()||health.runtime_mode!=="LIVE"||record.pending!==true)return [];
+  const allowed=new Set(["session_cancel","cancel_schedule","pause","close","round_stop","round_resume","round_close",
+    "session_round_early_take_profit","session_round_cancel_take_profit"]);
+  return (Array.isArray(record.controls)?record.controls:[])
+    .filter(control=>allowed.has(control.action)&&typeof control.target==="string"&&control.target)
+    .map(({action,target})=>btn(label(action),()=>prepare({action,target}),["close","round_close"].includes(action)?"sell":""));
+}
+function orderFeedCard(record,stale){
+  const open=btn(record.kind==="round"?(orderCountLabel(record)||"查看关联委托"):"查看委托详情",
+    ()=>openOrderFeedDetail(record));
+  const actions=el("div","actions order-actions",open,...orderControls(record,stale));
+  const card=el("article","receipt order-card",...orderHeading(record),
+    stale?el("p","meta","状态待核对 · 上次核实记录"):null,actions);
+  card.dataset.orderKey=record.key;return card;
+}
+function draftOrderCard(v,stale){
+  const p=v.payload||{}, pre=v.preview||{}, pending=v.state==="READY"&&!stale;
+  const symbol=p.symbol??pre.symbol??pre.target_terms?.symbol;
+  const title=[symbol,label(p.side||v.action)].filter(Boolean).join(" · ");
+  const state=pending?"待确认":terminalRoundStates.includes(v.state)?intentState(v.action,v.state):"状态待核对";
+  const card=el("article","receipt order-card",
+    el("div","intent-title",el("strong","identity",title),el("span","badge",state)),
+    el("p","meta",when(v.created)),el("div","actions order-actions",
+      btn(pending?"查看预检":"按原编号查询",()=>queryIntent(v.id,v.state==="UNKNOWN"))));
+  card.dataset.orderKey=v.order_feed_key??"intent:"+v.id;
+  return card;
+}
+function orderIdentifiers(r){
+  const pairs=[
+    ["策略编号",r.round_id],["币安委托号",r.exchange_order_id],["客户端委托号",r.client_order_id],
+    ["执行编号",r.executor_id],["委托编号",r.session_order_id],["排队编号",r.schedule_id],
+  ].filter(([,value])=>value);
+  return pairs.length?el("details","order-identifiers",el("summary","","查看原编号"),detail(pairs)):null;
+}
+function orderExecutions(r){
+  const trades=Array.isArray(r.executions)?r.executions:[];
+  if(!trades.length)return r.filled?hint("逐笔成交待核对"):null;
+  const listing=el("ul","order-executions");
+  for(const fill of trades)listing.append(el("li","",
+    row(el("strong","",[label(fill.side??r.side),orderQuantity(fill.quantity)].filter(Boolean).join(" · ")),
+      orderUnitPrice(fill.price)),el("small","",when(fill.at_ms)),
+    fill.id?detail([["成交编号",fill.id]]):null));
+  return el("section","stack",el("h3","",trades.length+" 笔成交"),listing);
+}
+function orderDetailBody(record,summary,error=""){
+  const view=record??summary, children=Array.isArray(record?.orders)?record.orders:[];
+  const detailWarnings=Array.isArray(record?.warnings)?record.warnings:[];
+  const renderFees=(r)=>finite(r.fee)||r.filled?detail([["累计手续费",orderAmount(r.fee)??"待核对"]]):null;
+  const display=el("div","stack",...orderHeading(view),
+    ...detailWarnings.map(message=>orderWarning(String(message))),
+    error?orderWarning("状态待核对 · "+error):null);
+  if(view.kind==="round"){
+    const count=orderCountLabel(view);
+    if(count)display.append(el("h3","",count));
+    const remaining=orderQuantity(view.remaining);
+    if(view.state==="COMPLETED"&&remaining!=null)display.append(detail([["本轮剩余持仓",remaining]]));
+    const ids=orderIdentifiers(view);
+    if(ids)display.append(ids);
+    for(const child of children)display.append(el("article","receipt order-child",...orderHeading(child),renderFees(child),
+      orderIdentifiers(child),orderExecutions(child)));
+    if(record&&!children.length&&!error&&!detailWarnings.length)display.append(el("p","empty","暂无关联委托"));
   }else{
-    const inclusive=terms.market_total_budget??(v.action==="session_order"?terms.quote_budget:null);
-    if(terms.side==="BUY"&&finite(inclusive))add("含费预算",moneyUSDC(inclusive));
-    else if(terms.side==="BUY"&&finite(terms.quote_budget))add("买入预算",moneyUSDC(terms.quote_budget));
-    const marketBudget=terms.side==="BUY"&&kind==="MARKET"&&finite(terms.quote_budget);
-    const ledgerOrder=context.orders?.length===1?context.orders[0]:null;
-    const ordered=marketBudget?context.quantity??ledgerOrder?.requested_base:
-      context.quantity??context.requested_shares??terms.shares??terms.amount;
-    if(!operation&&finite(ordered)){
-      add(terms.side==="SELL"?"卖出股数":"委托股数",stockShares(ordered));
-    }
-    if(finite(context.locked_price))add("已锁定限价",orderPrice(context.locked_price));
-    else if(finite(terms.price))add("每股限价",orderPrice(terms.price));
-    else if(finite(terms.offset_pct))add("首盘口定价",Number(terms.offset_pct)===0?"按首个合资格对手价":
-      "首个合资格对手价 "+(Number(terms.offset_pct)>0?"+":"")+terms.offset_pct+"%");
-    if(v.action==="session_round_early_take_profit"){
-      add("止盈挂单时机",takeProfitTiming[pre.take_profit_timing]);
-      if(finite(pre.target))add("止盈目标价",orderPrice(pre.target));
-      for(const [title,value] of takeProfitDetails(result.projection))add(title,value);
-      if(result.state!=="COMPLETED"){
-        const view=v.state==="READY"?pre:result.projection;
-        for(const [title,value] of estimatedExitDetails(view?.estimated_exit,view))add(title,value);
-      }
-    }
-    const target=context.target_trading_date??context.target_date??pre.target_trading_date;
-    if(target)add("目标交易日",target+"（美东）");
-    const fills=v.fills?.filter(fill=>!terms.side||fill.side===terms.side);
-    const filled=context.cumulative_base??(fills?.length&&fills.every(f=>finite(f.quantity))?
-      fills.reduce((total,f)=>total+Number(f.quantity),0):null);
-    if(!operation&&context.accounting_verified!==false&&finite(filled)){
-      add("累计已成",stockShares(filled));
-      if(finite(ordered))add(["CANCELED","CANCELLED","EXPIRED","REJECTED"].includes(stage)?"未成交股数":"剩余股数",
-        stockShares(Math.max(0,Number(ordered)-Number(filled))));
-    }
+    const order=children[0]??view;
+    const fields=[renderFees(order),orderIdentifiers(order),orderExecutions(order)].filter(Boolean);
+    display.append(...fields);
   }
-  const card=el("article","receipt intent-card",header);
-  if(metrics.childElementCount)card.append(metrics);
-  const reason=context.reason??context.last_block_reason??result.reason??(
-    ["READY","PREVIEW_ONLY"].includes(stage)?pre.reason:null);
-  if(reason)card.append(el("p","intent-note",orderReasons[reason]??reason));
-  const timestamp=when(context.confirmed_at_ms??result.confirmed_at_ms??v.created);
-  const identification=el("details","intent-ids",el("summary","","回执详情"),
-    detail([["意向编号",v.id],["交易模式",label(v.mode)],
-      ...(timestamp!=="—"?[[context.confirmed_at_ms||result.confirmed_at_ms?"确认时间":"创建时间",timestamp]]:[]),
-      ...(context.day_close_ms?[["交易日截止",when(context.day_close_ms)]]:[]),
-      ...(hasRuntimeReceipt(v)?[["状态来源",latest?"Runtime 当前状态":"上次保存的回执"]]:[]),
-      ...(context.exchange_order_id?[["币安委托号",context.exchange_order_id]]:[]),
-      ...(operation?[["原编号",terms.target]]:[])]));
-  const footer=el("footer","intent-controls",identification,
-    btn(["READY","PREVIEW_ONLY"].includes(v.state)?"查看预检":round?"查看策略回执":"查询订单状态",
-      ()=>{returnDraft=null;return queryIntent(v.id);}));
-  card.append(footer);
-  return card;
+  return display;
 }
-
-async function readIntentSnapshots(intents){
-  const routes=[["session_order","session-orders"],["session_round","rounds?state=all"]].filter(([action])=>
-    intents.some(v=>v.action===action&&hasRuntimeReceipt(v)&&v.mode===health.runtime_mode));
-  const groups=await Promise.allSettled(routes.map(([,path])=>api(path)));
-  const snapshots=new Map();
-  for(const [index,group] of groups.entries()){
-    if(group.status!=="fulfilled")continue;
-    const [action]=routes[index];
-    const ids=new Set(intents.filter(v=>v.action===action&&hasRuntimeReceipt(v)&&v.mode===health.runtime_mode)
-      .map(v=>v.payload?.id??v.id));
-    for(const runtime of collection(group.value)){
-      if(ids.has(runtime?.id))snapshots.set(receiptKey(action,runtime.id),runtime);
-    }
+async function openOrderFeedDetail(summary){
+  const context=orderContext(),key=JSON.stringify([context.mode,summary.key]),version=++sheetVersion;
+  viewReceipt=null;returnDraft=null;
+  const title=orderTitle(summary),prior=orderDetailCache.get(key);
+  openSheet(title,prior?orderDetailBody(prior,summary):hint("正在读取委托和成交…"));
+  const current=()=>version===sheetVersion&&sheet.open&&context.session===session&&context.mode===health.runtime_mode;
+  try{
+    const result=await api("order-feed/"+encodeURIComponent(summary.key));
+    if(!current())return;
+    if(result.runtime_mode!==context.mode||result.key!==summary.key||!Array.isArray(result.orders))
+      throw Error("原订单编号或交易模式待核对");
+    orderDetailCache.set(key,result);
+    openSheet(title,orderDetailBody(result,summary),orderControls(result));
+  }catch(err){
+    if(!current())return;
+    const unauthorized=[401,403].includes(err.status);
+    if(unauthorized){setOrderPageError(context,err);paint();}
+    openSheet(title,unauthorized?orderWarning("订单读取权限待核对"):orderDetailBody(prior,summary,err.message),
+      [btn("重新查询",()=>openOrderFeedDetail(summary))]);
   }
-  return snapshots;
 }
-function orderRecord(record){
-  const r=record, p=r.request||r.request_payload||r, key=r.id??r.schedule_id??r.executor_id;
-  const state=r.state??r.status??r.orderStatus;
-  const roundId=p.round_id??r.round_id, side=r.side??p.side;
-  const terminal=["FILLED","CANCELED","CANCELLED","COMPLETED","EXPIRED","REJECTED"].includes(state);
-  const strategySell=orderKind==="session-orders"&&roundId&&side==="SELL";
-  const confirmed=strategySell&&r.exchange_order_id&&(
-    ["OPEN","PARTIALLY_FILLED"].includes(state)||terminal&&r.accounting_verified===true);
-  const badge=strategySell&&!confirmed&&!terminal?(
-    ["SUBMITTING","UNKNOWN","RECONCILING","CANCEL_PENDING"].includes(state)?takeProfitStates.PENDING_RECONCILIATION:takeProfitStates.WAITING
-  ):label(state);
-  const total=r.quantity??r.qty??r.totalQty??r.originalQty??r.amount??p.shares,
-        filled=r.cumulative_base??r.executedQty??r.cumQty??r.filledQty;
-  const pairs=[["状态",badge]];
-  if(!strategySell||confirmed)pairs.push(["委托股数",shares(total)],["累计已成",shares(filled)],
-    ["剩余股数",finite(total)&&finite(filled)?shares(Math.max(0,Number(total)-Number(filled))):"—"]);
-  if(orderKind==="trades")pairs.splice(1,3,["本笔成交",shares(r.quantity??r.qty??r.executedQty??r.filledQty)+" 股"],
-    ["成交费用",text(r.commission??r.fee??r.fees)+" "+(r.commissionAsset??r.feeAsset??"")]);
-  if(!strategySell||confirmed)pairs.push(["每股价格",asPrice(r.locked_price??r.price??r.avgFilledPrice??r.filledPrice??r.limitPrice)]);
-  pairs.push(["订单编号",r.orderId??r.exchange_order_id??key]);
-  if(r.executionId||r.tradeId)pairs.push(["成交编号",r.executionId??r.tradeId]);
-  if(roundId)pairs.push(["策略编号",roundId]);
-  if(r.target_trading_date||r.target_session)pairs.push(["预计激活",r.target_trading_date??r.target_session]);
-  if(r.tradingSession||p.session)pairs.push(["交易时段",label(r.tradingSession??p.session)]);
-  if(r.created_at||r.executionAt||r.time)pairs.push(["时间",when(r.executionAt??r.created_at??r.time)]);
-  const card=el("article","receipt",row(el("strong","",text(r.symbol??p.symbol)+" · "+label(side)),el("span","badge",badge)),detail(pairs));
-  if(strategySell&&r.reason)card.append(hint(r.reason));
-  if(!terminal&&key){
-    if(orderKind==="session-orders"&&!roundId)card.append(btn("撤销余量",()=>prepare({action:"session_cancel",target:key})));
-    if(orderKind==="scheduled")card.append(btn("撤销排队",()=>prepare({action:"cancel_schedule",target:key})));
-    if(orderKind==="executors"){
-      const controls=el("div","actions",btn("撤销委托",()=>prepare({action:"pause",target:key})));
-      if(r.executor_type==="position_executor")controls.append(btn("平仓",()=>prepare({action:"close",target:key})));
-      card.append(controls);
-    }
-  }
-  return card;
+async function openRoundOrders(roundId){
+  orderSelection=roundId;orderKind="all";
+  await navigate("orders");
+  const context=orderContext();
+  if(tab!=="orders"||context.round!==roundId)return;
+  const page=orderCache.get(orderCacheKey(context));
+  const record=page?.entries?.find(({record})=>record?.kind==="round"&&record.round_id===roundId)?.record;
+  if(record)await openOrderFeedDetail(record);
 }
 function renderOrders(){
-  const root=el("div","stack");
-  root.append(choice("订单记录",Object.entries(orderKinds).map(([value,name])=>({value,name})),orderKind,async v=>{orderKind=v;orderSelection=null;await refreshPage(false);}));
-  if(orderSelection)root.append(row(hint("策略编号 "+orderSelection),btn("显示全部",async()=>{orderSelection=null;await refreshPage(false);})));
-  if(orderError){root.append(el("p","error",orderError));return root;}
-  const filtered=orderSelection?orderRows.filter(r=>(r.request?.round_id??r.round_id)===orderSelection):orderRows;
-  if(!filtered.length)root.append(el("p","empty","暂无"+orderKinds[orderKind]+"记录"));
-  for(const r of filtered)root.append(orderKind==="intents"?intentRecord(r):orderRecord(r));
+  const context=orderContext(),page=orderCache.get(orderCacheKey(context));
+  const filter=el("div","choices order-filters");
+  filter.setAttribute("role","group");filter.setAttribute("aria-label","订单分类");
+  for(const [value,name] of Object.entries(orderKinds)){
+    const button=btn(name,async()=>{
+      orderKind=value;orderSelection=null;await refreshPage(false);
+    });
+    button.setAttribute("aria-pressed",String(value===orderKind));filter.append(button);
+  }
+  const root=el("div","stack",filter);
+  if(orderSelection)root.append(row(hint("当前策略的关联委托"),
+    btn("显示全部",async()=>{orderSelection=null;await refreshPage(false);})));
+  if(page?.error)root.append(orderWarning("状态待核对 · "+page.error));
+  for(const warning of page?.warnings??[])root.append(orderWarning("状态待核对 · "+warning));
+  for(const entry of page?.entries??[])root.append(entry.draft
+    ?draftOrderCard(entry.draft,Boolean(page.error)):orderFeedCard(entry.record,Boolean(page.error)||entry.stale));
+  if(!page?.entries?.length&&!page?.error&&!page?.warnings?.length)
+    root.append(el("p","empty",orderKind==="all"?"暂无订单":"暂无"+orderKinds[orderKind]+"记录"));
+  if(page?.error){
+    const retry=btn("重新查询",()=>refreshPage(false),"wide");
+    retry.dataset.orderRetry="";root.append(retry);
+  }else if(page?.cursor){
+    const more=btn("加载更多",loadMoreOrders,"wide");
+    more.dataset.orderMore="";root.append(more);
+  }
   return root;
 }
 function paint(){
@@ -1270,7 +1359,8 @@ function navState(){
 async function refreshPage(showLoading=true){
   const version=++pageVersion, currentTab=tab;
   loadingPage=true;
-  if(showLoading)$("screen").replaceChildren(hint("正在读取…"));
+  if(showLoading&&!(currentTab==="orders"&&orderCache.has(orderCacheKey(orderContext()))))
+    $("screen").replaceChildren(hint("正在读取…"));
   try{
     const [h,p]=await Promise.all([api("status"),api("portfolio?window="+equityWindow).catch(err=>{
       if(currentTab!=="orders"&&currentTab!=="strategy")throw err;
@@ -1282,26 +1372,22 @@ async function refreshPage(showLoading=true){
     if(currentTab==="strategy"){
       roundError="";
       try{
-        const rounds=collection(await api("rounds"));
+        const rounds=collection(await api("rounds?state=all"));
         if(version!==pageVersion)return;
-        const id=rounds.some(r=>r.id===selectedRound)?selectedRound:rounds.find(r=>r.state!=="COMPLETED")?.id??rounds[0]?.id;
+        const id=rounds.some(r=>r.id===selectedRound)?selectedRound:rounds.find(r=>!terminalRoundStates.includes(r.state))?.id??rounds[0]?.id;
         if(id){const detail=await api("rounds/"+encodeURIComponent(id));if(version!==pageVersion)return;
           const match=rounds.find(r=>r.id===id);if(match)match.detail=detail;}
         selectedRound=id;roundData=rounds;
       }catch(err){if(version!==pageVersion)return;roundData=[];roundError="策略数据不可用 · "+err.message;}
     }
-    if(currentTab==="orders"){
-      const kind=orderKind;orderError="";
-      try{
-        const records=collection(await api(kind));if(version!==pageVersion)return;
-        const snapshots=kind==="intents"?await readIntentSnapshots(records):new Map();
-        if(version!==pageVersion)return;
-        orderRows=records;orderSnapshots=snapshots;
-      }catch(err){if(version!==pageVersion)return;orderRows=[];orderSnapshots.clear();orderError="订单数据不可用 · "+err.message;}
-    }
+    if(currentTab==="orders")await refreshOrders(version);
     if(version===pageVersion)paint();
   }catch(err){
     if(version!==pageVersion)return;
+    if(currentTab==="orders"&&port&&health.runtime_mode){
+      setOrderPageError(orderContext(),err);statusError="实盘交易状态待核实";
+      healthRow(true);paint();return;
+    }
     port=null;health={};statusError="实盘交易状态待核实";healthRow(true);
     $("screen").replaceChildren(el("p","error","数据不可用 · "+err.message));
   }finally{if(version===pageVersion)loadingPage=false;}
@@ -1313,12 +1399,23 @@ async function refreshStatus(){
   try{
     const updated=await api("status");
     if(version!==pageVersion||token!==session)return;
+    const modeChanged=health.runtime_mode&&updated.runtime_mode!==health.runtime_mode;
     health=updated;statusError="";healthRow();
+    if(modeChanged&&tab==="orders"){
+      if(sheet.open)closeSheet();
+      await refreshPage();
+    }
   }catch(err){
     if(version!==pageVersion||token!==session)return;
-    if(err.status===403){session="";sessionStorage.removeItem("stockSession");}
-    statusError=err.status===403?err.message:"交易状态暂无法核实";
+    const expired=[401,403].includes(err.status);
+    if(expired){session="";sessionStorage.removeItem("stockSession");}
+    statusError=expired?err.message:"交易状态暂无法核实";
     healthRow();
+    if(expired&&tab==="orders"){
+      orderCache.clear();orderDetailCache.clear();
+      if(sheet.open)closeSheet();
+      $("screen").replaceChildren(orderWarning(statusError));
+    }
   }finally{syncingStatus=false;}
 }
 async function navigate(next){
@@ -1326,7 +1423,10 @@ async function navigate(next){
   if(!sheet.open)sheetVersion++;
   tab=next;history.replaceState(null,"","#"+tab);navState();window.scrollTo(0,0);await refreshPage();
 }
-document.querySelectorAll(".nav [data-tab]").forEach(b=>{b.onclick=()=>navigate(b.dataset.tab);});
+document.querySelectorAll(".nav [data-tab]").forEach(b=>{b.onclick=()=>{
+  if(b.dataset.tab==="orders")orderSelection=null;
+  return navigate(b.dataset.tab);
+};});
 $("refresh").onclick=()=>refreshPage();
 window.addEventListener("hashchange",()=>{if(Object.hasOwn(pages,location.hash.slice(1)))void navigate(location.hash.slice(1));});
 async function start(){

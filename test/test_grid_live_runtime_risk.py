@@ -170,6 +170,169 @@ class GridLiveRuntimeRiskTest(unittest.TestCase):
         strategy._append_notification_event = lambda *args, **kwargs: None
         return strategy
 
+    def btc_minimum_buy_strategy(self):
+        strategy = self.strategy()
+        pair = "BTC-FDUSD"
+        mid_price = Decimal("59830.125")
+        limit_price = Decimal("59744.12")
+        strategy.pair_parameters[pair]["minimum_order_quote"] = Decimal("10")
+        strategy.ledgers[pair] = PairLedger.create(pair, Decimal("0.00166921"))
+        strategy.connector.books[pair] = {
+            PriceType.BestBid: Decimal("59830.12"),
+            PriceType.BestAsk: Decimal("59830.13"),
+            PriceType.MidPrice: mid_price,
+        }
+        strategy.connector.trading_rules = {
+            name: SimpleNamespace(
+                min_notional_size=Decimal("5"),
+                min_base_amount_increment=Decimal("0.00001"),
+                min_order_size=Decimal("0.00001"),
+                min_price_increment=Decimal("0.01"),
+            )
+            for name in strategy.config.trading_pairs
+        }
+        strategy.connector.quantize_order_amount = lambda _, amount: (
+            Decimal(amount).quantize(Decimal("0.00001"), rounding=ROUND_DOWN)
+        )
+        strategy.connector.quantize_order_price = lambda _, price: (
+            Decimal(price).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        )
+        strategy.grid_states[pair] = GridState(
+            lower=Decimal("58000"), upper=Decimal("62000"),
+            levels=[Decimal("58000"), limit_price, Decimal("61000"), Decimal("62000")],
+            last_move_ts=1_000.0,
+        )
+        return strategy, pair, mid_price, limit_price
+
+    def test_btc_minimum_buy_uses_real_filters_and_preserves_sell_layers(self):
+        strategy, pair, mid_price, limit_price = self.btc_minimum_buy_strategy()
+        submitted_buys = []
+        submitted_sells = []
+        strategy.buy = lambda exchange, pair, amount, order_type, price: (
+            submitted_buys.append((pair, amount, order_type, price)) or "minimum-buy"
+        )
+        strategy.sell = lambda exchange, pair, amount, order_type, price: (
+            submitted_sells.append((pair, amount, order_type, price)) or f"sell-{price}"
+        )
+
+        remaining = strategy._place_pair_grid(pair, mid_price, Decimal("100"))
+
+        amount = Decimal("0.00016")
+        self.assertEqual([(pair, amount, OrderType.LIMIT_MAKER, limit_price)], submitted_buys)
+        self.assertEqual(Decimal("100") - limit_price * amount, remaining)
+        self.assertLessEqual(mid_price * amount, Decimal("10"))
+        self.assertGreaterEqual(limit_price * amount, Decimal("5"))
+        self.assertLess(limit_price * amount, Decimal("10"))
+        self.assertTrue(submitted_sells)
+        self.assertTrue(all(kind == OrderType.LIMIT_MAKER and price * qty >= Decimal("10")
+                            for _, qty, kind, price in submitted_sells))
+        self.assertLessEqual(sum(qty for _, qty, _, _ in submitted_sells), strategy.ledgers[pair].base)
+        status = strategy.order_build_status[pair]
+        self.assertEqual("HEALTHY", status["state"])
+        self.assertEqual(1, status["expected_buy_layers"])
+        self.assertEqual(1, status["actual_buy_layers"])
+        self.assertEqual(len(submitted_sells), status["actual_sell_layers"])
+
+    def test_btc_minimum_buy_preserves_live_gates_and_free_quote_cap(self):
+        for blocked in ("model", "cumulative_risk", "available_quote"):
+            with self.subTest(blocked=blocked):
+                strategy, pair, mid_price, _ = self.btc_minimum_buy_strategy()
+                strategy.buy = lambda *args: self.fail(f"submitted BUY despite {blocked}")
+                strategy.sell = lambda *args: f"sell-{args[-1]}"
+                if blocked == "model":
+                    strategy.technical_buy_enabled_by_pair[pair] = False
+                elif blocked == "cumulative_risk":
+                    strategy.config.continuous_risk_mode = "enforce"
+                    strategy.continuous_risk = {
+                        "portfolio": {"ordinary_entry_allowed": False},
+                        "pairs": {pair: {"ordinary_entry_allowed": True}},
+                    }
+                else:
+                    strategy.connector.available["FDUSD"] = Decimal("9.99")
+
+                available = strategy.connector.available["FDUSD"]
+                self.assertEqual(available, strategy._place_pair_grid(pair, mid_price, available))
+                self.assertEqual(0, strategy.order_build_status[pair]["actual_buy_layers"])
+                self.assertGreater(strategy.order_build_status[pair]["actual_sell_layers"], 0)
+
+    def test_btc_minimum_buy_requires_current_exchange_filters_and_capped_exposure(self):
+        for blocked in ("equal_exchange_minimum", "stricter_exchange_minimum", "missing_exchange_minimum", "minimum_quantity",
+                        "invalid_tick", "reference_exposure"):
+            with self.subTest(blocked=blocked):
+                strategy, pair, mid_price, limit_price = self.btc_minimum_buy_strategy()
+                rule = strategy.connector.trading_rules[pair]
+                if blocked == "equal_exchange_minimum":
+                    rule.min_notional_size = Decimal("10")
+                elif blocked == "stricter_exchange_minimum":
+                    rule.min_notional_size = Decimal("9.60")
+                elif blocked == "missing_exchange_minimum":
+                    rule.min_notional_size = Decimal("0")
+                elif blocked == "minimum_quantity":
+                    rule.min_order_size = Decimal("0.00017")
+                elif blocked == "invalid_tick":
+                    strategy.connector.quantize_order_price = lambda _, price: price + Decimal("0.005")
+                elif blocked == "reference_exposure":
+                    mid_price = Decimal("63000")
+
+                self.assertEqual([], strategy._build_buy_orders(
+                    pair, [limit_price], Decimal("10"), reference_price=mid_price,
+                ))
+
+    def test_btc_minimum_buy_exception_never_applies_to_eth(self):
+        strategy, _, _, _ = self.btc_minimum_buy_strategy()
+        pair = "ETH-FDUSD"
+        strategy.pair_parameters[pair]["minimum_order_quote"] = Decimal("10")
+
+        self.assertEqual([], strategy._build_buy_orders(
+            pair, [Decimal("2418.22")], Decimal("10"), reference_price=Decimal("2430.00"),
+        ))
+
+    def test_btc_minimum_buy_retry_revalidates_filters_exposure_and_existing_buys(self):
+        for changed in ("none", "model", "real_time_exposure", "exchange_minimum", "another_buy", "available_quote"):
+            with self.subTest(changed=changed):
+                strategy, pair, mid_price, limit_price = self.btc_minimum_buy_strategy()
+                submitted = []
+                strategy.buy = lambda exchange, pair, amount, order_type, price: (
+                    submitted.append((amount, order_type, price)) or f"buy-{len(submitted)}"
+                )
+                strategy.sell = lambda *args: f"sell-{args[-1]}"
+                strategy._place_pair_grid(pair, mid_price, Decimal("100"))
+                strategy.did_fail_order(MarketOrderFailureEvent(
+                    timestamp=strategy.current_timestamp, order_id="buy-1", order_type=OrderType.LIMIT_MAKER,
+                    error_message="Order would immediately match and take.", error_type="-2010",
+                ))
+                status = strategy.order_build_status[pair]
+                layer, = status["maker_deferred_layers"]
+                strategy._set_current_timestamp(float(layer["next_retry_at"]))
+                active = [Order(value, pair) for value in strategy.sell_order_ids]
+                if changed == "model":
+                    strategy.technical_buy_enabled_by_pair[pair] = False
+                elif changed == "real_time_exposure":
+                    strategy.connector.books[pair] = {
+                        PriceType.BestBid: Decimal("62999.99"),
+                        PriceType.BestAsk: Decimal("63000.01"),
+                        PriceType.MidPrice: Decimal("63000"),
+                    }
+                elif changed == "exchange_minimum":
+                    strategy.connector.trading_rules[pair].min_notional_size = Decimal("10")
+                elif changed == "another_buy":
+                    strategy.buy_order_ids.add("other-buy")
+                    strategy.ledgers[pair].open_order_ids.add("other-buy")
+                    active.append(Order("other-buy", pair))
+                elif changed == "available_quote":
+                    strategy.connector.available["FDUSD"] = Decimal("9.99")
+
+                strategy._advance_maker_deferred_layers(active)
+
+                expected = (Decimal("0.00016"), OrderType.LIMIT_MAKER, limit_price)
+                self.assertEqual([expected] * (2 if changed == "none" else 1), submitted)
+                if changed == "none":
+                    self.assertEqual("buy-2", layer["pending_order_id"])
+                    strategy._set_current_timestamp(strategy.current_timestamp + 1)
+                    strategy._advance_maker_deferred_layers([*active, Order("buy-2", pair)])
+                    self.assertEqual([], status["maker_deferred_layers"])
+                    self.assertEqual(1, status["actual_buy_layers"])
+
     def test_btc_incident_builds_executable_buy_orders_with_exact_budget(self):
         strategy = self.strategy()
         strategy.pair_parameters["BTC-FDUSD"].update({

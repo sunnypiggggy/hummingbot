@@ -270,6 +270,10 @@ class StockDesk:
             row = db.execute("SELECT * FROM stock_intents WHERE id=? AND owner=?", (key, owner)).fetchone()
         if not row:
             raise ValueError("交易意向不存在或已过期")
+        return self._intent_view(row)
+
+    @staticmethod
+    def _intent_view(row):
         data = dict(row)
         for field in ("payload", "preview", "result"):
             data[field] = json.loads(data[field])
@@ -278,6 +282,20 @@ class StockDesk:
             data["state"] = "EXPIRED"
         data["can_confirm"] = data["state"] == "READY" and data["mode"] == "LIVE"
         return data
+
+    def order_feed_receipts(self, owner, *, view):
+        states = ["READY", "UNKNOWN", "QUEUED", "ACCEPTED", "PARTIAL"]
+        if view == "all":
+            states.extend(("CANCELED", "EXPIRED", "REJECTED"))
+        placeholders = ",".join("?" for _ in states)
+        with closing(self.connect()) as db:
+            results = db.execute(
+                f"""SELECT * FROM stock_intents WHERE owner=? AND mode='LIVE'
+                    AND state IN ({placeholders}) AND (state<>'READY' OR expires>?)
+                    ORDER BY created DESC,id DESC LIMIT 50""",
+                (owner, *states, time.time()),
+            ).fetchall()
+        return [self._intent_view(row) for row in results]
 
     def recent(self, owner):
         with closing(self.connect()) as db:

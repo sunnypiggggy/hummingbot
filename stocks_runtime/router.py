@@ -15,6 +15,7 @@ from stocks_runtime.executor_config import (
     build_order_executor_config, build_position_executor_config, normalize_executor_config,
 )
 from stocks_runtime.ledger import LedgerConflict, LedgerLimitExceeded, LedgerUnavailable
+from stocks_runtime.order_feed import order_detail, order_feed
 from stocks_runtime.policy import PolicyViolation
 from stocks_runtime.database_capacity import latest as latest_database_capacity
 from stocks_runtime.session_orders import principal_for
@@ -408,6 +409,40 @@ async def account_performance(
 @router.get("/desk/portfolio")
 async def desk_portfolio(request: Request, window: Literal["4h", "24h", "7d"] = "24h"):
     value = await portfolio(request.app.state, {"4h": 14_400, "24h": 86_400, "7d": 604_800}[window])
+    return jsonable_encoder(value, custom_encoder={Decimal: str})
+
+
+@router.get("/desk/order-feed")
+async def desk_order_feed(
+    request: Request, view: Literal["all", "pending", "filled"] = "all",
+    cursor: Optional[str] = Query(None, max_length=512),
+    round_id: Optional[str] = Query(None, pattern=r"^[A-Za-z0-9_-]{8,64}$"),
+    intent_ids: str = Query("", max_length=3250, pattern=r"^[A-Za-z0-9_,\-]*$"),
+):
+    ids = intent_ids.split(",") if intent_ids else []
+    if len(ids) > 50 or any(not 1 <= len(identifier) <= 64 for identifier in ids):
+        raise HTTPException(422, "无效的订单关联编号")
+    try:
+        value = await order_feed(request.app.state, view, cursor, round_id, ids)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, "未找到策略") from exc
+    return jsonable_encoder(value, custom_encoder={Decimal: str})
+
+
+@router.get("/desk/order-feed/{key}")
+async def desk_order_detail(request: Request, key: str):
+    kind, _, identifier = key.partition(":")
+    if (kind not in {"round", "order", "session", "schedule", "executor", "external"}
+            or not identifier or len(identifier) > 128):
+        raise HTTPException(404, "未找到订单")
+    try:
+        value = await order_detail(request.app.state, key)
+    except KeyError as exc:
+        raise HTTPException(404, "未找到订单") from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(503, "订单明细暂不可用，状态待核对") from exc
     return jsonable_encoder(value, custom_encoder={Decimal: str})
 
 

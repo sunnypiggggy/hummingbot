@@ -84,3 +84,14 @@
 .flight-bird svg{display:block;width:100%;height:auto}
 .projection-curve{border-top:1px solid var(--line);margin-top:7px}
 @media(max-width:430px){.flight-chart{--flight-axis-width:32px}.flight-axis span{font-size:9px}.flight-upper span,.flight-lower span{font-size:10px}.flight-bird{width:30px}}
+
+.order-filters{grid-template-columns:repeat(3,minmax(0,1fr))}
+.order-card .order-metrics,.order-child .order-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+.order-name{display:grid;min-width:0}
+.order-source{width:max-content;max-width:100%}
+.order-warning{margin:0}
+.order-actions button{flex:1 1 max-content;overflow-wrap:anywhere}
+.order-executions{display:grid;gap:7px;list-style:none;margin:0;padding:0}
+.order-executions li{display:grid;gap:3px;padding:8px 9px;border-radius:8px;background:var(--bg);font-size:12px;overflow-wrap:anywhere}
+.order-executions .row{flex-wrap:wrap;align-items:baseline}
+.order-identifiers .kv{margin-top:5px}

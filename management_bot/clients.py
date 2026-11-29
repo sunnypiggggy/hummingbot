@@ -92,10 +92,13 @@ class HummingbotClient(JsonClient):
 
 class StocksClient(JsonClient):
     def desk_read(self, route, **params):
-        if route not in {"portfolio", "ticket", "session-orders", "session-rounds"}:
+        if route not in {"portfolio", "ticket", "order-feed", "session-orders", "session-rounds"}:
             raise ValueError("未知的交易台查询")
-        prefix = "/stocks/desk/" if route in {"portfolio", "ticket"} else "/stocks/"
+        prefix = "/stocks/desk/" if route in {"portfolio", "ticket", "order-feed"} else "/stocks/"
         return self.request("GET", prefix + route + ("?" + urlencode(params) if params else ""))
+
+    def order_feed_detail(self, key):
+        return self.request("GET", "/stocks/desk/order-feed/" + quote(key, safe=""))
 
     def session_rule(self, action, operation, value, *, operation_id=None, evidence=None, child_id=None):
         route = {"session_order": "session-orders", "session_round": "session-rounds"}[action]

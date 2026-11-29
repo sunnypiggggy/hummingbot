@@ -374,7 +374,7 @@ def signed(cfg, user=7, stamp=None, **context):
     return urlencode(fields)
 
 
-def http(app, route, body=None, token="", origin="https://example.test"):
+def http(app, route, body=None, token="", origin="https://example.test", query=None):
     raw = json.dumps(body).encode() if body is not None else b""
     out = []
     environ = dict(
@@ -384,7 +384,7 @@ def http(app, route, body=None, token="", origin="https://example.test"):
         CONTENT_TYPE="application/json",
         HTTP_ORIGIN=origin,
         HTTP_AUTHORIZATION="Bearer " + token if token else "",
-        QUERY_STRING="",
+        QUERY_STRING=urlencode(query or {}),
     )
     environ["wsgi.input"] = io.BytesIO(raw)
     result = b"".join(app(environ, lambda status, headers: out.append(status)))
