@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import threading
 import time
@@ -17,8 +18,11 @@ import pandas as pd
 import requests
 import xgboost as xgb
 
-from btc_v23_buy_guard import DELAY, HOUR, SCHEMA, eligible_hour
-from btc_v23_policy import bounded_state, focused_price_conditions, grid_admission_evidence, grid_entry_allowed
+from btc_v23_buy_guard import DELAY, HOUR, SCHEMA, WEEKLY_SIGNALS_SCHEMA, eligible_hour
+from btc_v23_policy import (
+    STABLE_OR_REBOUND, bounded_state, focused_price_conditions, grid_admission_evidence, grid_entry_allowed,
+    price_confirmed_recovery,
+)
 from train_v23_btc_only import btc_features, load_hourly
 from train_v23_btc_persistence import features as persistence_features
 from v23_btc_only_gate import price_conditions, score_to_state
@@ -26,6 +30,8 @@ from v23_btc_only_gate import price_conditions, score_to_state
 
 PUBLIC_URLS = ("https://data-api.binance.vision/api/v3/klines", "https://api.binance.com/api/v3/klines")
 LOGGER = logging.getLogger(__name__)
+ANCHOR_SCHEMA = "btc-v23-protection-anchor/1"
+ANCHOR_FILES = ("BTCFDUSD_1h.csv.gz", "weak_history.csv.gz", "backstop_history.csv.gz", "weak.ubj", "backstop.ubj")
 
 
 class CandleOverlapError(ValueError):
@@ -63,6 +69,11 @@ def decision_path(market, weak, backstop, policy):
              & rebound.le(policy["max_rebound_pct"])).loc[weak.index]
     bad = weak.score.ge(weak.q95) & entry
     repaired = weak.score.le(weak.q70) & recovery.loc[weak.index]
+    expiry_recovery = None
+    if "weak_release_mode" in policy:
+        if policy["weak_release_mode"] != STABLE_OR_REBOUND or policy["max_hours_since_confirmed_break"] != 120:
+            raise ValueError("Unknown signed BTC v23 weak release policy")
+        expiry_recovery = price_confirmed_recovery(market, weak, policy["max_rebound_pct"])
     admission = grid_entry_allowed(grid_admission_evidence(weak.score, weak.q95, market), policy["grid_profile"])
     inherited = price_conditions(market)
     inherited["weak"] &= market.close.lt(market.low.shift(1).rolling(20).min())
@@ -70,36 +81,156 @@ def decision_path(market, weak, backstop, policy):
     state = pd.DataFrame({"previous_pause": parent}, index=weak.index)
     for strategy in ("grid", "dca"):
         active = bounded_state(bad, repaired, policy["recovery_hours"], policy["max_hours_since_confirmed_break"],
-                               eligible=admission if strategy == "grid" else None)
+                               eligible=admission if strategy == "grid" else None, expiry_recovery=expiry_recovery)
         state[strategy + "_persistence"] = active
         state[strategy] = parent | active
     return state
 
 
+def protection_path(market, history, policy, anchor=None):
+    if "weak_release_mode" in policy and anchor is None:
+        raise ValueError("BTC v23 weak release policy requires its signed fixed anchor")
+    if anchor is not None and (policy["max_hours_since_confirmed_break"] is None or "weak_release_mode" in policy):
+        return anchor.state_for_market(market, recovery_policy=policy)
+    challenger = decision_path(market, history["weak"], history["backstop"], policy)
+    if anchor is None:
+        return challenger
+    from btc_v23_policy import anchored_protection_path
+
+    fixed = anchor.state_for_market(market)
+    return anchored_protection_path(challenger.loc[fixed.index], fixed, market.close)
+
+
+def _read_manifest(path, release_sha256):
+    if sha(path) != release_sha256:
+        raise ValueError("v23 manifest identity mismatch")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if (manifest.get("schema") != SCHEMA or manifest.get("source_pair") != "BTC-FDUSD"
+            or manifest.get("action") != "liquidate_owned"):
+        raise ValueError("v23 manifest scope mismatch")
+    return manifest
+
+
+def _load_models(root, prefix=""):
+    history, models = {}, {}
+    for name in ("weak", "backstop"):
+        history[name] = pd.read_csv(
+            root / f"{prefix}{name}_history.csv.gz", float_precision="round_trip",
+        ).set_index("signal_ts", verify_integrity=True)
+        models[name] = xgb.Booster(params={"device": "cpu", "nthread": 1},
+                                   model_file=root / f"{prefix}{name}.ubj")
+    return history, models
+
+
+def _score_model(model, matrix, times):
+    if list(matrix.columns) != model.feature_names:
+        raise ValueError("v23 feature order differs from the delivered weights")
+    values = np.ascontiguousarray(matrix.loc[times], dtype=np.float32)
+    if not np.isfinite(values).all():
+        raise ValueError("Missing v23 features")
+    return model.inplace_predict(values)
+
+
+def _verify_latest_scores(seed, history, manifest, score):
+    for name, compute in (("weak", persistence_features), ("backstop", btc_features)):
+        spec = manifest["models"][name]
+        expected = history[name].loc[history[name].index >= spec["start"]]
+        predicted = score(name, compute(seed), expected.index)
+        np.testing.assert_allclose(predicted, expected.score, rtol=0, atol=1e-6)
+        for field, level in spec["thresholds"].items():
+            np.testing.assert_array_equal(expected[field], level)
+            # CPU prediction can vary by a few ULP, but each decision must match.
+            if field == "q95":
+                np.testing.assert_array_equal(predicted.astype(float) >= level, expected.score >= level)
+            elif field == "q70":
+                np.testing.assert_array_equal(predicted.astype(float) <= level, expected.score <= level)
+            else:
+                np.testing.assert_array_equal(predicted.astype(float) > level, expected.score > level)
+
+
+def _project_history(market, history, manifest, score):
+    end = int(market.index[-1])
+    latest = int(history["weak"].index[-1])
+    if not np.array_equal(history["weak"].index, history["backstop"].index) or end < latest:
+        raise ValueError("BTC v23 forecast history exceeds available closed hours")
+    future = np.arange(latest + HOUR, end + HOUR, HOUR)
+    if not len(future):
+        return history
+    projected = {}
+    for name, compute in (("weak", persistence_features), ("backstop", btc_features)):
+        spec = manifest["models"][name]
+        row = pd.DataFrame({"score": score(name, compute(market), future),
+                            "fold": spec["fold"], **spec["thresholds"]}, index=pd.Index(future, name="signal_ts"))
+        projected[name] = pd.concat([history[name], row], verify_integrity=True)
+    return projected
+
+
+class ProtectionAnchor:
+    """The immutable fixed v23 predictor, optionally embedded in a weekly release."""
+
+    def __init__(self, root, release_sha256):
+        self.root = root
+        source = _read_manifest(root / "manifest.json", release_sha256)
+        embedded = "weekly_protection_anchor" in source
+        self.prefix = "anchor_" if embedded else ""
+        self.manifest_file = root / f"{self.prefix}manifest.json"
+        if embedded:
+            contract = source["weekly_protection_anchor"]
+            if not isinstance(contract, dict) or contract.get("schema") != ANCHOR_SCHEMA:
+                raise ValueError("Invalid BTC v23 protection anchor contract")
+            self.release_sha256 = contract["anchor_release_sha256"]
+            if source["files"].get("anchor_manifest.json") != self.release_sha256:
+                raise ValueError("Weekly BTC v23 release does not pin its protection anchor")
+            self.manifest = _read_manifest(self.manifest_file, self.release_sha256)
+        else:
+            self.release_sha256, self.manifest = release_sha256, source
+        if "weekly_protection_anchor" in self.manifest:
+            raise ValueError("BTC v23 anchors cannot contain another weekly anchor")
+        for name in ANCHOR_FILES:
+            identity = self.manifest["files"][name]
+            mapped = self.prefix + name
+            if (source["files"].get(mapped) != identity or sha(root / mapped) != identity):
+                raise ValueError(f"BTC v23 anchor artefact identity mismatch for {mapped}")
+        self.seed = load_hourly(root / f"{self.prefix}BTCFDUSD_1h.csv.gz")
+        self.history, self.models = _load_models(root, self.prefix)
+        _verify_latest_scores(self.seed, self.history, self.manifest, self._score)
+
+    def copy_to(self, release):
+        """Embed the original fixed files even when the reference is itself weekly."""
+        shutil.copyfile(self.manifest_file, release / "anchor_manifest.json")
+        for name in ANCHOR_FILES:
+            shutil.copyfile(self.root / (self.prefix + name), release / ("anchor_" + name))
+        return {"schema": ANCHOR_SCHEMA, "anchor_release_sha256": self.release_sha256}
+
+    def _score(self, name, matrix, times):
+        return _score_model(self.models[name], matrix, times)
+
+    def state_for_market(self, market, *, recovery_policy=None):
+        if not market.index.is_unique or not np.all(np.diff(market.index) == HOUR):
+            raise ValueError("BTC v23 anchor needs a complete hourly market")
+        policy = self.manifest["policy"]
+        if recovery_policy is not None:
+            if recovery_policy not in ({**policy, "max_hours_since_confirmed_break": None},
+                                       {**policy, "weak_release_mode": STABLE_OR_REBOUND}):
+                raise ValueError("BTC v23 signed anchor recovery may only disable or qualify the weak expiry")
+            policy = recovery_policy
+        pd.testing.assert_frame_equal(market.iloc[:len(self.seed)], self.seed, check_dtype=False, check_exact=True)
+        history = _project_history(market, self.history, self.manifest, self._score)
+        return decision_path(market, history["weak"], history["backstop"], policy)
+
+
 class FrozenSignal:
     def __init__(self, root, release_sha256):
-        manifest = root / "manifest.json"
-        if sha(manifest) != release_sha256:
-            raise ValueError("v23 manifest identity mismatch")
-        self.manifest = json.loads(manifest.read_text(encoding="utf-8"))
-        if (self.manifest.get("schema") != SCHEMA or self.manifest.get("source_pair") != "BTC-FDUSD"
-                or self.manifest.get("action") != "liquidate_owned"):
-            raise ValueError("v23 manifest scope mismatch")
+        self.manifest = _read_manifest(root / "manifest.json", release_sha256)
         for name, identity in self.manifest["files"].items():
             if Path(name).name != name or sha(root / name) != identity:
                 raise ValueError(f"v23 artefact identity mismatch for {name}")
         self.seed = load_hourly(root / "BTCFDUSD_1h.csv.gz")
         self.market = self.seed
-        self.history = {}
-        self.models = {}
-        for name in ("weak", "backstop"):
-            self.history[name] = pd.read_csv(
-                root / f"{name}_history.csv.gz", float_precision="round_trip",
-            ).set_index("signal_ts", verify_integrity=True)
-            self.models[name] = xgb.Booster(params={"device": "cpu", "nthread": 1},
-                                            model_file=root / f"{name}.ubj")
+        self.history, self.models = _load_models(root)
+        self.anchor = ProtectionAnchor(root, release_sha256) if "weekly_protection_anchor" in self.manifest else None
         verified = pd.read_csv(root / "evidence_flags.csv.gz").set_index("signal_ts", verify_integrity=True)
-        self.state = decision_path(self.seed, self.history["weak"], self.history["backstop"], self.manifest["policy"])
+        self.state = self._decision_state(self.seed, self.history)
         pd.testing.assert_frame_equal(self.state, verified, check_dtype=False)
         self._verify_latest_models()
         self.frozen_history = self.history.copy()
@@ -107,29 +238,13 @@ class FrozenSignal:
         self.session = requests.Session()
 
     def _score(self, name, matrix, times):
-        if list(matrix.columns) != self.models[name].feature_names:
-            raise ValueError("v23 feature order differs from the delivered weights")
-        values = np.ascontiguousarray(matrix.loc[times], dtype=np.float32)
-        if not np.isfinite(values).all():
-            raise ValueError("Missing v23 features")
-        return self.models[name].inplace_predict(values)
+        return _score_model(self.models[name], matrix, times)
 
     def _verify_latest_models(self):
-        for name, compute in (("weak", persistence_features), ("backstop", btc_features)):
-            spec = self.manifest["models"][name]
-            expected = self.history[name].loc[self.history[name].index >= spec["start"]]
-            score = self._score(name, compute(self.seed), expected.index)
-            np.testing.assert_allclose(score, expected.score, rtol=0, atol=1e-6)
-            for field, level in spec["thresholds"].items():
-                np.testing.assert_array_equal(expected[field], level)
-                # CPU prediction can vary by a few ULP. The deployed runtime must
-                # still reproduce every threshold decision in the frozen month.
-                if field == "q95":
-                    np.testing.assert_array_equal(score.astype(float) >= level, expected.score >= level)
-                elif field == "q70":
-                    np.testing.assert_array_equal(score.astype(float) <= level, expected.score <= level)
-                else:
-                    np.testing.assert_array_equal(score.astype(float) > level, expected.score > level)
+        _verify_latest_scores(self.seed, self.history, self.manifest, self._score)
+
+    def _decision_state(self, market, history):
+        return protection_path(market, history, self.manifest["policy"], self.anchor)
 
     def _fetch(self, start, end):
         for url in PUBLIC_URLS:
@@ -191,14 +306,8 @@ class FrozenSignal:
             market = self._market_through(self.seed, target)
             history = self.frozen_history
         market = market.loc[:target]
-        future = np.arange(int(history["weak"].index[-1])+HOUR, target+HOUR, HOUR)
-        projected = {}
-        for name, compute in (("weak", persistence_features), ("backstop", btc_features)):
-            spec = self.manifest["models"][name]
-            row = pd.DataFrame({"score": self._score(name, compute(market), future),
-                                "fold": spec["fold"], **spec["thresholds"]}, index=pd.Index(future, name="signal_ts"))
-            projected[name] = pd.concat([history[name], row], verify_integrity=True)
-        state = decision_path(market, projected["weak"], projected["backstop"], self.manifest["policy"])
+        projected = _project_history(market, history, self.manifest, self._score)
+        state = self._decision_state(market, projected)
         self.market, self.history, self.state = market, projected, state
         if repaired_close is not None:
             LOGGER.warning("BTC v23 rebuilt live candle history after a corrected close_ts=%s", repaired_close)
@@ -301,12 +410,16 @@ def main():
     parser.add_argument("--output", type=Path, action="append", default=[])
     parser.add_argument("--grid-output", type=Path, action="append", default=[],
                         help="Grid-only path that can also carry the next closed hour before its activation")
+    parser.add_argument("--combined-output", type=Path,
+                        help="Publish one atomic weekly snapshot containing both strategies")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    if args.combined_output is not None and (args.output or args.grid_output):
+        parser.error("--combined-output cannot write legacy signal files")
     if {p.resolve() for p in args.output} & {p.resolve() for p in args.grid_output}:
         parser.error("--output and --grid-output must use separate paths")
     model = FrozenSignal(args.release, args.release_sha256)
-    publisher = SignalPublisher(model, bool(args.grid_output))
+    publisher = SignalPublisher(model, bool(args.grid_output) or args.combined_output is not None)
     # Try the current hour before the first heartbeat. Only the worker then touches model state.
     publisher.prepare(current_only=not args.once)
     stop = threading.Event()
@@ -316,6 +429,11 @@ def main():
         while True:
             publisher.updated.clear()
             packet, grid_packet = publisher.snapshots()
+            if args.combined_output is not None:
+                atomic_json(args.combined_output, {
+                    "schema": WEEKLY_SIGNALS_SCHEMA, "release_sha256": model.release_sha256,
+                    "grid": grid_packet, "dca": packet,
+                })
             for path in args.output:
                 atomic_json(path, packet)
             for path in args.grid_output:

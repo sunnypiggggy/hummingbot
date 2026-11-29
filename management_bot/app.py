@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from management_bot.approvals import ApprovalStore
+from management_bot.btc_v23_approval import BTCV23ApprovalStore, CHECK_LABELS, PHASE_LABELS
+from management_bot import november_charts
 from management_bot.clients import (
     ContractReader, HummingbotClient, OperationsReportReader, ParameterCatalogReader,
     ServiceError, StocksClient,
@@ -167,6 +169,11 @@ class TradingManagementBot:
             settings.approval_request_root,
             settings.approval_evidence_root,
             settings.approval_decision_root,
+        )
+        self.btc_v23_approvals = BTCV23ApprovalStore(
+            settings.btc_v23_approval_request_root,
+            settings.btc_v23_approval_evidence_root,
+            settings.btc_v23_approval_decision_root,
         )
         self.system_metrics = HostSystemMetrics(
             proc_stat=settings.host_proc_stat_path,
@@ -529,10 +536,41 @@ class TradingManagementBot:
         return parameter_display.robot_line(active, strategy, pair)
 
     def _v22_model(self) -> tuple[str, list]:
-        return parameter_display.current_model(self._parameter_catalog())
+        catalog = self._parameter_catalog()
+        text, rows = parameter_display.current_model(catalog)
+        release = (catalog.get("models", {}).get("active") or {}).get("release_sha256")
+        if isinstance(release, str) and len(release) == 64:
+            rows.insert(-2, [("11 月重点回测图", f"p:nov:{release[:16]}")])
+        return text, rows
 
     def _candidate_model(self) -> tuple[str, list]:
-        return parameter_display.candidate_model(self._parameter_catalog(), now=time.time())
+        catalog = self._parameter_catalog()
+        text, rows = parameter_display.candidate_model(catalog, now=time.time())
+        candidates = catalog.get("models", {}).get("candidate") or []
+        if candidates and (release := candidates[0].get("release_sha256")):
+            rows.insert(-2, [("11 月重点回测图", f"a:{release[:16]}:nov")])
+        return text, rows
+
+    def _november_charts_page(self, model, subject, callback, back, chat_id, window=None):
+        rows = [[(label, f"{callback}:{key}")] for key, label in november_charts.WINDOWS.items()]
+        rows.append([("⬅️ 返回模型证据", back)])
+        label = "v22 / v23" if window == "comparison" else model
+        title = f"📉 {label} · 11 月重点回测图"
+        if window is None:
+            return (f"{title}\n同图对比覆盖 11 月 3 日 00:00 至 24 日收盘（台北）。"
+                    "\n每次发送 Grid BTC 和 DCA BTC 两张 PNG。", rows)
+        evidence = next((row["sha256"] for row in subject.get("attachments", [])
+                         if row["path"] == f"{subject['release_sha256']}/weekly_evidence.json"), "")
+        try:
+            charts = november_charts.images(
+                self.settings.btc_v23_approval_evidence_root, model, subject["release_sha256"], window,
+                model_sha=subject.get("model_sha256", ""), evidence_sha=evidence,
+            )
+        except ValueError as error:
+            return f"{title}\n{error}。", rows
+        for path, robot in charts:
+            self.telegram.send_file(chat_id, str(path), f"{label} · {robot} · {november_charts.WINDOWS[window]}")
+        return f"{title}\n已发送 {november_charts.WINDOWS[window]}两张回测图。", rows
 
     def _model_history(self) -> tuple[str, list]:
         return parameter_display.model_history(self._parameter_catalog())
@@ -671,6 +709,13 @@ class TradingManagementBot:
     def _handle_parameters(self, data: str, chat_id: int, *, requested_at=None) -> tuple[str, list]:
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else "home"
+        if action == "nov" and len(parts) in (3, 4):
+            active = self._rolling_subject(self._parameter_catalog(), "current", parts[2])
+            if not active:
+                return "当前模型已切换，请刷新后查看回测图。", self._back("p:model")
+            return self._november_charts_page(
+                "v22", active, f"p:nov:{parts[2]}", "p:model", chat_id, parts[3] if len(parts) == 4 else None,
+            )
         if action == "roll" and len(parts) == 6:
             _, _, scope, token, strategy, asset = parts
             if scope not in {"current", "candidate"} or strategy not in {"grid", "dca"} or asset not in {"BTC", "ETH"}:
@@ -1344,7 +1389,7 @@ class TradingManagementBot:
     def _approvals_menu(self) -> tuple[str, list]:
         pending = [item for item in self.approvals.pending() if item["status"] == "PENDING"]
         capability = "已启用（批准/拒绝）" if self.settings.model_approval_enabled else "未启用（仅查询）"
-        lines = ["🧠 模型审批", f"审批操作：{capability}", f"待审批：{len(pending)}", ""]
+        lines = ["🧠 模型审批", f"审批操作：{capability}", f"v22 待审批：{len(pending)}", ""]
         rows: list[list[tuple[str, str]]] = []
         for index, item in enumerate(pending[:10], 1):
             deadline = item.get("review_deadline")
@@ -1352,7 +1397,10 @@ class TradingManagementBot:
             lines.append(f"• {self._model_type_cn(item['model_type'])} 候选{index} / 剩余{remain // 3600}小时")
             rows.append([(f"查看候选 {index}", f"a:{item['candidate_id']}:view")])
         if not pending:
-            lines.append("当前没有待审批模型。")
+            lines.append("当前没有待审批的 v22 模型。")
+        btc = self.btc_v23_approvals.candidate()
+        btc_label = "BTC v23 周审批 · 待审核" if btc and btc["phase"] == "AWAITING_APPROVAL" else "BTC v23 周审批"
+        rows.append([(btc_label, "m:v23approvals")])
         rows.append([("刷新", "m:approvals"), ("🏠 主菜单", "m:home")])
         return "\n".join(lines), rows
 
@@ -1379,6 +1427,114 @@ class TradingManagementBot:
                 [[("查看证据并审批", f"a:{item['candidate_id']}:view")]],
             )
             self.store.set_metadata(marker, "true")
+        item = self.btc_v23_approvals.candidate()
+        if item and item["phase"] == "AWAITING_APPROVAL":
+            marker = f"btc_v23_approval_notified:{item['request_sha256']}"
+            if self.store.metadata(marker) != "true":
+                self.telegram.send(
+                    self.settings.admin_user_id,
+                    "🧠 BTC v23 周候选待人工审批\n\n"
+                    f"审核截止（台北）{self._v23_review_time(item['review_deadline'])}\n"
+                    "请先查看历史表现和 11 月下跌保护的回放证据，再于截止前作出决定。",
+                    [[("查看回测证据并审批", self._v23_review_callback(item, "view"))]],
+                )
+                self.store.set_metadata(marker, "true")
+
+    @staticmethod
+    def _v23_review_time(value: Any) -> str:
+        if type(value) is not int or not 0 < value < 2**32:
+            return "暂无"
+        return datetime.fromtimestamp(value, BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+    @staticmethod
+    def _v23_review_callback(item: dict, action: str) -> str:
+        return f"a23:{item['candidate_id']}:{item['request_sha256'][:24]}:{action}"
+
+    def _v23_review_page(self, item: dict | None = None) -> tuple[str, list]:
+        rows = [[("刷新", "m:v23approvals"), ("⬅️ 模型审批", "m:approvals")]]
+        state = self.btc_v23_approvals.state()
+        if item is None:
+            item = self.btc_v23_approvals.candidate() or self.btc_v23_approvals.failed_report()
+        lines = ["🧠 BTC v23 周审批"]
+        if not item:
+            phase = state.get("phase")
+            if phase == "AWAITING_APPROVAL":
+                lines.append("候选资料缺失或身份核验失败。")
+            else:
+                lines.append(PHASE_LABELS.get(phase, "暂无可审核的 BTC v23 周候选。"))
+            boundary = state.get("activation_boundary") or state.get("next_activation_boundary")
+            if boundary:
+                lines.append(f"计划周界（台北）{self._v23_review_time(boundary)}")
+            cause = state.get("last_error")
+            if isinstance(cause, str) and cause.strip():
+                lines.append(_safe_text(" ".join(cause.split()), 200))
+            return "\n".join(lines), rows
+
+        phase = item["phase"]
+        lines.append(PHASE_LABELS.get(phase, "当前审批状态待核对"))
+        if phase != "VALIDATION_FAILED":
+            lines.append(f"审核截止（台北）{self._v23_review_time(item.get('review_deadline'))}")
+        lines += [
+            f"计划模型周（台北）{self._v23_review_time(item.get('activation_boundary'))} 至 "
+            f"{self._v23_review_time(item.get('candidate_effective_end'))}",
+            "行情来源 BTC-FDUSD",
+        ]
+        lines.extend(f"• {CHECK_LABELS.get(key, '其他候选检查')} {'通过' if passed else '未通过'}"
+                     for key, passed in item["checks"].items())
+        if phase == "AWAITING_APPROVAL":
+            lines.append("人工批准后进入后台预热核验，按周界切换。")
+        cause = state.get("last_error")
+        if isinstance(cause, str) and cause.strip():
+            lines.append(_safe_text(" ".join(cause.split()), 200))
+        rows.insert(0, [("查看回测图片", self._v23_review_callback(item, "nov"))])
+        if item["phase"] == "AWAITING_APPROVAL" and self.settings.model_approval_enabled:
+            review = [("拒绝", self._v23_review_callback(item, "reject"))]
+            if all(item["checks"].values()):
+                review.insert(0, ("批准", self._v23_review_callback(item, "approve")))
+            rows.insert(1, review)
+        return "\n".join(lines), rows
+
+    def _handle_v23_review(self, data: str, callback: dict) -> tuple[str, list]:
+        _, candidate_id, request_prefix, action = data.split(":", 3)
+        msg = callback["message"]
+        user_id = int(callback["from"]["id"])
+        chat_id = int(msg["chat"]["id"])
+        if not self._authorized(user_id, chat_id, str(msg["chat"].get("type", ""))):
+            raise ValueError("请在管理员私聊中审核")
+        item = (self.btc_v23_approvals.candidate(candidate_id)
+                or self.btc_v23_approvals.failed_report(candidate_id))
+        if not item or item["request_sha256"][:24] != request_prefix:
+            return "BTC v23 候选或审批材料已变化，请重新查看。", self._back("m:v23approvals")
+        if action == "view":
+            return self._v23_review_page(item)
+        if action == "nov" or action.startswith("nov:") or action in {"nov-2", "nov-4"} or action.startswith("files-"):
+            _, _, window = action.partition(":")
+            return self._november_charts_page(
+                "v23", item, self._v23_review_callback(item, "nov"),
+                self._v23_review_callback(item, "view"), chat_id, window or None,
+            )
+        if action not in {"approve", "reject"}:
+            raise ValueError("未知 BTC v23 审批动作")
+        if not self.settings.model_approval_enabled:
+            return "当前只开放查看 BTC v23 审批资料。", self._back("m:v23approvals")
+        if item["phase"] != "AWAITING_APPROVAL":
+            return "这个 BTC v23 候选已结束审批。", self._back("m:v23approvals")
+        if action == "approve":
+            if not all(item["checks"].values()):
+                return "BTC v23 回放门槛未全部通过。", self._back("m:v23approvals")
+            self.btc_v23_approvals.attachments(item)
+        session = self.store.create_session(user_id, chat_id, "model_btc_v23_review", int(msg["message_id"]))
+        sid = session["session_id"]
+        self.store.update_session(sid, step="confirm" if action == "approve" else "reason", payload={
+            "candidate_id": candidate_id, "request_sha256": item["request_sha256"], "decision": action,
+        })
+        if action == "reject":
+            return "请输入拒绝这版 BTC v23 候选的原因（3–300 字）。", [[("取消", "m:v23approvals")]]
+        return (
+            f"确认批准 BTC v23 下周候选？\n模型周从 {self._v23_review_time(item['activation_boundary'])} 开始（台北）。\n"
+            "批准后还须完成后台预热核验。",
+            [[("确认批准", f"x:{sid}:v23_review_confirm"), ("取消", "m:v23approvals")]],
+        )
 
     def _approval_detail(self, candidate_id: str) -> tuple[str, list]:
         item = self.approvals.find(candidate_id)
@@ -1400,6 +1556,8 @@ class TradingManagementBot:
             *([[("查看滚动 360 天回测", f"a:{candidate_id}:rolling")]]
               if item["status"] == "PENDING" and item["model_type"] == "v22_weekly_buy_gate" else []),
             [("查看发布时PNG/PDF附件", f"a:{candidate_id}:evidence")],
+            *([[("11 月重点回测图", f"a:{candidate_id}:nov")]]
+              if item["model_type"] == "v22_weekly_buy_gate" else []),
             [("✅ 批准", f"a:{candidate_id}:approve"), ("❌ 拒绝", f"a:{candidate_id}:reject")],
             [("⬅️ 返回", "m:approvals")],
         ]
@@ -1410,6 +1568,12 @@ class TradingManagementBot:
         if action == "view":
             return self._approval_detail(candidate_id)
         candidate = self.approvals.find(candidate_id)
+        if (action == "nov" or action.startswith("nov:")) and candidate and candidate["model_type"] == "v22_weekly_buy_gate":
+            _, _, window = action.partition(":")
+            return self._november_charts_page(
+                "v22", candidate, f"a:{candidate_id}:nov", f"a:{candidate_id}:view",
+                int(callback["message"]["chat"]["id"]), window or None,
+            )
         if not candidate or candidate.get("status") != "PENDING":
             return "候选已不再等待审批。", self._back("m:approvals")
         if action == "rolling" and candidate["model_type"] == "v22_weekly_buy_gate":
@@ -1524,6 +1688,21 @@ class TradingManagementBot:
             self.store.update_session(sid, step="confirm", payload={"limits": values})
             daily = values[3] if len(values) == 4 else "维持当前值"
             return f"确认更新限额为 {values[0]} / {values[1]} / {values[2]}，日亏损={daily} USDC？", [[("确认", f"x:{sid}:limits_confirm"), ("取消", "m:stock")]]
+        if flow == "model_btc_v23_review" and step == "reason":
+            if not 3 <= len(text) <= 300:
+                raise ValueError("拒绝原因需要 3–300 字")
+            candidate = self.btc_v23_approvals.candidate(session["payload"]["candidate_id"])
+            if (
+                not candidate or candidate["phase"] != "AWAITING_APPROVAL"
+                or candidate["request_sha256"] != session["payload"]["request_sha256"]
+            ):
+                self.store.delete_session(sid)
+                return "BTC v23 候选或审批材料已变化，请重新查看。", self._back("m:v23approvals")
+            self.store.update_session(sid, step="confirm", payload={"reason": text})
+            return (
+                f"确认拒绝 BTC v23 下周候选？\n原因 {text}",
+                [[("确认拒绝", f"x:{sid}:v23_review_confirm"), ("取消", "m:v23approvals")]],
+            )
         if flow == "model_reject" and step == "reason":
             if len(text) < 3:
                 raise ValueError("拒绝原因至少3个字符")
@@ -1543,6 +1722,8 @@ class TradingManagementBot:
         session = self.store.get_session(sid)
         if not session:
             return "向导已过期，请重新开始。", self._back()
+        if session["flow"] == "model_btc_v23_review" and action != "v23_review_confirm":
+            return "请从 BTC v23 审批页继续审核。", self._back("m:v23approvals")
         if action.startswith("exec_") and (
             session["user_id"] != callback["from"]["id"] or session["chat_id"] != callback["message"]["chat"]["id"]
             or session["message_id"] != callback["message"]["message_id"] or session["flow"] != "executor_action"
@@ -1576,6 +1757,31 @@ class TradingManagementBot:
             result = self.stocks.put_limits(order, symbol, total, values[3] if len(values) == 4 else None)
             self.store.delete_session(sid)
             return f"✅ 限额已更新\n{_safe_text(result)}", self._back("m:stock")
+        if action == "v23_review_confirm":
+            msg = callback["message"]
+            user_id, chat_id = int(callback["from"]["id"]), int(msg["chat"]["id"])
+            if not (
+                self._authorized(user_id, chat_id, str(msg["chat"].get("type", "")))
+                and session["flow"] == "model_btc_v23_review" and session["step"] == "confirm"
+                and (session["user_id"], session["chat_id"], session["message_id"])
+                == (user_id, chat_id, int(msg["message_id"]))
+            ):
+                return "请从原始私聊消息继续 BTC v23 审核。", self._back("m:v23approvals")
+            if not self.settings.model_approval_enabled:
+                return "当前只开放查看 BTC v23 审批资料。", self._back("m:v23approvals")
+            payload = session["payload"]
+            self.btc_v23_approvals.decide(
+                payload["candidate_id"], payload["request_sha256"], payload["decision"],
+                operator=f"telegram:{user_id}", reason=payload.get("reason", ""),
+                telegram_user_id=user_id, telegram_chat_id=chat_id, telegram_update_id=update_id,
+                telegram_callback_query_id=str(callback["id"]),
+            )
+            self.store.delete_session(sid)
+            result = (
+                "已记录 BTC v23 批准。后台完成预热核验后在计划周界切换。"
+                if payload["decision"] == "approve" else "已记录 BTC v23 拒绝及原因。"
+            )
+            return result, self._back("m:v23approvals")
         if action == "reject_confirm":
             if not self.settings.model_approval_enabled:
                 return "🔒 模型审批操作当前未启用，未写入拒绝决定。", self._back("m:approvals")
@@ -1770,6 +1976,8 @@ class TradingManagementBot:
                 text, rows = self._handle_parameters(data, chat_id, requested_at=received_at)
             elif data == "m:approvals":
                 text, rows = self._approvals_menu()
+            elif data == "m:v23approvals":
+                text, rows = self._v23_review_page()
             elif data == "m:stock":
                 text, rows = self._stock_menu()
             elif data == "m:dca":
@@ -1906,11 +2114,21 @@ class TradingManagementBot:
                     raise ValueError("未知待开市订单操作")
             elif data.startswith("a:"):
                 text, rows = self._handle_model_approval(data, callback, update_id, requested_at=received_at)
+            elif data.startswith("a23:"):
+                text, rows = self._handle_v23_review(data, callback)
             elif data.startswith("x:"):
                 text, rows = self._handle_session_action(data, callback, update_id)
             else:
                 raise ValueError("未知操作")
-            self._edit_or_send(chat_id, message_id, text, rows)
+            edited = self._edit_or_send(chat_id, message_id, text, rows)
+            if data.startswith("a23:") and data.rsplit(":", 1)[-1] in {"approve", "reject"}:
+                session = self.store.active_session(user_id, chat_id)
+                new_message_id = edited.get("message_id")
+                if (
+                    session and session["flow"] == "model_btc_v23_review"
+                    and session["message_id"] == message_id and new_message_id and new_message_id != message_id
+                ):
+                    self.store.update_session(session["session_id"], message_id=new_message_id)
             self.telegram.answer_callback(callback_id, "已处理")
             self.store.audit("CALLBACK_COMPLETE", user_id=user_id, chat_id=chat_id, update_id=update_id,
                              callback_id=callback_id, details={"action": data})
@@ -1946,7 +2164,9 @@ class TradingManagementBot:
                     rendered, rows = "请使用菜单按钮开始操作。", HOME_ROWS
                 else:
                     rendered, rows = self._handle_text_session(message, session)
-            if not route and session and session["flow"] in {"stock_order","stock_position","executor_action","stock_adoption","stock_quote"}:
+            if not route and session and session["flow"] in {
+                "stock_order", "stock_position", "executor_action", "stock_adoption", "stock_quote", "model_btc_v23_review",
+            }:
                 msg = self._edit_or_send(chat_id, session.get("message_id"), rendered, rows)
                 if msg.get("message_id") and self.store.get_session(session["session_id"]):
                     self.store.update_session(session["session_id"], message_id=msg["message_id"])

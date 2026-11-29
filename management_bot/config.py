@@ -73,6 +73,9 @@ class Settings:
     stocks_miniapp_public_url: str = ""
     stocks_miniapp_bind: str = "127.0.0.1"
     stocks_miniapp_port: int = 8091
+    btc_v23_approval_request_root: Path = Path("/approvals/btc-v23/weekly")
+    btc_v23_approval_evidence_root: Path = Path("/approvals/btc-v23/evidence")
+    btc_v23_approval_decision_root: Path = Path("/approvals/btc-v23/decisions")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -152,6 +155,15 @@ class Settings:
             stocks_miniapp_public_url=os.getenv("STOCKS_MINIAPP_PUBLIC_URL", "").rstrip("/"),
             stocks_miniapp_bind=os.getenv("STOCKS_MINIAPP_BIND", "127.0.0.1"),
             stocks_miniapp_port=int(os.getenv("STOCKS_MINIAPP_PORT", "8091")),
+            btc_v23_approval_request_root=Path(os.getenv(
+                "BTC_V23_APPROVAL_REQUEST_ROOT", "/approvals/btc-v23/weekly"
+            )),
+            btc_v23_approval_evidence_root=Path(os.getenv(
+                "BTC_V23_APPROVAL_EVIDENCE_ROOT", "/approvals/btc-v23/evidence"
+            )),
+            btc_v23_approval_decision_root=Path(os.getenv(
+                "BTC_V23_APPROVAL_DECISION_ROOT", "/approvals/btc-v23/decisions"
+            )),
         )
 
     def read_token(self) -> str:

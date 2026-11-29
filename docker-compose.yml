@@ -39,6 +39,12 @@ services:
       dockerfile: Dockerfile.hummingbot-api
     image: hummingbot-api-orchestration:local
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        compress: "true"
     env_file:
       - .env.control
     environment:

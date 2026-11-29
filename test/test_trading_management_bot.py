@@ -12,6 +12,7 @@ import yaml
 
 from management_bot import parameter_display
 from management_bot.approvals import ApprovalStore
+from management_bot.btc_v23_approval import DECISION_SCHEMA, MODEL_TYPE, REQUEST_SCHEMA, STATE_SCHEMA
 from management_bot.clients import ContractReader, OperationsReportReader, ServiceError
 from management_bot.config import Settings
 from management_bot.app import TradingManagementBot
@@ -533,6 +534,9 @@ class TelegramFlowTests(TestCase):
             stocks_live_trading_enabled=live_enabled,
             stocks_miniapp_public_url=miniapp_url,
             reports_root=reports_root,
+            btc_v23_approval_request_root=root / "v23" / "weekly",
+            btc_v23_approval_evidence_root=root / "v23" / "evidence",
+            btc_v23_approval_decision_root=root / "v23" / "decisions",
         )
         bot = TradingManagementBot(settings)
         bot.telegram = FakeTelegram()
@@ -633,6 +637,288 @@ class TelegramFlowTests(TestCase):
                             f"a:{candidate}:{action}", callback, 22)[0])
                     self.assertFalse(path.exists())
                 bot.store.db.close()
+
+    def _pending_v23(self, bot):
+        store = bot.btc_v23_approvals
+        release = "2" * 64
+        now = int(time.time())
+        store.request_root.mkdir(parents=True, exist_ok=True)
+        evidence = store.evidence_root / release / "weekly_evidence.json"
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        evidence.write_text('{"metrics":{}}', encoding="utf-8")
+        request = {
+            "schema": REQUEST_SCHEMA, "model_type": MODEL_TYPE, "source_pair": "BTC-FDUSD",
+            "release_sha256": release, "baseline_release_sha256": "1" * 64,
+            "review_started_at": now - 10, "review_deadline": now + 3600,
+            "activation_boundary": now + 7200, "candidate_effective_end": now + 7200 + 604800,
+            "default_decision": "manual",
+            "checks": {"historical_grid_noninferior": True, "november_dca_protection": True},
+            "attachments": [{"path": evidence.relative_to(store.evidence_root).as_posix(),
+                             "sha256": hashlib.sha256(evidence.read_bytes()).hexdigest()}],
+        }
+        request_path = store.request_root / f"approval-request-{release}.json"
+        automation = store.request_root / "automation_state.json"
+        request_path.write_text(json.dumps(request), encoding="utf-8")
+        automation.write_text(json.dumps({
+            "schema": STATE_SCHEMA, "model_type": MODEL_TYPE, "phase": "AWAITING_APPROVAL",
+            "candidate_release_sha256": release,
+            "approval_request_sha256": hashlib.sha256(request_path.read_bytes()).hexdigest(),
+        }), encoding="utf-8")
+        return store.candidate(), request_path, automation, evidence
+
+    @staticmethod
+    def _v23_callback(*, user_id=7, message_id=10, chat_type="private"):
+        return {"id": "v23-action", "from": {"id": user_id},
+                "message": {"chat": {"id": 7, "type": chat_type}, "message_id": message_id}}
+
+    @staticmethod
+    def _button(rows, label):
+        return next(callback for row in rows for text, callback in row if text == label)
+
+    def _november_images(self, bot, model, item):
+        release = item["release_sha256"]
+        folder = bot.settings.btc_v23_approval_evidence_root / "november" / model / release
+        folder.mkdir(parents=True)
+        files = {}
+        for window in ("nov12", "nov18"):
+            for strategy in ("grid", "dca"):
+                name = f"{window}_{strategy}_btc.png"
+                payload = bytes.fromhex("89504e470d0a1a0a") + name.encode()
+                (folder / name).write_bytes(payload)
+                files[name] = hashlib.sha256(payload).hexdigest()
+        (folder / "manifest.json").write_text(json.dumps({
+            "schema": "model-november-backtest-png/1", "model": model, "release_sha256": release,
+            "model_sha256": item.get("model_sha256"), "slippage_bps": 2,
+            "evidence_sha256": item.get("attachments", [{}])[0].get("sha256"), "images": files,
+        }), encoding="utf-8")
+        return folder
+
+    def _november_full_images(self, bot, model, item, *, comparison=False):
+        release = item["release_sha256"]
+        evidence_sha = item.get("attachments", [{}])[0].get("sha256")
+        window = "comparison" if comparison else "full"
+        folder = bot.settings.btc_v23_approval_evidence_root / f"november_{window}" / model / release
+        folder.mkdir(parents=True)
+        files = {}
+        for strategy in ("grid", "dca"):
+            name = f"{window}_{strategy}_btc.png"
+            payload = bytes.fromhex("89504e470d0a1a0a") + name.encode()
+            (folder / name).write_bytes(payload)
+            files[name] = hashlib.sha256(payload).hexdigest()
+        proof = json.dumps({"schema": "btc-november-continuous-replay/1",
+                            "candidate_release_sha256": release,
+                            "candidate_weekly_evidence_sha256": evidence_sha}).encode()
+        (folder / "replay_manifest.json").write_bytes(proof)
+        manifest = folder / "manifest.json"
+        manifest.write_text(json.dumps({
+            "schema": f"model-november-{window}-backtest-png/1" if not comparison else "model-november-comparison-png/1",
+            "model": model, "release_sha256": release,
+            "model_sha256": item.get("model_sha256"), "slippage_bps": 2,
+            "evidence_sha256": evidence_sha, "images": files,
+            "window_start": 1793635200 if comparison else 1794326400, "window_end_exclusive": 1795536000,
+            "equity_marks": 6337 if comparison else 4033,
+            "comparison_v23_release_sha256": release,
+            "replay_manifest_sha256": hashlib.sha256(proof).hexdigest(),
+        }), encoding="utf-8")
+        return folder, manifest
+
+    def test_btc_v23_review_shows_only_bound_november_pngs(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            bot = self._bot(root, model_approval_enabled=True)
+            self._pending_model(root)
+            item, _, _, signed_report = self._pending_v23(bot)
+            original = signed_report.read_bytes()
+            folder = self._november_images(bot, "v23", item)
+            _, rows = bot._approvals_menu()
+            self.assertEqual("m:v23approvals", self._button(rows, "BTC v23 周审批 · 待审核"))
+            bot._notify_new_model_candidates()
+            bot._notify_new_model_candidates()
+            self.assertEqual(2, len(bot.telegram.sent))
+            page, rows = bot._v23_review_page()
+            self.assertIn("Grid 历史表现 通过", page)
+            self.assertIn("DCA 11 月主跌保护 通过", page)
+            _, rows = bot._handle_v23_review(self._button(rows, "查看回测图片"), self._v23_callback())
+            for window, label in (("nov12", "11 月 12–15 日主跌"), ("nov18", "11 月 18–21 日主跌")):
+                action = self._button(rows, label)
+                self.assertLessEqual(len(action.encode()), 64)
+                result, _ = bot._handle_v23_review(action, self._v23_callback())
+                self.assertIn("两张回测图", result)
+                self.assertEqual({str(folder / f"{window}_{strategy}_btc.png") for strategy in ("grid", "dca")},
+                                 {entry[2] for entry in bot.telegram.sent[-2:]})
+            uploads = len(bot.telegram.sent)
+            bot._handle_v23_review(bot._v23_review_callback(item, "files-0"), self._v23_callback())
+            self.assertEqual(uploads, len(bot.telegram.sent))
+            (folder / "nov18_dca_btc.png").write_bytes(b"altered")
+            invalid, _ = bot._handle_v23_review(action, self._v23_callback())
+            self.assertIn("校验失败", invalid)
+            self.assertEqual(uploads, len(bot.telegram.sent))
+            self.assertEqual(original, signed_report.read_bytes())
+            self.assertFalse(bot.btc_v23_approvals.decision_root.exists())
+            bot.store.close()
+
+    def test_v22_november_charts_from_candidate_and_current_model(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            bot = self._bot(root, model_approval_enabled=True)
+            candidate_id = self._pending_model(root)
+            subject = bot.approvals.find(candidate_id)
+            folder = self._november_images(bot, "v22", subject)
+            _, rows = bot._approval_detail(candidate_id)
+            _, rows = bot._handle_model_approval(
+                self._button(rows, "11 月重点回测图"), self._v23_callback(), 21,
+            )
+            result, _ = bot._handle_model_approval(self._button(rows, "11 月 12–15 日主跌"),
+                                                    self._v23_callback(), 22)
+            self.assertIn("两张回测图", result)
+            self.assertEqual(str(folder / "nov12_grid_btc.png"), bot.telegram.sent[-2][2])
+            bot._parameter_catalog = lambda: {"models": {"active": subject}}
+            token = subject["release_sha256"][:16]
+            valid, _ = bot._handle_parameters(f"p:nov:{token}:nov18", 7)
+            self.assertIn("两张回测图", valid)
+            stale, _ = bot._handle_parameters("p:nov:old-release:nov18", 7)
+            self.assertIn("已切换", stale)
+            bot.store.close()
+
+    def test_november_full_view_requires_the_complete_replay_window(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            bot = self._bot(root, model_approval_enabled=True)
+            item, _, _, _ = self._pending_v23(bot)
+            folder, manifest = self._november_full_images(bot, "v23", item)
+            _, rows = bot._handle_v23_review(bot._v23_review_callback(item, "nov"), self._v23_callback())
+            action = self._button(rows, "11 月 11–24 日完整触发过程")
+            page, _ = bot._handle_v23_review(action, self._v23_callback())
+            self.assertIn("两张回测图", page)
+            self.assertEqual({str(folder / "full_grid_btc.png"), str(folder / "full_dca_btc.png")},
+                             {entry[2] for entry in bot.telegram.sent[-2:]})
+            truncated = {**json.loads(manifest.read_bytes()), "window_end_exclusive": 1795338000}
+            manifest.write_text(json.dumps(truncated), encoding="utf-8")
+            invalid, _ = bot._handle_v23_review(action, self._v23_callback())
+            self.assertIn("时间范围或来源校验失败", invalid)
+            self.assertEqual(2, len(bot.telegram.sent))
+            bot.store.close()
+
+    def test_november_comparison_sends_two_pngs_and_verifies_the_compared_release(self):
+        with tempfile.TemporaryDirectory() as raw:
+            bot = self._bot(Path(raw), model_approval_enabled=True)
+            item, _, _, _ = self._pending_v23(bot)
+            folder, manifest = self._november_full_images(bot, "v23", item, comparison=True)
+            _, rows = bot._handle_v23_review(bot._v23_review_callback(item, "nov"), self._v23_callback())
+            action = self._button(rows, "11 月 3–24 日 v22 / v23 同图对比")
+            self.assertLessEqual(len(action.encode()), 64)
+            page, _ = bot._handle_v23_review(action, self._v23_callback())
+            self.assertIn("两张回测图", page)
+            self.assertEqual({str(folder / "comparison_grid_btc.png"), str(folder / "comparison_dca_btc.png")},
+                             {entry[2] for entry in bot.telegram.sent[-2:]})
+            manifest.write_text(json.dumps({**json.loads(manifest.read_bytes()),
+                                            "comparison_v23_release_sha256": "f" * 64}), encoding="utf-8")
+            invalid, _ = bot._handle_v23_review(action, self._v23_callback())
+            self.assertIn("校验失败", invalid)
+            self.assertEqual(2, len(bot.telegram.sent))
+            bot.store.close()
+
+    def test_btc_v23_approval_checks_private_origin_and_writes_one_bound_decision(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            bot = self._bot(root, model_approval_enabled=True)
+            item, _, _, _ = self._pending_v23(bot)
+            approval = bot._v23_review_callback(item, "approve")
+            with self.assertRaisesRegex(ValueError, "管理员私聊"):
+                bot._handle_v23_review(approval, self._v23_callback(chat_type="group"))
+            _, rows = bot._handle_v23_review(approval, self._v23_callback())
+            confirm = self._button(rows, "确认批准")
+            target = bot.btc_v23_approvals.decision_root / f"{item['release_sha256']}.json"
+            wrong, _ = bot._handle_session_action(confirm, self._v23_callback(message_id=11), 22)
+            self.assertIn("原始私聊消息", wrong)
+            self.assertFalse(target.exists())
+            result, _ = bot._handle_session_action(confirm, self._v23_callback(), 23)
+            self.assertIn("已记录 BTC v23 批准", result)
+            decision = json.loads(target.read_bytes())
+            self.assertEqual(DECISION_SCHEMA, decision["schema"])
+            self.assertEqual(item["request_sha256"], decision["approval_request_sha256"])
+            self.assertEqual(item["baseline_release_sha256"], decision["baseline_release_sha256"])
+            self.assertEqual("23", decision["telegram_update_id"])
+            bot._handle_session_action(confirm, self._v23_callback(), 24)
+            self.assertEqual(decision, json.loads(target.read_bytes()))
+            self.assertFalse((root / "decisions" / "review_decision.json").exists())
+            bot.store.close()
+
+    def test_btc_v23_confirmation_rejects_changed_request_and_evidence(self):
+        for change in ("request", "evidence", "withdrawal"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as raw:
+                bot = self._bot(Path(raw), model_approval_enabled=True)
+                item, request, state, evidence = self._pending_v23(bot)
+                _, rows = bot._handle_v23_review(bot._v23_review_callback(item, "approve"), self._v23_callback())
+                confirm = self._button(rows, "确认批准")
+                if change == "request":
+                    request.write_bytes(request.read_bytes() + b"\n")
+                    current = json.loads(state.read_bytes())
+                    state.write_text(json.dumps({
+                        **current, "approval_request_sha256": hashlib.sha256(request.read_bytes()).hexdigest(),
+                    }), encoding="utf-8")
+                    text, _ = bot._handle_v23_review(
+                        bot._v23_review_callback(item, "approve"), self._v23_callback(),
+                    )
+                    self.assertIn("审批材料已变化", text)
+                elif change == "evidence":
+                    evidence.write_bytes(evidence.read_bytes() + b"\n")
+                else:
+                    state.write_text(json.dumps({**json.loads(state.read_bytes()), "phase": "WITHDRAWN"}),
+                                     encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    bot._handle_session_action(confirm, self._v23_callback(), 22)
+                self.assertFalse(bot.btc_v23_approvals.decision_root.exists())
+                bot.store.close()
+
+    def test_btc_v23_reject_flow_enabled_separately_from_maintenance(self):
+        with tempfile.TemporaryDirectory() as raw:
+            bot = self._bot(Path(raw), model_approval_enabled=True, mutations_enabled=False)
+            item, _, _, _ = self._pending_v23(bot)
+            _, rows = bot._handle_v23_review(bot._v23_review_callback(item, "reject"), self._v23_callback())
+            session = bot.store.active_session(7, 7)
+            with self.assertRaisesRegex(ValueError, "拒绝原因"):
+                bot._handle_text_session({"text": "差"}, session)
+            _, rows = bot._handle_text_session({"text": "历史回放需要复核"}, session)
+            result, _ = bot._handle_session_action(self._button(rows, "确认拒绝"), self._v23_callback(), 22)
+            self.assertIn("拒绝及原因", result)
+            payload = json.loads((bot.btc_v23_approvals.decision_root / f"{item['release_sha256']}.json").read_bytes())
+            self.assertEqual(("reject", "历史回放需要复核"), (payload["decision"], payload["reason"]))
+            bot.store.close()
+
+    def test_btc_v23_expiration_and_approval_permission_hide_approval(self):
+        with tempfile.TemporaryDirectory() as raw:
+            bot = self._bot(Path(raw), model_approval_enabled=False)
+            item, _, _, _ = self._pending_v23(bot)
+            _, rows = bot._v23_review_page()
+            self.assertNotIn("批准", [label for row in rows for label, _ in row])
+            text, _ = bot._handle_v23_review(bot._v23_review_callback(item, "approve"), self._v23_callback())
+            self.assertIn("只开放查看", text)
+            expired = bot.btc_v23_approvals.candidate(now=item["review_deadline"])
+            self.assertEqual("EXPIRED", expired["phase"])
+            self.assertFalse(bot.btc_v23_approvals.decision_root.exists())
+            bot.store.close()
+
+    def test_btc_v23_failed_backtest_exposes_evidence_without_approval_button(self):
+        with tempfile.TemporaryDirectory() as raw:
+            bot = self._bot(Path(raw), model_approval_enabled=True)
+            item, _, state, _ = self._pending_v23(bot)
+            state.write_text(json.dumps({
+                "schema": STATE_SCHEMA, "model_type": MODEL_TYPE, "phase": "VALIDATION_FAILED",
+                "candidate_release_sha256": item["release_sha256"],
+                "activation_boundary": item["activation_boundary"], "candidate_effective_end": item["candidate_effective_end"],
+                "failed_checks": ["november_dca_protection"], "attachments": item["attachments"],
+                "last_error": "当前候选未通过 11 月保护回放。",
+            }), encoding="utf-8")
+            page, rows = bot._v23_review_page()
+            self.assertIn("DCA 11 月主跌保护 未通过", page)
+            self.assertNotIn("批准", [label for row in rows for label, _ in row])
+            self._november_images(bot, "v23", item)
+            _, rows = bot._handle_v23_review(self._button(rows, "查看回测图片"), self._v23_callback())
+            text, _ = bot._handle_v23_review(self._button(rows, "11 月 12–15 日主跌"), self._v23_callback())
+            self.assertIn("两张回测图", text)
+            self.assertTrue(bot.telegram.sent[-1][2].endswith(".png"))
+            bot.store.close()
     def test_global_mutation_authorization_enables_stock_whitelist_and_limits(self):
         with tempfile.TemporaryDirectory() as raw:
             bot = self._bot(Path(raw), live_enabled=True, mutations_enabled=True)

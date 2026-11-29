@@ -200,6 +200,9 @@ class ApiClient:
 class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
     def __init__(self):
         self.bots_path = Path(os.getenv("BOTS_PATH", "/workspace/bots"))
+        self.v23_weekly_root = (
+            self.bots_path / "instances" / "grid-live-fdusd-400" / "data" / "btc_v23" / "weekly"
+        )
         self.state_dir = Path(os.getenv("DCA_LIVE_STATE_PATH", "/workspace/state"))
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.state_dir / "guard_state.json"
@@ -1776,7 +1779,9 @@ class Guard(ContinuousRiskControlMixin, DcaReentryMixin):
         for dca_pair, source_pair in V22_PAIR_MAP.items():
             source = contract.get("pairs", {}).get(source_pair, {})
             native_buy = bool(healthy and source.get("buy_enabled"))
-            v23 = read_v23_buy_gate(self.v21_gate_path, "dca", dca_pair)
+            v23 = read_v23_buy_gate(
+                self.v21_gate_path, "dca", dca_pair, weekly_root=getattr(self, "v23_weekly_root", None),
+            )
             mapped[dca_pair] = {
                 "source_pair": source_pair,
                 "buy_enabled": native_buy and v23["buy_enabled"],
