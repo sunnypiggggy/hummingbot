@@ -8,7 +8,8 @@ import subprocess
 import pytest
 
 from scripts.btc_v23_weekly_manager import (
-    ANCHOR, AUTHORIZATION, CHECKS, DECISION, EVIDENCE, HOUR, MODEL_TYPE, POINTER, PRICE_CONFIRMED_METHOD,
+    ANCHOR, AUTHORIZATION, AUTOMATIC_DECISION, AUTOMATIC_MODE, CHECKS, DECISION, EVIDENCE, HOUR, MODEL_TYPE,
+    POINTER, PRICE_CONFIRMED_METHOD, REVIEW_IMAGES, TELEGRAM_DELIVERY,
     REVIEW_LEAD, TRAINING_LEAD, WEEK, WeeklyManager, next_boundary, promote, sha256_file, train,
 )
 
@@ -70,6 +71,106 @@ def create_decision(manager, state, override=None):
     path = manager.decisions / f"{pending}.json"
     write(path, {**decision, **(override or {})})
     return path
+
+
+@pytest.fixture
+def automatic_weekly(weekly):
+    manager, instant, original, candidate = weekly
+    manager.default_approval = True
+    instant[0] = ANCHOR - TRAINING_LEAD + 10 * 60
+
+    def start_review():
+        package = candidate(price_confirmed=True)
+        release = sha256_file(package / "manifest.json")
+        charts = package.parent / "review_png"
+        charts.mkdir()
+        images = []
+        for name in sorted(REVIEW_IMAGES):
+            image = charts / name
+            image.write_bytes(bytes.fromhex("89504e470d0a1a0a") + name.encode())
+            images.append({"path": f"/charts/{name}", "sha256": sha256_file(image)})
+        write(charts / "report.json", {"release_sha256": release, "slippage_bps": 2, "images": images})
+        return manager.publish_candidate(package, ANCHOR)
+
+    return manager, instant, original, start_review
+
+
+def deliver_review(manager, state):
+    release = state["candidate_release_sha256"]
+    request = json.loads((manager.requests / f"approval-request-{release}.json").read_bytes())
+    attachments = {row["path"]: row["sha256"] for row in request["attachments"]}
+    evidence = attachments.pop(f"{release}/weekly_evidence.json")
+    receipt = manager.decisions / "deliveries" / f"{release}.json"
+    write(receipt, dict(schema=TELEGRAM_DELIVERY, release_sha256=release,
+                        approval_request_sha256=state["approval_request_sha256"], evidence_sha256=evidence,
+                        delivered_at=state["review_started_at"] + 60, png_sha256=attachments))
+    return receipt
+
+
+def test_automatic_review_waits_twelve_hours_then_creates_bound_preapproval(automatic_weekly):
+    manager, instant, original, start_review = automatic_weekly
+    state = start_review()
+    release = state["candidate_release_sha256"]
+    assert state["default_decision"] == "approve"
+    assert state["review_deadline"] - state["review_started_at"] == 12 * HOUR
+    delivery = deliver_review(manager, state)
+    instant[0] = state["review_deadline"] - 1
+    assert manager.review(ANCHOR) == state
+    instant[0] += 1
+    approved = manager.review(ANCHOR)
+    assert approved["phase"] == "APPROVED_PENDING_PREWARM"
+    assert approved["approval_mode"] == AUTOMATIC_MODE
+    assert manager.review(ANCHOR) == approved
+    target = manager.work / "authorizations"
+    proof = target / f"{release}.auto-decision.json"
+    assert json.loads(proof.read_bytes())["schema"] == AUTOMATIC_DECISION
+    receipt = json.loads((target / f"{release}.json").read_bytes())
+    assert receipt["decision_sha256"] == sha256_file(proof)
+    assert receipt["evidence_delivery_sha256"] == sha256_file(delivery)
+    assert receipt["activate_not_before"] == ANCHOR
+    assert manager.active()[0] == original
+
+
+@pytest.mark.parametrize("problem", ["no_delivery", "wrong_request", "bad_png", "bad_release", "missed_boundary"])
+def test_automatic_review_checks_exact_delivery_and_package(automatic_weekly, problem):
+    manager, instant, original, start_review = automatic_weekly
+    state = start_review()
+    release = state["candidate_release_sha256"]
+    if problem != "no_delivery":
+        receipt = deliver_review(manager, state)
+        if problem == "wrong_request":
+            write(receipt, {**json.loads(receipt.read_bytes()), "approval_request_sha256": "f" * 64})
+        elif problem == "bad_png":
+            (manager.evidence / "november" / "v23" / release / "nov12_grid_btc.png").write_bytes(b"changed")
+        elif problem == "bad_release":
+            (manager.work / "releases" / release / "weak.ubj").write_bytes(b"changed")
+    instant[0] = ANCHOR if problem == "missed_boundary" else state["review_deadline"]
+    result = manager.review(ANCHOR)
+    assert result["phase"] == ("EXPIRED" if problem == "missed_boundary" else "AWAITING_APPROVAL")
+    assert not list((manager.work / "authorizations").glob("*.json"))
+    assert manager.active()[0] == original
+
+
+@pytest.mark.parametrize("already_auto_approved", [False, True])
+def test_operator_veto_has_priority_over_automatic_approval(automatic_weekly, already_auto_approved):
+    manager, instant, original, start_review = automatic_weekly
+    state = start_review()
+    deliver_review(manager, state)
+    instant[0] = state["review_deadline"]
+    if already_auto_approved:
+        assert manager.review(ANCHOR)["approval_mode"] == AUTOMATIC_MODE
+    create_decision(manager, state, {"decided_at": state["review_deadline"] - 1, "decision": "reject"})
+    assert manager.review(ANCHOR)["phase"] == "REJECTED"
+    assert manager.active()[0] == original
+
+
+def test_too_late_for_twelve_hour_default_keeps_manual_review(automatic_weekly):
+    manager, instant, _, start_review = automatic_weekly
+    instant[0] = ANCHOR - 8 * HOUR
+    state = start_review()
+    assert state["default_decision"] == "manual"
+    instant[0] = state["review_deadline"]
+    assert manager.review(ANCHOR)["phase"] == "EXPIRED"
 
 
 def test_week_boundaries_follow_taipei_sunday_2300():

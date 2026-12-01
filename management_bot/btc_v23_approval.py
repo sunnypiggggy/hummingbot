@@ -8,17 +8,23 @@ import tempfile
 import time
 from pathlib import Path
 
+from management_bot.november_charts import FILENAMES
+
 
 MODEL_TYPE = "btc_v23_weekly"
 REQUEST_SCHEMA = "btc-v23-weekly-approval-request/1"
 DECISION_SCHEMA = "btc-v23-weekly-review-decision/1"
 STATE_SCHEMA = "btc-v23-weekly-state/1"
+DELIVERY_SCHEMA = "btc-v23-weekly-telegram-evidence-delivery/1"
 SOURCE_PAIR = "BTC-FDUSD"
+AUTO_DEFAULT_DECISION = "approve"
+AUTOMATIC_APPROVAL_MODE = "automatic_default"
 WEEK_SECONDS = 7 * 24 * 3600
 ATTACHMENT_TYPES = {".html", ".jpeg", ".jpg", ".json", ".pdf", ".png"}
 FILES_PER_PAGE = 8
 PHASE_LABELS = {
     "AWAITING_APPROVAL": "待人工审批",
+    "DEFAULT_APPROVAL_PENDING": "审核截止，等待后台复核",
     "APPROVED": "已批准，待预热核验",
     "APPROVED_PENDING_PREWARM": "已批准，待预热核验",
     "PREWARMED_PENDING_ACTIVATION": "预热通过，等待周界",
@@ -120,7 +126,7 @@ class BTCV23ApprovalStore:
                 or request["baseline_release_sha256"] == release
                 or not all(type(ts) is int for ts in (starts, deadline, boundary, ends))
                 or not 0 < starts < deadline <= boundary < ends or ends - boundary != WEEK_SECONDS
-                or request.get("default_decision") not in (None, "manual")
+                or request.get("default_decision") not in (None, "manual", AUTO_DEFAULT_DECISION)
                 or not isinstance(checks, dict) or not checks
                 or not all(isinstance(k, str) and type(v) is bool for k, v in checks.items())
                 or not _attachment_rows(attachments)
@@ -135,9 +141,16 @@ class BTCV23ApprovalStore:
                     return None
                 if phase == "AWAITING_APPROVAL":
                     phase = "APPROVED_PENDING_PREWARM" if decision["decision"] == "approve" else "REJECTED"
-            elif phase == "AWAITING_APPROVAL" and not starts <= current < deadline:
-                phase = "EXPIRED" if current >= deadline else "WAITING_FOR_RESEARCH"
-            return {**request, "candidate_id": release[:16], "request_sha256": digest, "phase": phase}
+            elif phase == "AWAITING_APPROVAL":
+                if current < starts:
+                    phase = "WAITING_FOR_RESEARCH"
+                elif current >= deadline:
+                    phase = (
+                        "DEFAULT_APPROVAL_PENDING"
+                        if request.get("default_decision") == AUTO_DEFAULT_DECISION and current < boundary else "EXPIRED"
+                    )
+            return {**request, "candidate_id": release[:16], "request_sha256": digest, "phase": phase,
+                    "approval_mode": state.get("approval_mode")}
         except (OSError, ValueError, KeyError):
             return None
 
@@ -184,6 +197,58 @@ class BTCV23ApprovalStore:
                 raise ValueError("BTC v23 回测附件缺失或身份校验失败") from None
             valid.append(path)
         return valid
+
+    def delivery_images(self, candidate: dict) -> list[tuple[Path, str]]:
+        release = candidate["release_sha256"]
+        photo_paths = {f"november/v23/{release}/{name}" for name in FILENAMES}
+        expected = {f"{release}/weekly_evidence.json", *photo_paths}
+        if {item["path"] for item in candidate["attachments"]} != expected:
+            raise ValueError("BTC v23 自动审批回测附件不完整")
+        photos = []
+        for item, path in zip(candidate["attachments"], self.attachments(candidate), strict=True):
+            if item["path"] in photo_paths:
+                with path.open("rb") as stream:
+                    if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+                        raise ValueError("BTC v23 自动审批回测图片格式无效")
+                photos.append((path, Path(item["path"]).name))
+        return photos
+
+    def record_delivery(self, candidate: dict) -> None:
+        latest = self.candidate(candidate["candidate_id"])
+        delivered_at = int(time.time())
+        if (latest != candidate or candidate["phase"] != "AWAITING_APPROVAL"
+                or candidate.get("default_decision") != AUTO_DEFAULT_DECISION
+                or not candidate["review_started_at"] <= delivered_at < candidate["review_deadline"]):
+            raise ValueError("BTC v23 审批请求已变化或超过送达期限")
+        release = candidate["release_sha256"]
+        digests = {item["path"]: item["sha256"] for item in candidate["attachments"]}
+        payload = {
+            "schema": DELIVERY_SCHEMA,
+            "release_sha256": release,
+            "approval_request_sha256": candidate["request_sha256"],
+            "evidence_sha256": digests.pop(f"{release}/weekly_evidence.json"),
+            "delivered_at": delivered_at,
+            "png_sha256": digests,
+        }
+        target = self.decision_root / "deliveries" / f"{release}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            raise ValueError("BTC v23 送达回执路径无效")
+        if target.exists():
+            previous, _ = _payload(target)
+            if previous == {**payload, "delivered_at": previous.get("delivered_at")}:
+                return
+        fd, temporary = tempfile.mkstemp(prefix=".btc-v23-delivery-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as file:
+                os.chmod(temporary, 0o640)
+                json.dump(payload, file, sort_keys=True, separators=(",", ":"))
+                file.write("\n")
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, target)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
 
     def decide(self, candidate_id: str, request_sha256: str, decision: str, *,
                operator: str, reason: str, telegram_user_id: int, telegram_chat_id: int,

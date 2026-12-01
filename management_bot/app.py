@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from management_bot.approvals import ApprovalStore
-from management_bot.btc_v23_approval import BTCV23ApprovalStore, CHECK_LABELS, PHASE_LABELS
+from management_bot.btc_v23_approval import (
+    AUTO_DEFAULT_DECISION, AUTOMATIC_APPROVAL_MODE, BTCV23ApprovalStore, CHECK_LABELS, PHASE_LABELS,
+)
 from management_bot import november_charts
 from management_bot.clients import (
     ContractReader, HummingbotClient, OperationsReportReader, ParameterCatalogReader,
@@ -1431,14 +1433,47 @@ class TradingManagementBot:
         if item and item["phase"] == "AWAITING_APPROVAL":
             marker = f"btc_v23_approval_notified:{item['request_sha256']}"
             if self.store.metadata(marker) != "true":
-                self.telegram.send(
-                    self.settings.admin_user_id,
-                    "🧠 BTC v23 周候选待人工审批\n\n"
-                    f"审核截止（台北）{self._v23_review_time(item['review_deadline'])}\n"
-                    "请先查看历史表现和 11 月下跌保护的回放证据，再于截止前作出决定。",
-                    [[("查看回测证据并审批", self._v23_review_callback(item, "view"))]],
+                automatic = item.get("default_decision") == AUTO_DEFAULT_DECISION
+                if automatic and not self.settings.model_approval_enabled:
+                    return
+                title = "待审核" if automatic else "待人工审批"
+                instruction = (
+                    "截止前可批准或拒绝。无人拒绝且硬门槛复核通过后自动批准。"
+                    if automatic else "请先查看历史表现和 11 月下跌保护的回放证据，再于截止前作出决定。"
                 )
+                message = (
+                    f"🧠 BTC v23 周候选{title}\n\n"
+                    f"审核截止（台北）{self._v23_review_time(item['review_deadline'])}\n"
+                    f"{instruction}"
+                )
+                buttons = [[("查看回测证据并审批", self._v23_review_callback(item, "view"))]]
+                if automatic:
+                    try:
+                        self._deliver_v23_approval(item, message, buttons)
+                    except (OSError, ValueError, TelegramError):
+                        logger.warning("BTC v23 automatic approval evidence delivery did not complete")
+                        return
+                else:
+                    self.telegram.send(self.settings.admin_user_id, message, buttons)
                 self.store.set_metadata(marker, "true")
+
+    def _deliver_v23_approval(self, item: dict, message: str, buttons: list) -> None:
+        photos = self.btc_v23_approvals.delivery_images(item)
+        key = f"btc_v23_delivered:{item['request_sha256']}"
+        destination = self.settings.admin_user_id
+        for path, name in photos:
+            marker = f"{key}:{name}"
+            if self.store.metadata(marker) == "true":
+                continue
+            window, strategy, _ = Path(name).stem.split("_")
+            caption = f"BTC v23 · {november_charts.WINDOWS[window]} · {november_charts.ROBOTS[strategy]}"
+            self.telegram.send_file(destination, str(path), caption)
+            self.store.set_metadata(marker, "true")
+        card = f"{key}:card"
+        if self.store.metadata(card) != "true":
+            self.telegram.send(destination, message, buttons)
+            self.store.set_metadata(card, "true")
+        self.btc_v23_approvals.record_delivery(item)
 
     @staticmethod
     def _v23_review_time(value: Any) -> str:
@@ -1471,7 +1506,9 @@ class TradingManagementBot:
             return "\n".join(lines), rows
 
         phase = item["phase"]
-        lines.append(PHASE_LABELS.get(phase, "当前审批状态待核对"))
+        automatic = item.get("default_decision") == AUTO_DEFAULT_DECISION
+        lines.append("待审核" if automatic and phase == "AWAITING_APPROVAL"
+                     else PHASE_LABELS.get(phase, "当前审批状态待核对"))
         if phase != "VALIDATION_FAILED":
             lines.append(f"审核截止（台北）{self._v23_review_time(item.get('review_deadline'))}")
         lines += [
@@ -1482,7 +1519,12 @@ class TradingManagementBot:
         lines.extend(f"• {CHECK_LABELS.get(key, '其他候选检查')} {'通过' if passed else '未通过'}"
                      for key, passed in item["checks"].items())
         if phase == "AWAITING_APPROVAL":
-            lines.append("人工批准后进入后台预热核验，按周界切换。")
+            if automatic:
+                lines.append("截止前无人拒绝且硬门槛复核通过后自动批准。批准后按周界流程预热、核验和切换。")
+            else:
+                lines.append("人工批准后进入后台预热核验，按周界切换。")
+        if item.get("approval_mode") == AUTOMATIC_APPROVAL_MODE:
+            lines.append("本候选已按默认策略自动批准。")
         cause = state.get("last_error")
         if isinstance(cause, str) and cause.strip():
             lines.append(_safe_text(" ".join(cause.split()), 200))

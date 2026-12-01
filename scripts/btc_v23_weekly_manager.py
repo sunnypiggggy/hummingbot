@@ -26,16 +26,22 @@ HOUR = 3600
 ANCHOR = int(datetime(2026, 11, 29, 15, tzinfo=timezone.utc).timestamp())
 TRAINING_LEAD = 16 * HOUR
 REVIEW_LEAD = 30 * 60
+DEFAULT_REVIEW_HOURS = 12
 SOURCE = "BTC-FDUSD"
 MODEL_TYPE = "btc_v23_weekly"
 REQUEST = "btc-v23-weekly-approval-request/1"
 DECISION = "btc-v23-weekly-review-decision/1"
 AUTHORIZATION = "btc-v23-weekly-authorization/1"
+AUTOMATIC_DECISION = "btc-v23-weekly-auto-decision/1"
+TELEGRAM_DELIVERY = "btc-v23-weekly-telegram-evidence-delivery/1"
+AUTOMATIC_MODE = "automatic_default"
 EVIDENCE = "btc-v23-weekly-evidence/1"
 POINTER = "btc-v23-weekly-active/1"
 RETRYABLE_PHASES = {"TRAINING_FAILED", "VALIDATION_FAILED"}
 PRICE_CONFIRMED_METHOD = "hold-until-price-confirmed"
 PRICE_CONFIRMED_MODE = "stable-or-rebound"
+REVIEW_IMAGES = {f"{window}_{strategy}_btc.png" for window in ("nov12", "nov18")
+                 for strategy in ("grid", "dca")}
 CHECKS = (
     "causal_weekly_training", "runtime_release_verified", "execution_safety",
     "historical_grid_noninferior", "historical_dca_noninferior",
@@ -137,7 +143,7 @@ def verify_candidate(package: Path, reference: str, as_of: int, now: int,
 
 class WeeklyManager:
     def __init__(self, work: Path, approvals: Path, runtime: Path, legacy_release: Path, admin_user_id: int,
-                 *, legacy_sha256: str | None = None, clock=time.time):
+                 *, legacy_sha256: str | None = None, default_approval: bool = False, clock=time.time):
         self.work = work
         self.requests = approvals / "weekly"
         self.decisions = approvals / "decisions"
@@ -145,6 +151,7 @@ class WeeklyManager:
         self.runtime = runtime
         self.legacy = legacy_release
         self.legacy_sha256 = legacy_sha256
+        self.default_approval = default_approval
         self.admin_id = str(admin_user_id)
         self.clock = clock
         if admin_user_id <= 0:
@@ -189,10 +196,10 @@ class WeeklyManager:
 
     def schedule(self, boundary: int, phase: str, **fields) -> dict:
         baseline, _ = self.active()
-        return self.publish_state(dict(schema="btc-v23-weekly-state/1", model_type=MODEL_TYPE,
-                                       phase=phase, baseline_release_sha256=baseline,
-                                       activation_boundary=boundary, candidate_effective_end=boundary + WEEK,
-                                       review_deadline=boundary - REVIEW_LEAD, **fields))
+        state = dict(schema="btc-v23-weekly-state/1", model_type=MODEL_TYPE, phase=phase,
+                     baseline_release_sha256=baseline, activation_boundary=boundary,
+                     candidate_effective_end=boundary + WEEK, review_deadline=boundary - REVIEW_LEAD)
+        return self.publish_state({**state, **fields})
 
     def archive_state(self, state: dict) -> None:
         """Retain the previously visible weekly result before replacement."""
@@ -273,11 +280,19 @@ class WeeklyManager:
                                  failed_checks=[k for k, v in evidence["checks"].items() if not v],
                                  attachments=[{"path": attach, "sha256": attachment_digest}],
                                  last_error="候选未通过历史表现或下跌保护验收，当前模型继续运行。", **provenance)
+        attachments = [{"path": attach, "sha256": attachment_digest}]
+        deadline = boundary - REVIEW_LEAD
+        default_decision = "manual"
+        if self.default_approval:
+            attachments += self.publish_review_images(release, attachment_digest, package.parent / "review_png")
+            if now + DEFAULT_REVIEW_HOURS * HOUR <= deadline:
+                deadline = now + DEFAULT_REVIEW_HOURS * HOUR
+                default_decision = "approve"
         request = dict(schema=REQUEST, model_type=MODEL_TYPE, release_sha256=release,
                        baseline_release_sha256=baseline, source_pair=SOURCE, review_started_at=now,
-                       review_deadline=boundary - REVIEW_LEAD, activation_boundary=boundary,
-                       candidate_effective_end=boundary + WEEK, default_decision="manual",
-                       checks=evidence["checks"], attachments=[{"path": attach, "sha256": attachment_digest}])
+                       review_deadline=deadline, activation_boundary=boundary,
+                       candidate_effective_end=boundary + WEEK, default_decision=default_decision,
+                       checks=evidence["checks"], attachments=attachments)
         file = self.requests / f"approval-request-{release}.json"
         if replaced:
             if int(self.clock()) >= boundary - REVIEW_LEAD:
@@ -286,7 +301,48 @@ class WeeklyManager:
         self._public_json(file, request)
         return self.schedule(boundary, "AWAITING_APPROVAL", candidate_release_sha256=release,
                              approval_request_sha256=sha256_file(file), review_started_at=now,
+                             review_deadline=deadline, default_decision=default_decision,
                              **provenance)
+
+    def publish_review_images(self, release: str, evidence_sha: str, chart_root: Path) -> list[dict]:
+        """Publish the audited November PNG set without changing the sealed release."""
+        report = read_json(chart_root / "report.json")
+        rows = report.get("images")
+        if (report.get("release_sha256") != release or report.get("slippage_bps") != 2
+                or not isinstance(rows, list) or len(rows) != len(REVIEW_IMAGES)):
+            raise ValueError("Review chart report does not identify this candidate")
+        hashes = {Path(row["path"]).name: digest_id(row["sha256"]) for row in rows}
+        if set(hashes) != REVIEW_IMAGES:
+            raise ValueError("Review requires the four bound November backtest PNGs")
+        collection = Path("november") / "v23" / release
+        parent = (self.evidence / collection).parent
+        parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+        os.chmod(parent.parent, 0o755)
+        os.chmod(parent, 0o755)
+        destination = parent / release
+        manifest = dict(schema="model-november-backtest-png/1", model="v23", release_sha256=release,
+                        evidence_sha256=evidence_sha, slippage_bps=2, images=hashes)
+        with tempfile.TemporaryDirectory(prefix=".publish-review-", dir=parent) as temporary:
+            staged = Path(temporary) / release
+            staged.mkdir()
+            staged.chmod(0o755)
+            for name, expected in hashes.items():
+                source = chart_root / name
+                if source.is_symlink() or sha256_file(source) != expected:
+                    raise ValueError("A November review PNG failed its integrity check")
+                with source.open("rb") as stream:
+                    if stream.read(8) != bytes.fromhex("89504e470d0a1a0a"):
+                        raise ValueError("The review evidence is not a PNG")
+                shutil.copyfile(source, staged / name)
+                os.chmod(staged / name, 0o644)
+            self._public_json(staged / "manifest.json", manifest)
+            if destination.exists():
+                if (read_json(destination / "manifest.json") != manifest
+                        or any(sha256_file(destination / name) != sha for name, sha in hashes.items())):
+                    raise ValueError("An existing review chart collection differs from this candidate")
+            else:
+                os.replace(staged, destination)
+        return [{"path": (collection / name).as_posix(), "sha256": hashes[name]} for name in sorted(hashes)]
 
     def publish_attachment(self, release: str, stored: Path) -> tuple[str, str]:
         relative = f"{release}/weekly_evidence.json"
@@ -306,6 +362,90 @@ class WeeklyManager:
             temporary.unlink(missing_ok=True)
         return relative, sha256(raw).hexdigest()
 
+    def _bound_request(self, state: dict, release: str, baseline: str) -> dict:
+        path = self.requests / f"approval-request-{release}.json"
+        if path.is_symlink() or sha256_file(path) != state["approval_request_sha256"]:
+            raise ValueError("The review request differs from the published hash")
+        request = read_json(path)
+        if ((request.get("schema"), request.get("model_type"), request.get("source_pair"),
+                request.get("release_sha256"), request.get("baseline_release_sha256"))
+                != (REQUEST, MODEL_TYPE, SOURCE, release, baseline)
+                or any(request.get(key) != state[key] for key in (
+                    "review_started_at", "review_deadline", "activation_boundary", "candidate_effective_end",
+                ))
+                or request.get("default_decision", "manual") != state.get("default_decision", "manual")):
+            raise ValueError("The review request has inconsistent identity or timing")
+        return request
+
+    def _delivery_sha(self, release: str, request: dict, request_sha: str, evidence_sha: str, now: int) -> str:
+        signed_evidence = f"{release}/weekly_evidence.json"
+        prefix = f"november/v23/{release}/"
+        paths = {f"{prefix}{name}" for name in REVIEW_IMAGES}
+        if len(request["attachments"]) != len(paths) + 1:
+            raise ValueError("Missing BTC v23 Telegram review attachments")
+        attachments = {item["path"]: digest_id(item["sha256"]) for item in request["attachments"]}
+        if attachments.keys() != paths | {signed_evidence} or attachments.pop(signed_evidence) != evidence_sha:
+            raise ValueError("Telegram attachments differ from the candidate")
+        for item, expected in {**attachments, signed_evidence: evidence_sha}.items():
+            path = self.evidence / item
+            if path.resolve(strict=True) != path or sha256_file(path) != expected:
+                raise ValueError("A Telegram attachment has changed")
+        receipt = self.decisions / "deliveries" / f"{release}.json"
+        if receipt.resolve(strict=True) != receipt:
+            raise ValueError("Invalid Telegram delivery receipt path")
+        raw = receipt.read_bytes()
+        recorded = json.loads(raw)
+        if (not isinstance(recorded, dict) or recorded.get("schema") != TELEGRAM_DELIVERY
+                or recorded.get("release_sha256") != release or recorded.get("approval_request_sha256") != request_sha
+                or recorded.get("evidence_sha256") != evidence_sha or recorded.get("png_sha256") != attachments
+                or not request["review_started_at"] <= timestamp(recorded.get("delivered_at"))
+                <= min(request["review_deadline"] - 1, now)):
+            raise ValueError("Telegram has no verified delivery for this review window")
+        return sha256(raw).hexdigest()
+
+    def _automatic_approval(self, state: dict, request: dict, now: int, evidence_sha: str) -> dict:
+        release = request["release_sha256"]
+        request_sha = state["approval_request_sha256"]
+        target = self.work / "authorizations" / f"{release}.auto-decision.json"
+        delivery_sha = self._delivery_sha(release, request, request_sha, evidence_sha, now)
+        decision = dict(
+            schema=AUTOMATIC_DECISION, release_sha256=release, baseline_release_sha256=request["baseline_release_sha256"],
+            approval_request_sha256=request_sha, evidence_sha256=evidence_sha, evidence_delivery_sha256=delivery_sha,
+            review_started_at=request["review_started_at"], review_deadline=request["review_deadline"],
+            activation_boundary=request["activation_boundary"], default_decision="approve",
+        )
+        # A restart between the receipt write and state publication retains the original check time.
+        observed = int(self.clock())
+        if not request["review_deadline"] <= observed < request["activation_boundary"]:
+            raise ValueError("The automatic approval window has ended")
+        if target.exists():
+            existing = read_json(target)
+            approved_at = timestamp(existing.pop("approved_at", None))
+            if existing != decision or not request["review_deadline"] <= approved_at <= observed:
+                raise ValueError("Existing automatic decision differs from the verified review")
+        else:
+            approved_at = observed
+            atomic_json(target, {**decision, "approved_at": approved_at})
+        return dict(approval_mode=AUTOMATIC_MODE, approved_at=approved_at,
+                    decision_sha256=sha256_file(target), evidence_delivery_sha256=delivery_sha)
+
+    def _operator_decision(self, path: Path, state: dict, release: str, baseline: str, now: int) -> tuple[dict, bytes]:
+        if path.is_symlink():
+            raise ValueError("Invalid operator decision file")
+        body = path.read_bytes()
+        decision = json.loads(body)
+        if not isinstance(decision, dict):
+            raise ValueError("Invalid manual decision object")
+        decided = timestamp(decision.get("decided_at"))
+        if (decision.get("schema") != DECISION or decision.get("model_type") != MODEL_TYPE
+                or decision.get("release_sha256") != release or decision.get("baseline_release_sha256") != baseline
+                or decision.get("telegram_user_id") != self.admin_id or decision.get("telegram_chat_id") != self.admin_id
+                or decision.get("approval_request_sha256") != state["approval_request_sha256"]
+                or decision.get("decision") not in {"approve", "reject"}
+                or not state["review_started_at"] <= decided < state["review_deadline"] or decided > now):
+            raise ValueError("Operator, evidence or review-window verification failed")
+        return decision, body
+
     def review(self, boundary: int) -> dict:
         state = self.state(boundary)
         now = int(self.clock())
@@ -318,50 +458,64 @@ class WeeklyManager:
             return self.publish_state({**state, "phase": "ACTIVE"})
         if baseline != state["baseline_release_sha256"]:
             return self.publish_state({**state, "phase": "SUPERSEDED"})
-        if phase != "AWAITING_APPROVAL":
-            if now >= boundary + HOUR:
-                return self.publish_state({**state, "phase": "EXPIRED"})
-            return state
         decision_file = self.decisions / f"{release}.json"
-        if not decision_file.exists():
-            if now >= state["review_deadline"]:
+        if phase != "AWAITING_APPROVAL":
+            if state.get("approval_mode") == AUTOMATIC_MODE and (decision_file.exists() or decision_file.is_symlink()):
+                self._bound_request(state, release, baseline)
+                decision, _ = self._operator_decision(decision_file, state, release, baseline, now)
+                if decision["decision"] == "reject":
+                    return self.publish_state({**state, "phase": "REJECTED"})
+            if now >= boundary + HOUR:
                 return self.publish_state({**state, "phase": "EXPIRED"})
             return state
         if decision_file.is_symlink():
             raise ValueError("Invalid operator decision file")
-        decision_body = decision_file.read_bytes()
-        decision = json.loads(decision_body)
-        if not isinstance(decision, dict):
-            raise ValueError("Invalid manual decision object")
-        decided = timestamp(decision.get("decided_at"))
-        request = self.requests / f"approval-request-{release}.json"
-        if (decision.get("schema") != DECISION or decision.get("model_type") != MODEL_TYPE
-                or decision.get("release_sha256") != release or decision.get("baseline_release_sha256") != baseline
-                or decision.get("telegram_user_id") != self.admin_id or decision.get("telegram_chat_id") != self.admin_id
-                or decision.get("approval_request_sha256") != state["approval_request_sha256"]
-                or sha256_file(request) != state["approval_request_sha256"]
-                or not state["review_started_at"] <= decided < state["review_deadline"] or decided > now):
-            raise ValueError("Operator, evidence or review-window verification failed")
-        if decision.get("decision") == "reject":
-            return self.publish_state({**state, "phase": "REJECTED"})
-        if decision.get("decision") != "approve":
-            raise ValueError("Invalid manual decision")
+        automatic = not decision_file.exists()
+        if automatic and now < state["review_deadline"]:
+            return state
+        if automatic and (not self.default_approval or state.get("default_decision") != "approve" or now >= boundary):
+            return self.publish_state({**state, "phase": "EXPIRED"})
+        request = self._bound_request(state, release, baseline)
+        if automatic and (request["review_deadline"] != request["review_started_at"] + DEFAULT_REVIEW_HOURS * HOUR
+                          or request["review_deadline"] > boundary - REVIEW_LEAD):
+            raise ValueError("The automatic approval request lacks a full review window")
+        if not automatic:
+            decision, decision_body = self._operator_decision(decision_file, state, release, baseline, now)
+            if decision["decision"] == "reject":
+                return self.publish_state({**state, "phase": "REJECTED"})
         package = self.work / "releases" / release
-        checked, evidence = verify_candidate(package, baseline, boundary - TRAINING_LEAD, now,
-                                             read_json(current_release / "manifest.json"))
-        if checked != release or not evidence["passed"] or now >= boundary + HOUR:
-            raise ValueError("Approved candidate no longer passes activation checks")
-        auth = dict(schema=AUTHORIZATION, release_sha256=release, baseline_release_sha256=baseline,
-                    approval_request_sha256=state["approval_request_sha256"],
-                    decision_sha256=sha256(decision_body).hexdigest(),
-                    evidence_sha256=sha256_file(package / "weekly_evidence.json"), approved_at=decided,
-                    activate_not_before=boundary, activate_before=boundary + HOUR)
         target = self.work / "authorizations" / f"{release}.json"
-        target.parent.mkdir(mode=0o700, exist_ok=True)
+        try:
+            checked, evidence = verify_candidate(package, baseline, boundary - TRAINING_LEAD, now,
+                                                 read_json(current_release / "manifest.json"))
+            if (checked != release or not evidence["passed"] or request["checks"] != evidence["checks"]
+                    or now >= boundary + HOUR):
+                raise ValueError("Approved candidate no longer passes activation checks")
+            evidence_sha = sha256_file(package / "weekly_evidence.json")
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            if automatic:
+                approval = self._automatic_approval(state, request, now, evidence_sha)
+            else:
+                approval = dict(approved_at=decision["decided_at"], decision_sha256=sha256(decision_body).hexdigest())
+        except (OSError, ValueError, KeyError, TypeError):
+            if not automatic:
+                raise
+            error = "自动审批等待候选完整性、回测门槛或 Telegram 证据送达复核通过。"
+            return state if state.get("last_error") == error else self.publish_state({**state, "last_error": error})
+        # The operator's decision has priority if it arrived during revalidation.
+        if automatic and (decision_file.exists() or decision_file.is_symlink()):
+            return self.review(boundary)
+        auth = dict(schema=AUTHORIZATION, release_sha256=release, baseline_release_sha256=baseline,
+                    approval_request_sha256=state["approval_request_sha256"], evidence_sha256=evidence_sha,
+                    activate_not_before=boundary, activate_before=boundary + HOUR, **approval)
         if target.exists() and read_json(target) != auth:
-            raise ValueError("Existing authorization differs from the manual decision")
+            raise ValueError("Existing authorization differs from the verified decision")
         atomic_json(target, auth)
-        return self.publish_state({**state, "phase": "APPROVED_PENDING_PREWARM", "approved_at": decided})
+        updated = {**state, "phase": "APPROVED_PENDING_PREWARM", "approved_at": approval["approved_at"]}
+        updated.pop("last_error", None)
+        if automatic:
+            updated["approval_mode"] = AUTOMATIC_MODE
+        return self.publish_state(updated)
 
 
 @contextmanager
@@ -465,9 +619,12 @@ def main() -> None:
         parser.error("--replace-pending-request requires ingest without --retry")
     os.umask(0o077)
     config = read_json(options.config)
+    default_approval = config.get("default_approval", False)
+    if type(default_approval) is not bool:
+        parser.error("default_approval must be a boolean")
     manager = WeeklyManager(Path(config["work_root"]), Path(config["approval_root"]), Path(config["runtime_root"]),
                             Path(config["legacy_release"]), int(config["admin_user_id"]),
-                            legacy_sha256=digest_id(config["legacy_release_sha256"]))
+                            legacy_sha256=digest_id(config["legacy_release_sha256"]), default_approval=default_approval)
     now = int(manager.clock())
     boundary = next_boundary(now)
     if options.action == "train":

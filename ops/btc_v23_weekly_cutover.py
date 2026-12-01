@@ -28,6 +28,9 @@ from btc_v23_buy_guard import (  # noqa: E402
 
 
 AUTH_SCHEMA = "btc-v23-weekly-authorization/1"
+AUTO_DECISION_SCHEMA = "btc-v23-weekly-auto-decision/1"
+AUTO_REVIEW_SECONDS = 12 * HOUR
+REVIEW_PREWARM_LEAD = HOUR // 2
 EVIDENCE_SCHEMA = "btc-v23-weekly-evidence/1"
 REQUIRED_GATES = frozenset({
     "causal_weekly_training", "runtime_release_verified", "execution_safety",
@@ -75,6 +78,46 @@ def load_object(path):
     return value
 
 
+def read_private_receipt(path):
+    require(path.resolve(strict=True) == path, "A private approval record cannot be a link")
+    record = path.stat()
+    require(stat.S_ISREG(record.st_mode), "A private approval record must be a regular file")
+    if os.name == "posix":
+        directory = path.parent.stat()
+        require(record.st_uid == directory.st_uid and record.st_mode & 0o077 == 0
+                and directory.st_mode & 0o022 == 0, "Unsafe access permissions on a private approval record")
+    return path.read_bytes()
+
+
+def verify_automatic_decision(authorization_path, auth, evidence):
+    release = auth["release_sha256"]
+    proof_path = authorization_path.with_name(f"{release}.auto-decision.json")
+    proof_bytes = read_private_receipt(proof_path)
+    require(sha256(proof_bytes).hexdigest() == auth["decision_sha256"],
+            "The automatic decision does not match the authorization receipt")
+    proof = json.loads(proof_bytes)
+    require(isinstance(proof, dict) and proof.get("schema") == AUTO_DECISION_SCHEMA
+            and proof.get("default_decision") == "approve"
+            and valid_release(auth.get("evidence_delivery_sha256"))
+            and all(proof.get(key) == auth[key] for key in (
+                "release_sha256", "baseline_release_sha256", "approval_request_sha256",
+                "evidence_sha256", "evidence_delivery_sha256", "approved_at",
+            ))
+            and type(proof.get("approved_at")) is int and type(proof.get("activation_boundary")) is int
+            and proof["activation_boundary"] == auth["activate_not_before"],
+            "The automatic decision does not match its release, delivery or approval identity")
+    started, deadline = proof.get("review_started_at"), proof.get("review_deadline")
+    boundary = auth["activate_not_before"]
+    require(type(started) is int and type(deadline) is int and 0 < started
+            and deadline == started + AUTO_REVIEW_SECONDS
+            and deadline <= boundary - REVIEW_PREWARM_LEAD and deadline <= auth["approved_at"] < boundary,
+            "Automatic approval occurred outside its permitted review and activation window")
+    training_as_of = evidence.get("training_as_of")
+    if training_as_of is not None:
+        require(type(training_as_of) is int and 0 < training_as_of <= started,
+                "Automatic review began before the candidate evidence could be finalized")
+
+
 def verify_release(release_dir, authorization_path, active_release, now):
     """Verify the private approval receipt, its exact package and all evidence files."""
     release_dir, authorization_path = Path(release_dir).absolute(), Path(authorization_path).absolute()
@@ -84,22 +127,17 @@ def verify_release(release_dir, authorization_path, active_release, now):
     require(release_dir.resolve(strict=True) == release_dir and release_dir.parent.name == "releases",
             "The candidate must be an immutable release directory")
     expected_auth = release_dir.parents[1] / "authorizations" / f"{release}.json"
-    require(authorization_path == expected_auth and authorization_path.resolve(strict=True) == expected_auth,
+    require(authorization_path == expected_auth,
             "The candidate requires its private authorization receipt")
-    auth_stat = authorization_path.stat()
-    require(stat.S_ISREG(auth_stat.st_mode), "The authorization receipt must be a regular file")
-    if os.name == "posix":
-        directory_stat = authorization_path.parent.stat()
-        require(auth_stat.st_uid == directory_stat.st_uid and auth_stat.st_mode & 0o077 == 0
-                and directory_stat.st_mode & 0o022 == 0,
-                "Unsafe access permissions on the private authorization receipt")
-    auth_bytes = authorization_path.read_bytes()
+    auth_bytes = read_private_receipt(authorization_path)
     auth = json.loads(auth_bytes)
     require(isinstance(auth, dict) and auth.get("schema") == AUTH_SCHEMA
             and auth.get("release_sha256") == release and auth.get("baseline_release_sha256") == active_release
             and all(valid_release(auth.get(key)) for key in (
                 "approval_request_sha256", "decision_sha256", "evidence_sha256",
             )), "The approval receipt identity does not match this candidate and baseline")
+    mode = auth.get("approval_mode", "manual")
+    require(mode in ("manual", "automatic_default"), "Unknown BTC v23 approval mode")
     times = [auth.get(k) for k in ("approved_at", "activate_not_before", "activate_before")]
     require(all(type(t) is int for t in times) and 0 < times[0] <= now and times[0] <= times[1] < times[2]
             and times[1] % HOUR == 0 and times[2] <= times[1] + HOUR,
@@ -138,6 +176,8 @@ def verify_release(release_dir, authorization_path, active_release, now):
             and isinstance(checks, dict) and REQUIRED_GATES <= checks.keys()
             and all(value is True for value in checks.values()),
             "The BTC-only training, historical or November replay gates did not pass")
+    if mode == "automatic_default":
+        verify_automatic_decision(authorization_path, auth, evidence)
     return ApprovedRelease(release_dir, release, active_release, sha256(auth_bytes).hexdigest(), times[1], times[2])
 
 

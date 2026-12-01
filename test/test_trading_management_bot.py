@@ -7,12 +7,13 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
 import yaml
 
 from management_bot import parameter_display
 from management_bot.approvals import ApprovalStore
-from management_bot.btc_v23_approval import DECISION_SCHEMA, MODEL_TYPE, REQUEST_SCHEMA, STATE_SCHEMA
+from management_bot.btc_v23_approval import DECISION_SCHEMA, DELIVERY_SCHEMA, MODEL_TYPE, REQUEST_SCHEMA, STATE_SCHEMA
 from management_bot.clients import ContractReader, OperationsReportReader, ServiceError
 from management_bot.config import Settings
 from management_bot.app import TradingManagementBot
@@ -638,7 +639,7 @@ class TelegramFlowTests(TestCase):
                     self.assertFalse(path.exists())
                 bot.store.db.close()
 
-    def _pending_v23(self, bot):
+    def _pending_v23(self, bot, *, default_decision="manual"):
         store = bot.btc_v23_approvals
         release = "2" * 64
         now = int(time.time())
@@ -651,11 +652,18 @@ class TelegramFlowTests(TestCase):
             "release_sha256": release, "baseline_release_sha256": "1" * 64,
             "review_started_at": now - 10, "review_deadline": now + 3600,
             "activation_boundary": now + 7200, "candidate_effective_end": now + 7200 + 604800,
-            "default_decision": "manual",
+            "default_decision": default_decision,
             "checks": {"historical_grid_noninferior": True, "november_dca_protection": True},
             "attachments": [{"path": evidence.relative_to(store.evidence_root).as_posix(),
                              "sha256": hashlib.sha256(evidence.read_bytes()).hexdigest()}],
         }
+        if default_decision == "approve":
+            images = self._november_images(bot, "v23", request)
+            manifest = json.loads((images / "manifest.json").read_bytes())
+            request["attachments"].extend(
+                {"path": (images / name).relative_to(store.evidence_root).as_posix(), "sha256": digest}
+                for name, digest in manifest["images"].items()
+            )
         request_path = store.request_root / f"approval-request-{release}.json"
         automation = store.request_root / "automation_state.json"
         request_path.write_text(json.dumps(request), encoding="utf-8")
@@ -898,6 +906,65 @@ class TelegramFlowTests(TestCase):
             self.assertEqual("EXPIRED", expired["phase"])
             self.assertFalse(bot.btc_v23_approvals.decision_root.exists())
             bot.store.close()
+
+    def test_btc_v23_automatic_approval_delivery_waiting_and_result(self):
+        with tempfile.TemporaryDirectory() as raw:
+            bot = self._bot(Path(raw), model_approval_enabled=True)
+            item, _, state, _ = self._pending_v23(bot, default_decision="approve")
+            self.assertEqual("approve", item["default_decision"])
+            receipt = bot.btc_v23_approvals.decision_root / "deliveries" / f"{item['release_sha256']}.json"
+            original_send = bot.telegram.send_file
+
+            def interrupted(chat_id, path, caption):
+                if bot.telegram.sent:
+                    raise TelegramError("temporary error")
+                return original_send(chat_id, path, caption)
+
+            with patch.object(bot.telegram, "send_file", side_effect=interrupted):
+                bot._notify_new_model_candidates()
+            self.assertEqual(1, len(bot.telegram.sent))
+            self.assertFalse(receipt.exists())
+            bot._notify_new_model_candidates()
+            bot._notify_new_model_candidates()
+            self.assertEqual(5, len(bot.telegram.sent))
+            self.assertEqual(4, len({entry[2] for entry in bot.telegram.sent[:-1] if entry[2].endswith(".png")}))
+            self.assertIn("无人拒绝且硬门槛复核通过后自动批准", bot.telegram.sent[-1][1])
+            delivery = json.loads(receipt.read_bytes())
+            self.assertEqual(DELIVERY_SCHEMA, delivery["schema"])
+            self.assertEqual(item["request_sha256"], delivery["approval_request_sha256"])
+            self.assertEqual(item["release_sha256"], delivery["release_sha256"])
+            self.assertEqual(item["attachments"][0]["sha256"], delivery["evidence_sha256"])
+            self.assertEqual({row["path"]: row["sha256"] for row in item["attachments"][1:]}, delivery["png_sha256"])
+            self.assertTrue(item["review_started_at"] <= delivery["delivered_at"] < item["review_deadline"])
+            page, rows = bot._v23_review_page()
+            self.assertIn("无人拒绝且硬门槛复核通过后自动批准", page)
+            self._button(rows, "批准")
+            reject = self._button(rows, "拒绝")
+            with patch("management_bot.btc_v23_approval.time.time", return_value=item["review_deadline"]):
+                page, rows = bot._v23_review_page()
+                self.assertIn("审核截止，等待后台复核", page)
+                self.assertNotIn("拒绝", [label for row in rows for label, _ in row])
+                text, _ = bot._handle_v23_review(reject, self._v23_callback())
+                self.assertIn("已结束审批", text)
+                self.assertFalse(list(bot.btc_v23_approvals.decision_root.glob("*.json")))
+            state.write_text(json.dumps({**json.loads(state.read_bytes()), "phase": "APPROVED_PENDING_PREWARM",
+                                        "approval_mode": "automatic_default"}), encoding="utf-8")
+            page, rows = bot._v23_review_page()
+            self.assertIn("已批准，待预热核验", page)
+            self.assertIn("本候选已按默认策略自动批准", page)
+            self.assertNotIn("批准", [label for row in rows for label, _ in row])
+            bot.store.db.close()
+
+    def test_btc_v23_automatic_notice_rejects_changed_evidence_before_delivery(self):
+        with tempfile.TemporaryDirectory() as raw:
+            bot = self._bot(Path(raw), model_approval_enabled=True)
+            item, _, _, _ = self._pending_v23(bot, default_decision="approve")
+            png = bot.btc_v23_approvals.evidence_root / item["attachments"][-1]["path"]
+            png.write_bytes(b"changed")
+            bot._notify_new_model_candidates()
+            self.assertFalse(bot.telegram.sent)
+            self.assertFalse(bot.btc_v23_approvals.decision_root.exists())
+            bot.store.db.close()
 
     def test_btc_v23_failed_backtest_exposes_evidence_without_approval_button(self):
         with tempfile.TemporaryDirectory() as raw:

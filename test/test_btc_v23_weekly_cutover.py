@@ -34,7 +34,7 @@ def setup(tmp_path):
         (staging / name).write_bytes(name.encode())
     evidence = {"schema": cut.EVIDENCE_SCHEMA, "source_pair": "BTC-FDUSD", "feature_sources": ["BTC-FDUSD"],
                 "holdout_mode": "weekly_asof_walk_forward", "effective_week": BOUNDARY,
-                "reference_release_sha256": OLD, "passed": True,
+                "reference_release_sha256": OLD, "training_as_of": BOUNDARY - 16 * HOUR, "passed": True,
                 "checks": dict.fromkeys(sorted(cut.REQUIRED_GATES), True)}
     put(staging / "weekly_evidence.json", evidence)
     files = {p.name: cut.digest(p) for p in staging.iterdir()}
@@ -65,6 +65,76 @@ def setup(tmp_path):
     put(signals, {"schema": WEEKLY_SIGNALS_SCHEMA, "release_sha256": release,
                   "grid": packet(release), "dca": packet(release)})
     return package, authorization, grid, dca, shared, signals
+
+
+def put_automatic_decision(authorization, **changes):
+    receipt = cut.load_object(authorization)
+    deadline = BOUNDARY - cut.REVIEW_PREWARM_LEAD
+    proof = dict(
+        schema=cut.AUTO_DECISION_SCHEMA, default_decision="approve",
+        review_started_at=deadline - cut.AUTO_REVIEW_SECONDS, review_deadline=deadline,
+        approved_at=deadline + 30, activation_boundary=BOUNDARY, evidence_delivery_sha256="f" * 64,
+        **{key: receipt[key] for key in (
+            "release_sha256", "baseline_release_sha256", "approval_request_sha256", "evidence_sha256",
+        )},
+    ) | changes
+    path = authorization.with_name(f"{receipt['release_sha256']}.auto-decision.json")
+    put(path, proof)
+    path.chmod(0o600)
+    receipt.update(approval_mode="automatic_default", approved_at=proof["approved_at"],
+                   decision_sha256=cut.digest(path), evidence_delivery_sha256="f" * 64)
+    put(authorization, receipt)
+    return path
+
+
+def test_automatic_decision_uses_same_shared_signal_cutover(setup):
+    package, authorization, grid, dca, shared, signals = setup
+    put_automatic_decision(authorization)
+    approved = cut.verify_release(package, authorization, OLD, NOW)
+    assert approved.activate_not_before == BOUNDARY
+    assert approved.activate_before == BOUNDARY + HOUR
+
+    blocked = cut.load_object(signals)
+    blocked["dca"] = packet(approved.release, off=True)
+    put(signals, blocked)
+    assert cut.promote(approved, shared, grid, dca, NOW)["status"] == "WAITING"
+    assert not (shared / "active.json").exists()
+
+    blocked["dca"] = packet(approved.release)
+    put(signals, blocked)
+    assert cut.promote(approved, shared, grid, dca, NOW)["status"] == "ACTIVE"
+
+
+@pytest.mark.parametrize("changes", [
+    {"default_decision": "manual"},
+    {"baseline_release_sha256": "c" * 64},
+    {"approval_request_sha256": "c" * 64},
+    {"evidence_delivery_sha256": "c" * 64},
+    {"approved_at": BOUNDARY - cut.REVIEW_PREWARM_LEAD - 1},
+    {"approved_at": BOUNDARY},
+    {"review_started_at": BOUNDARY - cut.REVIEW_PREWARM_LEAD - cut.AUTO_REVIEW_SECONDS + 1},
+    {"review_started_at": BOUNDARY - 16 * HOUR - 1, "review_deadline": BOUNDARY - 4 * HOUR - 1},
+    {"review_started_at": BOUNDARY - cut.AUTO_REVIEW_SECONDS - 60, "review_deadline": BOUNDARY - 60,
+     "approved_at": BOUNDARY - 30},
+])
+def test_automatic_decision_with_rehashed_invalid_identity_or_window_cannot_activate(setup, changes):
+    package, authorization, _, _, shared, _ = setup
+    put_automatic_decision(authorization, **changes)
+    with pytest.raises(cut.CutoverError):
+        cut.verify_release(package, authorization, OLD, NOW)
+    assert not (shared / "active.json").exists()
+
+
+def test_automatic_activation_requires_the_exact_private_decision(setup):
+    package, authorization, _, _, shared, _ = setup
+    path = put_automatic_decision(authorization)
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(cut.CutoverError, match="does not match the authorization receipt"):
+        cut.verify_release(package, authorization, OLD, NOW)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        cut.verify_release(package, authorization, OLD, NOW)
+    assert not (shared / "active.json").exists()
 
 
 def test_shared_promotion_is_atomic_and_keeps_legacy_controls(setup):
